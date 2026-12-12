@@ -1,6 +1,6 @@
 [package]
 name = "tunnelnest"
-version = "3.1.1"
+version = "3.1.2"
 edition = "2024"
 description = "TunnelNest Rust tunnel engine and local desktop control service"
 
