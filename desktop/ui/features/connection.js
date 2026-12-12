@@ -10,9 +10,12 @@ async function startConnection(values) {
   lastStartedArgs = [...values];
   latestStatus = null;
   busy = true;
+  connectionLogDismissed = false;
+  connectionLogCompact = false;
   connectionState = "connecting";
   lastLogs = "";
   clearOffset = 0;
+  updateDashboard();
   $("logs").textContent = "Starting connection…";
   $("error").textContent = "";
   $("pageError").textContent = "";
@@ -56,6 +59,7 @@ async function stopConnection() {
   }
 }
 $("summaryDisconnect").onclick = stopConnection;
+
 $("closeEditor").onclick = showProfiles;
 $("cancelEditor").onclick = showProfiles;
 $("addRoute").onclick = () => {

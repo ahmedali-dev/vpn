@@ -2,6 +2,7 @@
 """Build TunnelNest.app natively on macOS (Apple Silicon or Intel)."""
 import argparse
 import hashlib
+import json
 import os
 import pathlib
 import platform
@@ -24,6 +25,7 @@ def main():
     parser.add_argument('--check', action='store_true', help='Check prerequisites without building or installing')
     parser.add_argument('--debug', action='store_true', help='Use a faster development build instead of an optimized release build')
     parser.add_argument('--no-cores', action='store_true', help='Build a UI-only bundle; connections require separately installed networking cores')
+    parser.add_argument('--reuse-cores', action='store_true', help='Use previously verified core files and manifest; avoid GitHub downloads')
     parser.add_argument('--open', action='store_true', help='Open the completed app bundle')
     args = parser.parse_args()
     if platform.system() != 'Darwin':
@@ -55,6 +57,8 @@ def main():
     print('macOS prerequisites ready for ' + arch, flush=True)
     if args.check:
         return
+    if args.no_cores and args.reuse_cores:
+        parser.error('--no-cores and --reuse-cores cannot be combined')
     env['OPENSSL_DIR'] = openssl
     env['OPENSSL_STATIC'] = '1'
     env['TUNNEL_PACKAGE_TARGET'] = 'darwin-' + arch
@@ -74,7 +78,18 @@ def main():
     runtime.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, runtime / 'tunnel')
     if not args.no_cores:
-        run([sys.executable, ROOT / 'scripts/fetch-cores.py'], cwd=ROOT, env=env)
+        if args.reuse_cores:
+            manifest = runtime / 'core-manifest.json'
+            expected = {('XTLS/Xray-core', 'v26.3.27'), ('SagerNet/sing-box', 'v1.14.3')}
+            try:
+                verified = {(item['repository'], item['version']) for item in json.loads(manifest.read_text()) if item['target'] == env['TUNNEL_PACKAGE_TARGET']}
+            except (OSError, ValueError, KeyError, TypeError):
+                parser.error('No valid previously verified core manifest is available for this target.')
+            if verified != expected:
+                parser.error('The cached core manifest does not match the required Xray and sing-box versions.')
+            print('Reusing the verified local networking cores; skipping GitHub downloads.', flush=True)
+        else:
+            run([sys.executable, ROOT / 'scripts/fetch-cores.py'], cwd=ROOT, env=env)
         for name in ('xray', 'sing-box'):
             run([runtime / 'cores' / name, 'version'], stdout=subprocess.DEVNULL)
     version = package_version((ROOT / 'Cargo.toml').read_text())

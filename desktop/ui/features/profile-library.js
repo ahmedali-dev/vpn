@@ -89,9 +89,7 @@ function profileFailure(status, state) {
   return failure;
 }
 function renderProfiles() {
-  const cards = $("profileCards"),
-    activity = $("liveActivity");
-  $("activityHome").append(activity);
+  const cards = $("profileCards");
   const usableProfiles = savedProfiles.filter((p) => !p.locked);
   if (!usableProfiles.some((p) => p.id === selectedProfileId)) {
     selectedProfileId = usableProfiles[0]?.id || 0;
@@ -178,7 +176,7 @@ function renderProfiles() {
       meta.append(item);
     }
     const actions = document.createElement("div");
-    actions.className = "profileActions";
+    actions.className = "profileCardActions";
     const run = document.createElement("button");
     run.innerHTML =
       actionIcon(selected && isRunning() ? "stop" : "play") +
@@ -240,7 +238,7 @@ function renderProfiles() {
     diagnose.title = "Diagnose profile";
     diagnose.setAttribute("aria-label", "Diagnose profile · " + p.name);
     diagnose.onclick = () => runProfileDiagnostics(p);
-    diagnose.hidden = selected && isRunning();
+    diagnose.hidden = isRunning();
     actions.append(run, edit, share, diagnose, del);
     card.append(title, meta, actions);
     if (activeProfileId === p.id) {

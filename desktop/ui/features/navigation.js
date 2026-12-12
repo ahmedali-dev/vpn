@@ -38,19 +38,7 @@ document.querySelectorAll("[data-section]").forEach(
       }
     }),
 );
-document.addEventListener("keydown", (event) => {
-  if (
-    event.key === "/" &&
-    !event.ctrlKey &&
-    !event.metaKey &&
-    !event.altKey &&
-    !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName) &&
-    !document.querySelector("dialog[open]")
-  ) {
-    event.preventDefault();
-    $("searchProfiles").focus();
-  }
-});
+
 function closeProfileActions() {
   $("profileActionsMenu").hidden = true;
   $("newProfileNav").setAttribute("aria-expanded", "false");
@@ -64,6 +52,32 @@ function setupWorkspaceControls() {
   const actions = $("profileActions"),
     menu = $("profileActionsMenu"),
     trigger = $("newProfileNav");
+  // Apply the selected Orbit dashboard hierarchy to the live application.
+  $("connectionTitle").textContent = "Selected connection";
+  $("networkTitle").textContent = "Connection activity";
+  $("profilesView").querySelector(".toolbar h2").firstChild.textContent = "Recent connections ";
+  $("profilesView").querySelector(".toolbar .eyebrow").textContent = "LOCAL · LAST USED FIRST";
+  $("profileCount").textContent = "Your recent routes are saved on this device.";
+  $("dashboard").append($("profilesView"));
+  $("connectionSummary").append(document.querySelector(".connectionMetrics"));
+  const metricLabels = document.querySelectorAll(".connectionMetrics dt");
+  metricLabels[1].textContent = "ROUTE MODE";
+  metricLabels[2].textContent = "TLS SETTING";
+  $("activityActions").append($("summaryDisconnect"));
+  $("summaryDisconnect").classList.add("logAction");
+  $("notificationsNav").className = "secondary orbitIconButton";
+  $("overview").querySelector(".intro h1").textContent = "Your route. Fully in view.";
+  $("overview").querySelector(".intro .muted").textContent = "Connect to open the full-screen verification log.";
+  $("appHeader").append($("checkUpdates"), $("reopenConnectionLog"), $("logsNav"), $("notificationsNav"));
+  const setTheme = (dark) => { document.documentElement.dataset.theme = dark ? "dark" : "light"; const button = $("themeToggle"); button.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); button.title = button.getAttribute("aria-label"); button.innerHTML = dark ? '<svg class="uiIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 15.2A8.5 8.5 0 0 1 8.8 3.5 8.5 8.5 0 1 0 20.5 15.2Z"/></svg>' : '<svg class="uiIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'; try { localStorage.setItem("tunnelnest.theme", dark ? "dark" : "light"); } catch {} };
+  try { setTheme(localStorage.getItem("tunnelnest.theme") === "dark"); } catch { setTheme(false); }
+  $("themeToggle").onclick = () => setTheme(document.documentElement.dataset.theme !== "dark");
+  $("closeConnectionLog").onclick = () => { connectionLogDismissed = true; $("connectionLogDialog").close(); updateDashboard(); };
+  $("reopenConnectionLog").onclick = () => { connectionLogDismissed = false; connectionLogCompact = false; updateDashboard(); };
+  $("connectionLogDialog").addEventListener("cancel", () => { connectionLogDismissed = true; updateDashboard(); });
+  $("reconnectConnection").onclick = async () => { const args = [...lastStartedArgs]; if (!args.length || busy) return; await stopConnection(); await startConnection(args); };
+  $("overview").querySelector("footer > span").textContent = "LOCAL PROFILE LIBRARY";
+  $("expandLog").onclick = () => { connectionLogCompact = !connectionLogCompact; $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize"; $("expandLog").setAttribute("aria-expanded", String(!connectionLogCompact)); updateDashboard(); };
   trigger.addEventListener("keydown", (event) => {
     if (menu.hidden && ["ArrowDown", "ArrowUp"].includes(event.key)) {
       event.preventDefault();

@@ -1,5 +1,8 @@
 "use strict";
 
+let connectionLogDismissed = false;
+let connectionLogCompact = false;
+
 /**
  * Connection dashboard presenter.
  * Displays selected profile details, routing choice, transport failures and live power-button state.
@@ -16,6 +19,8 @@ function updateDashboard() {
       (p) => p.id === (running ? activeProfileId : selectedProfileId),
     );
   $("libraryCount").textContent = String(savedProfiles.length).padStart(2, "0");
+  $("badge").hidden = connectionState === "disconnected";
+  $("summaryState").textContent = connectionState === "disconnected" ? "READY" : connectionState.toUpperCase();
   $("selectedProfileName").textContent =
     selected?.name ||
     (running ? latestStatus?.connection?.server : "No profile selected") ||
@@ -89,4 +94,20 @@ function updateDashboard() {
     "isConnected",
     connectionState === "connected",
   );
+  const logDialog = $("connectionLogDialog");
+  const connected = ["connected", "degraded"].includes(connectionState);
+  const showConnectionLog = ["connecting", "verifying", "reconnecting", "connected", "degraded", "error"].includes(connectionState);
+  const shouldShowLog = showConnectionLog && !connectionLogDismissed;
+  logDialog.classList.toggle("isFullScreen", connected && !connectionLogCompact);
+  $("expandLog").hidden = !connected;
+  $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize";
+  $("expandLog").setAttribute("aria-expanded", String(connected && !connectionLogCompact));
+  $("reconnectConnection").hidden = !connected;
+  $("reopenConnectionLog").hidden = !showConnectionLog || !connectionLogDismissed;
+  const logStatus = $("logConnectionState");
+  logStatus.textContent = { disconnected: "READY", connecting: "CONNECTING", verifying: "VERIFYING", reconnecting: "RECONNECTING", connected: latestStatus?.health?.state === "healthy" ? "CONNECTED · VERIFIED" : "CONNECTED", degraded: "NEEDS ATTENTION", error: "CONNECTION FAILED", stopping: "DISCONNECTING" }[connectionState] || connectionState.toUpperCase();
+  logStatus.dataset.state = connectionState;
+  if (!showConnectionLog) connectionLogCompact = false;
+  if (shouldShowLog && !logDialog.open) logDialog.showModal();
+  if (!shouldShowLog && logDialog.open) logDialog.close();
 }
