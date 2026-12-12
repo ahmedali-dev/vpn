@@ -34,7 +34,7 @@ src/
     diagnostics.rs                Read-only profile checks and sanitized reports
     notifications.rs              Preferences and deduplicated notification policy
   infrastructure/                 Storage, crypto, OS and external-core services
-    persistence.rs                Encrypted SQLite repository and vault access
+    persistence.rs                Local plaintext SQLite profile repository
     cryptography.rs               Randomness, key derivation and AES-GCM
     logging.rs                    Private bounded log files and credential redaction
     network.rs                    Read-only physical/TUN/route observations
@@ -78,7 +78,6 @@ desktop/ui/
     diagnostics.js                Diagnostic dialogs and exports
     notifications.js              Native notification settings
     sharing.js                    Code/file/QR sharing and import
-    vault.js                      Vault unlock controller
     trust.js                      Trust labels and verified-fingerprint workflow
     dashboard.js                  Connection summary presenter
     navigation.js                 Sidebar, menus and drop targets

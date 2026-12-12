@@ -34,7 +34,6 @@ pub struct Control {
     cancel: CancellationToken,
     session: AsyncMutex<Option<Session>>,
     diagnosing: AsyncMutex<()>,
-    cloud: AsyncMutex<Option<crate::infrastructure::cloud::Cloud>>,
     store: Mutex<Option<Store>>,
     helper: AsyncMutex<Option<Helper>>,
     helper_failure: Mutex<Option<Value>>,
@@ -52,7 +51,6 @@ struct LogCursor {
 
 mod api;
 mod assets;
-mod cloud;
 mod diagnostics;
 mod helper;
 mod http;

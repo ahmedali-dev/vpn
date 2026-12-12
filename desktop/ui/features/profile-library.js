@@ -53,6 +53,19 @@ function profileDetails(p) {
   }
   return { server, port, network, sni, get };
 }
+function profileServerAddress(values) {
+  const modeIndex = values.indexOf("-mode");
+  const mode = modeIndex >= 0 ? values[modeIndex + 1] : "xray";
+  const parsed = profileDetails({ mode, args: values });
+  return parsed.server === "Imported connection" ? "" : parsed.server;
+}
+function rememberRecentProfile(id) {
+  if (!id) return;
+  let ids = [];
+  try { ids = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]"); } catch {}
+  ids = [Number(id), ...ids.filter((value) => Number(value) !== Number(id))].slice(0, 20);
+  localStorage.setItem("tunnelnest.recentProfiles", JSON.stringify(ids));
+}
 function isRunning() {
   return [
     "connected",
@@ -79,23 +92,29 @@ function renderProfiles() {
   const cards = $("profileCards"),
     activity = $("liveActivity");
   $("activityHome").append(activity);
-  if (!savedProfiles.some((p) => p.id === selectedProfileId)) {
-    selectedProfileId = savedProfiles[0]?.id || 0;
+  const usableProfiles = savedProfiles.filter((p) => !p.locked);
+  if (!usableProfiles.some((p) => p.id === selectedProfileId)) {
+    selectedProfileId = usableProfiles[0]?.id || 0;
     quickRoutingOverride = null;
   }
   cards.replaceChildren();
   $("profileCount").textContent =
-    savedProfiles.length +
+    usableProfiles.length +
     " saved connection" +
     (savedProfiles.length === 1 ? "" : "s");
   const query = $("searchProfiles").value.trim().toLowerCase();
-  const matches = savedProfiles.filter((p) => {
+  let recent = [];
+  try { recent = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]"); } catch {}
+  const matches = usableProfiles.filter((p) => {
     const d = profileDetails(p);
     return (
       (profileFilter === "all" ||
         (profileFilter === "ssh" ? p.mode === "ssh" : p.mode !== "ssh")) &&
       (p.name + " " + d.server).toLowerCase().includes(query)
     );
+  }).sort((a, b) => {
+    const ai = recent.indexOf(a.id), bi = recent.indexOf(b.id);
+    return (ai < 0 ? Number.MAX_SAFE_INTEGER : ai) - (bi < 0 ? Number.MAX_SAFE_INTEGER : bi);
   });
   if (!matches.length) {
     const empty = document.createElement("div");
@@ -175,15 +194,10 @@ function renderProfiles() {
     edit.type = "button";
     edit.innerHTML = actionIcon("edit") + "<span>Edit</span>";
     edit.onclick = () => {
-      if (p.locked) {
-        $("vaultNotice").hidden = false;
-        $("vaultPassword").focus();
-        return;
-      }
+    if (p.locked) return;
       currentProfileId = p.id;
       applyArgs(p.args);
       $("profileName").value = p.name;
-      $("rememberCredentials").checked = !p.sessionOnly;
       showEditor();
     };
     const del = document.createElement("button");
@@ -226,21 +240,8 @@ function renderProfiles() {
     diagnose.title = "Diagnose profile";
     diagnose.setAttribute("aria-label", "Diagnose profile · " + p.name);
     diagnose.onclick = () => runProfileDiagnostics(p);
-    const upload = document.createElement("button");
-    upload.className = "secondary";
-    upload.type = "button";
-    upload.textContent = "↑";
-    upload.title = "Add / update in cloud";
-    upload.setAttribute("aria-label", "Add / update in cloud · " + p.name);
-    upload.onclick = () => uploadCloud(p);
-    const cloudDelete = document.createElement("button");
-    cloudDelete.className = "textbutton danger";
-    cloudDelete.type = "button";
-    cloudDelete.textContent = "☁ ×";
-    cloudDelete.title = "Delete from cloud";
-    cloudDelete.setAttribute("aria-label", "Delete from cloud · " + p.name);
-    cloudDelete.onclick = () => deleteCloud(p);
-    actions.append(run, edit, share, diagnose, upload, cloudDelete, del);
+    diagnose.hidden = selected && isRunning();
+    actions.append(run, edit, share, diagnose, del);
     card.append(title, meta, actions);
     if (activeProfileId === p.id) {
       const failure = profileFailure(latestStatus, connectionState);
@@ -264,15 +265,10 @@ async function runProfile(p) {
   if (busy || connectionState === "stopping") return;
   if (isRunning() && activeProfileId !== p.id) return;
   const selected = activeProfileId === p.id;
-  if (p.locked) {
-    $("vaultNotice").hidden = false;
-    $("vaultPassword").focus();
-    return;
-  }
+  if (p.locked) return;
   if (p.needsCredentials) {
     currentProfileId = p.id;
     applyArgs(p.args);
-    $("rememberCredentials").checked = false;
     $("profileName").value = p.name;
     showEditor();
     $("error").textContent =
@@ -298,33 +294,41 @@ async function runProfile(p) {
 }
 async function loadProfiles() {
   try {
-    const vault = await api("vault/status");
-    $("vaultNotice").hidden = !vault.locked;
-    $("vaultPassword").hidden = vault.mode === "keychain";
-    $("unlockVault").textContent =
-      vault.mode === "keychain" ? "Retry OS vault" : "Unlock vault";
+    const legacy = await api("profiles/legacy");
+    $("legacyNotice").hidden = !legacy.pending;
+    $("legacyCount").textContent = legacy.count ? `${legacy.count} old encrypted profile${legacy.count === 1 ? "" : "s"} found.` : "Old vault data found.";
     savedProfiles = (await api("profiles")) || [];
     renderProfiles();
   } catch (e) {
     $("pageError").textContent = "Profiles unavailable: " + e.message;
   }
 }
+$("removeLegacyProfiles").onclick = () => $("legacyDeleteDialog").showModal();
+$("cancelLegacyRemoval").onclick = () => $("legacyDeleteDialog").close();
+$("confirmLegacyRemoval").onclick = async () => {
+  $("confirmLegacyRemoval").disabled = true;
+  try {
+    const result = await api("profiles/clear-legacy", {});
+    $("legacyDeleteDialog").close();
+    await loadProfiles();
+    showOperationMessage(`${result.removed || "Old"} encrypted profile records removed. New profiles are saved locally as plain text.`, "success");
+  } catch (error) {
+    $("legacyRemovalError").textContent = error.message || String(error);
+  } finally { $("confirmLegacyRemoval").disabled = false; }
+};
 $("profilesNav").onclick = showProfiles;
 $("newProfileNav").onclick = () => toggleProfileActions();
 $("saveProfile").onclick = async () => {
-  const name = $("profileName").value.trim();
-  if (!name) {
-    $("error").textContent = "Enter a profile name first.";
-    return;
-  }
+  const values = args();
+  const name = $("profileName").value.trim() || profileServerAddress(values) || "New connection";
+  $("profileName").value = name;
   if ($("saveProfile").disabled) return;
   $("saveProfile").disabled = true;
-  $("saveTop").disabled = true;
   try {
     const p = await api("profiles/save", {
       id: currentProfileId,
       name,
-      sessionOnly: !$("rememberCredentials").checked,
+      sessionOnly: false,
       mode: $("mode").value,
       args: args(),
     });
@@ -336,6 +340,5 @@ $("saveProfile").onclick = async () => {
     $("error").textContent = e.message;
   } finally {
     $("saveProfile").disabled = false;
-    $("saveTop").disabled = false;
   }
 };

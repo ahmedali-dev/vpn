@@ -50,26 +50,27 @@ fn validate_window(window: &WebviewWindow) -> Result<()> {
 
 pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>) -> Result<Value> {
     valid_helper(control.as_str())?;
-    let get = ["status", "profiles", "vault/status", "diagnostics", "logs"].contains(&path);
+    let get = [
+        "status",
+        "profiles",
+        "profiles/legacy",
+        "diagnostics",
+        "logs",
+    ]
+    .contains(&path);
     let post = [
         "start",
         "stop",
         "import",
-        "vault/unlock",
         "profiles/save",
         "profiles/delete",
+        "profiles/clear-legacy",
         "profiles/share",
         "profiles/diagnose",
         "profiles/import-shared",
         "logs/read",
         "updates/check",
         "updates/open",
-        "cloud/connect",
-        "cloud/logout",
-        "cloud/status",
-        "cloud/upload",
-        "cloud/delete",
-        "cloud/refresh",
     ]
     .contains(&path);
     ensure!(

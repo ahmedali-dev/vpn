@@ -5,10 +5,6 @@
  * Starts/stops the selected connection and requests elevation for full-device routing through native IPC.
  */
 async function startConnection(values) {
-  if ($("vaultNotice") && !$("vaultNotice").hidden) {
-    $("pageError").textContent = "Unlock the profile vault first.";
-    return;
-  }
   values = TunnelNestProfileOptions.normalize(values);
   if (busy || isRunning()) return;
   lastStartedArgs = [...values];
@@ -35,6 +31,7 @@ async function startConnection(values) {
     } else {
       await api("start", { args: values });
     }
+    rememberRecentProfile(activeProfileId);
   } catch (error) {
     connectionState = "error";
     $("pageError").textContent = error.message;
@@ -46,14 +43,9 @@ async function startConnection(values) {
     await poll();
   }
 }
-$("connection").onsubmit = async (e) => {
+$("connection").onsubmit = (e) => {
   e.preventDefault();
-  try {
-    activeProfileId = currentProfileId;
-    await startConnection(args());
-  } catch (error) {
-    $("error").textContent = error.message;
-  }
+  $("saveProfile").click();
 };
 async function stopConnection() {
   try {
@@ -63,11 +55,9 @@ async function stopConnection() {
     $("pageError").textContent = e.message;
   }
 }
-$("disconnect").onclick = stopConnection;
 $("summaryDisconnect").onclick = stopConnection;
 $("closeEditor").onclick = showProfiles;
 $("cancelEditor").onclick = showProfiles;
-$("saveTop").onclick = () => $("saveProfile").click();
 $("addRoute").onclick = () => {
   try {
     const value = $("routeValue").value.trim();

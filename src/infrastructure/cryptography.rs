@@ -1,13 +1,13 @@
-//! Vault cryptography service.
+//! Password-protected profile sharing primitives.
 //!
-//! Owns secure randomness, password key derivation and authenticated encryption. Preserve AAD and wire formats.
+//! Local profile storage is plain text; these functions protect only explicit
+//! password-encrypted exports and imports.
 
 use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit, Payload},
 };
-use anyhow::{Context, Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+use anyhow::{Result, ensure};
 use rand::RngCore;
 use zeroize::Zeroizing;
 
@@ -46,21 +46,4 @@ pub fn decrypt(key: &[u8], raw: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
             },
         )
         .map_err(|_| anyhow::anyhow!("incorrect password or damaged encrypted data"))
-}
-pub(crate) fn seal(key: &[u8], data: &[u8]) -> Result<String> {
-    Ok(format!(
-        "vault1.{}",
-        STANDARD_NO_PAD.encode(encrypt(key, data, b"TunnelNest profile v1")?)
-    ))
-}
-pub(crate) fn open(key: &[u8], value: &str) -> Result<Vec<u8>> {
-    decrypt(
-        key,
-        &STANDARD_NO_PAD.decode(
-            value
-                .strip_prefix("vault1.")
-                .context("invalid vault data")?,
-        )?,
-        b"TunnelNest profile v1",
-    )
 }

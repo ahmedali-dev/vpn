@@ -1,6 +1,6 @@
 //! Application API use cases
 //!
-//! Handles profiles, vault operations, sharing, diagnostics, logs and connection commands.
+//! Handles local profiles, sharing, diagnostics, logs and connection commands.
 
 use super::Control;
 use super::diagnostics::diagnostics;
@@ -10,7 +10,6 @@ use super::http::Id;
 use super::http::Import;
 use super::http::Link;
 use super::http::LogFile;
-use super::http::Password;
 use super::http::Share;
 use super::http::read;
 use crate::config::Config;
@@ -28,9 +27,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Value> {
-    if path.starts_with("/api/cloud/") {
-        return super::cloud::handle(c, path, req).await;
-    }
     match path {
         "/api/updates/check" => {
             return Ok(serde_json::to_value(
@@ -91,7 +87,7 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
                 .context("profile not found")?;
             ensure!(
                 !profile.locked,
-                "Unlock the profile vault before running diagnostics"
+                "Remove the old encrypted profiles before running diagnostics"
             );
             let config = Config::parse(&profile.args).map_err(|_| {
                 anyhow::anyhow!(
@@ -113,23 +109,22 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
             let s = c.status().await?;
             return Ok(diagnostics(&s));
         }
-        "/api/vault/status" => {
-            return Ok(c
-                .store
-                .lock()
-                .unwrap()
-                .as_ref()
-                .context("profiles unavailable")?
-                .status());
+        "/api/profiles/legacy" => {
+            let store_guard = c.store.lock().unwrap();
+            let store = store_guard.as_ref().context("profiles unavailable")?;
+            return Ok(
+                json!({"count":store.legacy_count()? , "pending":store.has_legacy_store()?}),
+            );
         }
-        "/api/vault/unlock" => {
-            let p = read::<Password>(req).await?;
-            c.store
+        "/api/profiles/clear-legacy" => {
+            let removed = c
+                .store
                 .lock()
                 .unwrap()
                 .as_mut()
                 .context("profiles unavailable")?
-                .unlock(&p.password)?;
+                .clear_legacy()?;
+            return Ok(json!({"removed":removed}));
         }
         "/api/profiles" => {
             return Ok(serde_json::to_value(

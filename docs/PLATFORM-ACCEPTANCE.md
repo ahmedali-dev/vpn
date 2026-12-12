@@ -6,7 +6,7 @@ Before a release, test Windows 11, both supported Mac architectures when availab
 
 ## For each SSH and Xray profile
 
-1. Fetch/build the package for the host architecture. Confirm the included engine, Xray, and sing-box run natively; keep the matching cores together. Open the desktop app, unlock the vault, and check saved profiles and their rules survive reopening.
+1. Fetch/build the package for the host architecture. Confirm the included engine, Xray, and sing-box run natively; keep the matching cores together. Open the desktop app and check locally saved profiles and their rules survive reopening.
 2. With the VPN disconnected, record `before` using your normal public IPv4.
 3. Connect in Proxy mode. Record `connected` using the expected VPN IPv4 and the profile's SOCKS port. Test a browser configured to use that proxy.
 4. Disconnect, switch to Full-device VPN, authorize through the OS prompt, and record `connected` with `--routing tun`. System and proxy IPv4 must match the VPN exit; DNS must resolve. Record the VPN IPv6 with `--expected-ipv6` if available. A blocked/unavailable IPv6 result does not prove IPv6 connectivity or leak protection.

@@ -42,11 +42,6 @@ pub(super) struct Link {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Password {
-    pub(super) password: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Id {
     pub(super) id: i64,
 }
@@ -146,7 +141,7 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
     let get = [
         "/api/status",
         "/api/profiles",
-        "/api/vault/status",
+        "/api/profiles/legacy",
         "/api/diagnostics",
         "/api/logs",
     ]

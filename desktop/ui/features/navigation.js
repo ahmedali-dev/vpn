@@ -73,7 +73,8 @@ function setupWorkspaceControls() {
       choices[event.key === "ArrowUp" ? choices.length - 1 : 0]?.focus();
     }
   });
-  $("createProfileAction").onclick = () => newProfile();
+  $("newSshProfileAction").onclick = () => newProfile("ssh");
+  $("newV2rayProfileAction").onclick = () => newProfile("xray");
   $("importProfileAction").onclick = () => {
     openImportDialog();
     $("sharedInput").focus();

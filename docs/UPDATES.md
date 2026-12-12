@@ -4,4 +4,4 @@ Choose **Check for updates** in Connection library to manually check the latest 
 
 Updates are downloaded and installed manually. A failed check leaves local profiles and connections available.
 
-Connection profiles are stored in the local encrypted SQLite vault. MongoDB integration has been removed. Existing local profiles and manual QR/code/file sharing remain available; no MongoDB URL is required in GitHub Actions.
+Connection profiles are stored as readable local JSON in SQLite. Cloud profile upload and sync have been removed. Local profiles and manual QR/code/file sharing remain available.

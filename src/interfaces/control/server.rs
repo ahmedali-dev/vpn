@@ -44,9 +44,8 @@ pub async fn serve_with_ready(
     let store = if helper {
         None
     } else if notify.is_some() {
-        // Native windows must appear before any interactive OS keychain access.
-        // Existing keychain vaults can be unlocked from the rendered UI; password
-        // vaults retain their usual unlock flow. No secret is read at startup.
+        // The local profile database opens without reading or writing credentials
+        // in the OS keychain.
         Some(Store::open_password(&Store::default_path()?)?)
     } else {
         Some(Store::open(&Store::default_path()?)?)

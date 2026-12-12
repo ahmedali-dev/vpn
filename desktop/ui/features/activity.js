@@ -34,8 +34,6 @@ async function poll() {
     $("badge").textContent = s.state[0].toUpperCase() + s.state.slice(1);
     $("badge").classList.toggle("active", s.state === "connected");
     $("indicator").classList.toggle("active", s.state === "connected");
-    $("connect").disabled = active;
-    $("disconnect").disabled = !active;
     $("status").textContent = {
       degraded: "Internet connectivity needs attention.",
       connected: "Connection verified.",
@@ -60,6 +58,7 @@ async function poll() {
           : "Import a profile or configure SSH to begin.";
     $("summaryState").textContent = $("badge").textContent;
     $("summaryDisconnect").hidden = !active;
+    $("runProfileDiagnostics").hidden = active;
     const selected = savedProfiles.find((p) => p.id === activeProfileId);
     if (selected) {
       const d = profileDetails(selected);

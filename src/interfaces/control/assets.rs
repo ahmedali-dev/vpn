@@ -87,13 +87,6 @@ pub(super) fn asset(path: &str) -> Response {
             )),
             "text/javascript; charset=utf-8",
         ),
-        "/features/vault.js" => (
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/desktop/ui/features/vault.js"
-            )),
-            "text/javascript; charset=utf-8",
-        ),
         "/features/trust.js" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -119,13 +112,6 @@ pub(super) fn asset(path: &str) -> Response {
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/desktop/ui/features/updates.js"
-            )),
-            "text/javascript; charset=utf-8",
-        ),
-        "/features/cloud.js" => (
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/desktop/ui/features/cloud.js"
             )),
             "text/javascript; charset=utf-8",
         ),

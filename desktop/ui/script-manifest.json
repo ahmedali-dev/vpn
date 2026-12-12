@@ -9,11 +9,9 @@
   "features/activity.js",
   "features/saved-logs.js",
   "features/sharing.js",
-  "features/vault.js",
   "features/trust.js",
   "features/dashboard.js",
   "features/navigation.js",
   "features/updates.js",
-  "features/cloud.js",
   "app.js"
 ]

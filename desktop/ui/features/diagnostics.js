@@ -16,8 +16,7 @@ async function runProfileDiagnostics(profile) {
     return;
   }
   if (profile.locked) {
-    $("vaultNotice").hidden = false;
-    $("vaultPassword").focus();
+    showOperationMessage("Remove the old encrypted profiles before diagnosing a new profile.", "error");
     return;
   }
   profileDiagnosticBusy = true;

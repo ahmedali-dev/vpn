@@ -192,11 +192,7 @@ function showProfiles() {
   $("newProfileNav").classList.remove("selected");
 }
 function showEditor() {
-  if (savedProfiles.find((p) => p.id === currentProfileId)?.locked) {
-    $("vaultNotice").hidden = false;
-    $("vaultPassword").focus();
-    return;
-  }
+  if (savedProfiles.find((p) => p.id === currentProfileId)?.locked) return;
   $("editorTitle").textContent = currentProfileId
     ? "Edit profile"
     : "Add profile";
@@ -205,7 +201,7 @@ function showEditor() {
   refreshDropdowns();
   if (!$("connectionView").open) $("connectionView").showModal();
 }
-function newProfile() {
+function newProfile(mode = "xray") {
   $("tunAddress4").value = "172.30.111.1/30";
   $("tunAddress6").value = "fdfe:dcba:9876::1/126";
   $("tunStack").value = "auto";
@@ -222,6 +218,7 @@ function newProfile() {
   clearTimeout(importTimer);
   currentProfileId = 0;
   $("connection").reset();
+  $("mode").value = mode;
   $("blockQuic").checked = false;
   $("healthTimeout").value = "20";
   $("sshTOFU").checked = true;
