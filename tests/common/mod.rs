@@ -86,8 +86,10 @@ impl server::Handler for Echo {
         _: u32,
         _: &str,
         _: u32,
+        reply: server::ChannelOpenHandle,
         _: &mut server::Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
         tokio::spawn(async move {
             let mut stream = channel.into_stream();
             let mut b = [0; 4096];
@@ -103,7 +105,7 @@ impl server::Handler for Echo {
             }
             let _ = stream.shutdown().await;
         });
-        Ok(true)
+        Ok(())
     }
 }
 pub async fn server() -> TestServer {
@@ -113,7 +115,7 @@ pub async fn server() -> TestServer {
     ca.write_all(&cert.to_pem().unwrap()).unwrap();
     ca.flush().unwrap();
     let pin = hex::encode(Sha256::digest(cert.to_der().unwrap()));
-    let ssh = PrivateKey::random(&mut rand::rngs::OsRng, Algorithm::Ed25519).unwrap();
+    let ssh = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = ssh.public_key().fingerprint(HashAlg::Sha256).to_string();
     let config = Arc::new(server::Config {
         keys: vec![ssh],

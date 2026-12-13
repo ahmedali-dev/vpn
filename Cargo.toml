@@ -60,6 +60,7 @@ strip = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+rand_10 = { package = "rand", version = "0.10" }
 
 [target.'cfg(windows)'.dependencies]
 winreg = { version = "0.56", optional = true }

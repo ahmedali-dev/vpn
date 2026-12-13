@@ -1,5 +1,5 @@
 mod common;
-use russh::client::Handler;
+use russh::{client::Handler, keys::PublicKeyOrCertificate};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -139,11 +139,10 @@ async fn tls_and_ssh_verify_identity_and_forward_bytes() {
 }
 #[tokio::test]
 async fn tofu_remembers_the_key_for_the_connection_session() {
-    let key =
-        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
-            .unwrap();
+    let key = russh::keys::PrivateKey::random(&mut rand_10::rng(), russh::keys::Algorithm::Ed25519)
+        .unwrap();
     let other =
-        russh::keys::PrivateKey::random(&mut rand::rngs::OsRng, russh::keys::Algorithm::Ed25519)
+        russh::keys::PrivateKey::random(&mut rand_10::rng(), russh::keys::Algorithm::Ed25519)
             .unwrap();
     let state = Arc::new(Mutex::new(None));
     let mut h = HostVerifier {
@@ -155,17 +154,16 @@ async fn tofu_remembers_the_key_for_the_connection_session() {
         first: state.clone(),
         report: None,
     };
-    assert!(h.check_server_key(key.public_key()).await.unwrap());
-    assert!(h.check_server_key(key.public_key()).await.unwrap());
+    let key = PublicKeyOrCertificate::from(key.public_key().clone());
+    let other = PublicKeyOrCertificate::from(other.public_key().clone());
+    assert!(h.check_server_key(&key).await.unwrap());
+    assert!(h.check_server_key(&key).await.unwrap());
     assert!(tunnelnest::recovery::permanent(
-        &h.check_server_key(other.public_key()).await.unwrap_err()
+        &h.check_server_key(&other).await.unwrap_err()
     ));
     let mut reconnected = HostVerifier { first: state, ..h };
     assert!(tunnelnest::recovery::permanent(
-        &reconnected
-            .check_server_key(other.public_key())
-            .await
-            .unwrap_err()
+        &reconnected.check_server_key(&other).await.unwrap_err()
     ));
 }
 #[tokio::test]

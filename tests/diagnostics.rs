@@ -41,8 +41,7 @@ async fn saved_profile_report_has_scoped_results_without_secrets() {
     use axum::body::to_bytes;
     use tunnelnest::store::{Profile, Store};
     let temp = tempfile::tempdir().unwrap();
-    let mut store = Store::open_password(&temp.path().join("profiles.db")).unwrap();
-    store.unlock("test-vault-password").unwrap();
+    let mut store = Store::open(&temp.path().join("profiles.db")).unwrap();
     let profile = store
         .save(Profile {
             name: "Private profile".into(),

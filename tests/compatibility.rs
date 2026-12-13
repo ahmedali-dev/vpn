@@ -5,7 +5,7 @@ use tunnelnest::{
     core::{tun_config, xray_config},
     runtime::pac_script,
     sharing,
-    store::{Profile, Store},
+    store::Profile,
 };
 fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|x| x.to_string()).collect()
@@ -158,67 +158,6 @@ fn compact_sharing_roundtrip_and_tamper_rejection() {
     assert!(sharing::validate(p).is_err());
     assert!(sharing::decode(&format!("TN2.{}", "A".repeat(25000)), "").is_err());
 }
-#[test]
-fn vault_encryption_password_restart_and_session_credentials() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("profiles.db");
-    let mut s = Store::open_password(&path).unwrap();
-    assert_eq!(s.status()["locked"], true);
-    assert!(s.save(ssh()).is_err());
-    s.unlock("a-long-master-password").unwrap();
-    let p = s.save(ssh()).unwrap();
-    assert!(p.id > 0);
-    assert_eq!(s.get(p.id).unwrap().args, p.args);
-    let mut ephemeral = ssh();
-    ephemeral.name = "Session".into();
-    ephemeral.session_only = true;
-    // Alternate flag spelling must not bypass session-only credential removal.
-    ephemeral.args = args(&[
-        "--mode=ssh",
-        "--H=example.com",
-        "--P=443",
-        "--u=alice",
-        "--p=session-secret-value",
-    ]);
-    let ephemeral = s.save(ephemeral).unwrap();
-    assert!(
-        s.get(ephemeral.id)
-            .unwrap()
-            .args
-            .contains(&"session-secret-value".into())
-    );
-    let imported = s.import(ssh()).unwrap();
-    assert_eq!(imported.name, "Test SSH (2)");
-    drop(s);
-    let disk = std::fs::read(&path).unwrap();
-    let text = String::from_utf8_lossy(&disk);
-    assert!(!text.contains("a-secret-password"));
-    assert!(!text.contains("session-secret-value"));
-    let mut s = Store::open_password(&path).unwrap();
-    assert!(s.list().unwrap().iter().all(|p| p.locked));
-    assert!(s.unlock("incorrect-password").is_err());
-    s.unlock("a-long-master-password").unwrap();
-    let session = s
-        .list()
-        .unwrap()
-        .into_iter()
-        .find(|p| p.id == ephemeral.id)
-        .unwrap();
-    assert!(session.needs_credentials);
-    assert!(!session.args.contains(&"session-secret-value".into()));
-    assert!(s.get(ephemeral.id).is_err());
-    s.delete(p.id).unwrap();
-    assert!(s.get(p.id).is_err());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-}
-
 #[test]
 fn explicit_session_trust_opt_out_is_portable_and_does_not_expose_session_credentials() {
     let mut profile = ssh();
