@@ -52,3 +52,54 @@ html[data-theme="dark"] .connectionSummary>.selectedConnection{border-color:#849
 #notificationsDialog #notificationStatus{margin:0}
 #notificationsDialog #notificationStatus:empty{display:none}
 @media(max-width:600px){#notificationsDialog{width:calc(100vw - 20px);max-height:calc(100dvh - 20px)}#notificationsDialog .notificationSettingsBody{gap:10px;padding:17px 16px}#notificationsDialog .notificationActions{display:grid;grid-template-columns:1fr}#notificationsDialog .notificationActions button{width:100%}}
+
+/* Stable background and glass fallbacks for older native webviews. */
+html,
+body {
+  background-color: #edf2f8;
+}
+
+html[data-theme="dark"],
+html[data-theme="dark"] body {
+  background-color: #0b1220;
+}
+
+@supports not (background: radial-gradient(ellipse at center, #fff 0%, #000 100%)) {
+  html,
+  body {
+    background-image: none !important;
+  }
+
+  .dashboard > .profileLibrary {
+    background-color: #fff;
+  }
+
+  .dashboard > .connectionSummary {
+    background-color: #f4f7fc;
+  }
+
+  html[data-theme="dark"] .dashboard > .profileLibrary,
+  html[data-theme="dark"] .dashboard > .connectionSummary {
+    background-color: #17233a;
+  }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .appHeader,
+  .dashboard > .profileLibrary {
+    background: #fff;
+  }
+
+  #profileActionsMenu {
+    background: #f4f7fc;
+  }
+
+  html[data-theme="dark"] .appHeader,
+  html[data-theme="dark"] .dashboard > .profileLibrary {
+    background: #17233a;
+  }
+
+  html[data-theme="dark"] #profileActionsMenu {
+    background: #17243d;
+  }
+}
