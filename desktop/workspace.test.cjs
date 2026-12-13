@@ -5,7 +5,7 @@ function page(){
  const element=id=>{
   if(!elements.has(id))elements.set(id,{value:'',textContent:'',checked:false,hidden:true,open:false,
    setAttribute(){},addEventListener(){},dispatchEvent(){},reset(){},focus(){},append(){},
-   classList:{add(){},remove(){},toggle(){}},showModal(){this.open=true},close(){this.open=false}});
+   dataset:{},className:'',classList:{add(){},remove(){},toggle(){}},showModal(){this.open=true},close(){this.open=false}});
   return elements.get(id);
  };
  const context=vm.createContext({document:{getElementById:element,querySelectorAll:()=>[],querySelector:()=>element('connectionView'),addEventListener(){}},
@@ -145,12 +145,12 @@ test('profile diagnostics sends only a saved profile ID and renders stages as te
  assert.match(current.element('profileDiagnosticsResults').textContent,/May belong to a different profile/);
  assert.equal(current.element('downloadProfileDiagnostics').disabled,false);
 });
-test('locked profiles and missing selection cannot start diagnostic network requests',async()=>{
+test('legacy locked profiles and missing selection cannot start diagnostic network requests',async()=>{
  const current=page();
  await vm.runInContext('runProfileDiagnostics(undefined)',current.context);
  assert.match(current.element('pageError').textContent,/Select a saved profile/);
  await vm.runInContext('runProfileDiagnostics({id:7,locked:true})',current.context);
- assert.equal(current.element('vaultNotice').hidden,false);assert.equal(current.requests(),0);
+ assert.match(current.element('pageError').textContent,/Remove the old encrypted profiles/);assert.equal(current.requests(),0);
 });
 test('failed profile diagnostic requests do not leave an exportable stale report',async()=>{
  const current=page();current.context.fetch=async()=>{throw new Error('Control unavailable')};

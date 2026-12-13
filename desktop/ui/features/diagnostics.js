@@ -16,7 +16,7 @@ async function runProfileDiagnostics(profile) {
     return;
   }
   if (profile.locked) {
-    showOperationMessage("Remove the old encrypted profiles before diagnosing a new profile.", "error");
+    $("pageError").textContent = "Remove the old encrypted profiles before diagnosing a new profile.";
     return;
   }
   profileDiagnosticBusy = true;

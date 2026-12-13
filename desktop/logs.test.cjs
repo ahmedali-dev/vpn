@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
-test('Logs button is between All profiles and V2Ray and opens saved log files',async()=>{
- const html=fs.readFileSync(__dirname+'/ui/index.html','utf8');assert.ok(html.indexOf('data-filter="all"')<html.indexOf('id="logsNav"'));assert.ok(html.indexOf('id="logsNav"')<html.indexOf('data-filter="xray"'));
+test('Logs icon is in the app header and opens saved log files',async()=>{
+ const html=fs.readFileSync(__dirname+'/ui/index.html','utf8');assert.match(html,/<header[^>]*>[\s\S]*?id="logsNav"[\s\S]*?<\/header>/);assert.match(html,/id="logsNav"[^>]*aria-label="Open saved logs"/);
  const elements=new Map(),requests=[];
  const element=id=>{if(!elements.has(id))elements.set(id,{value:id==='savedLogLevel'?'all':'',textContent:'',checked:false,hidden:false,open:false,dataset:{},options:[],addEventListener(){},reset(){},dispatchEvent(){},classList:{add(){},remove(){},toggle(){}},showModal(){this.open=true},close(){this.open=false},replaceChildren(){this.options=[];this.value=''},append(option){this.options.push(option);if(!this.value)this.value=option.value}});return elements.get(id)};
  const context=vm.createContext({document:{getElementById:element,querySelectorAll:()=>[],addEventListener(){},querySelector:()=>element('connectionView'),createElement:()=>({value:'',textContent:''})},location:{hash:'#test',pathname:'/'},TunnelNestProfileOptions:require('./ui/profile-options.js'),history:{replaceState(){}},TextDecoder,TextEncoder,atob,btoa,setTimeout(){},clearTimeout(){},fetch:async(url,request)=>{requests.push(url);return{ok:true,json:async()=>url==='/api/logs'?{directory:'/local/logs',files:[{name:'tunnelnest-test.log',size:1024}]}:{name:'tunnelnest-test.log',text:'2026 [INFO] [SSH] Authenticated\n2026 [ERROR] [TLS] Certificate rejected\n'}}}});
