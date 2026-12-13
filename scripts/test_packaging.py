@@ -169,7 +169,7 @@ class PackagingTests(unittest.TestCase):
                 names = contents.getnames()
                 for member in contents:
                     self.assertEqual((member.uid, member.gid), (0, 0))
-        elif distro == 'fedora-44':
+        elif distro in ('fedora-44', 'fedora-45'):
             metadata = subprocess.check_output(['rpm', '-qpi', str(package)], text=True)
             names = subprocess.check_output(['rpm', '-qpl', str(package)], text=True)
             owners = subprocess.check_output(['rpm', '-qp', '--queryformat', '[%{FILEUSERNAME}:%{FILEGROUPNAME}\n]', str(package)], text=True)

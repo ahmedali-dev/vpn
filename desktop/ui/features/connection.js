@@ -37,9 +37,13 @@ async function startConnection(values) {
     rememberRecentProfile(activeProfileId);
   } catch (error) {
     connectionState = "error";
-    $("pageError").textContent = error.message;
-    $("error").textContent = error.message;
-    $("logs").textContent = "Connection failed: " + error.message;
+    const detail = String(error?.message || error || "Unknown connection error");
+    const friendlyError = /password.{0,40}auth|auth.{0,40}password/i.test(detail)
+      ? "The SSH server rejected the password. Check the username and password, and confirm that password login is enabled."
+      : detail;
+    $("pageError").textContent = friendlyError;
+    $("error").textContent = friendlyError;
+    $("logs").textContent = "Connection failed: " + friendlyError;
   } finally {
     busy = false;
     renderProfiles();

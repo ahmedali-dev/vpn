@@ -62,6 +62,23 @@ def main():
     env['OPENSSL_DIR'] = openssl
     env['OPENSSL_STATIC'] = '1'
     env['TUNNEL_PACKAGE_TARGET'] = 'darwin-' + arch
+    runtime = ROOT / 'dist/runtime' / env['TUNNEL_PACKAGE_TARGET']
+    runtime.mkdir(parents=True, exist_ok=True)
+    if not args.no_cores:
+        if args.reuse_cores:
+            manifest = runtime / 'core-manifest.json'
+            expected = {'XTLS/Xray-core', 'SagerNet/sing-box'}
+            try:
+                verified = {item['repository'] for item in json.loads(manifest.read_text()) if item['target'] == env['TUNNEL_PACKAGE_TARGET'] and item.get('sha256')}
+            except (OSError, ValueError, KeyError, TypeError):
+                parser.error('No valid previously verified core manifest is available for this target.')
+            if verified != expected:
+                parser.error('The cached core manifest must contain verified Xray and sing-box releases for this target.')
+            print('Reusing the verified local networking cores; skipping GitHub downloads.', flush=True)
+        else:
+            run([sys.executable, ROOT / 'scripts/fetch-cores.py'], cwd=ROOT, env=env)
+        for name in ('xray', 'sing-box'):
+            run([runtime / 'cores' / name, 'version'], stdout=subprocess.DEVNULL)
     build = [cargo, 'build', '--locked', '--features', 'desktop']
     if not args.debug:
         build.append('--release')
@@ -74,24 +91,7 @@ def main():
     linked = subprocess.check_output(['otool', '-L', str(executable)], text=True)
     if any(prefix in line for line in linked.splitlines()[1:] for prefix in ('/opt/homebrew/', '/usr/local/opt/')):
         parser.exit(1, 'App depends on Homebrew dynamic libraries; rebuild with static OpenSSL.\n')
-    runtime = ROOT / 'dist/runtime' / env['TUNNEL_PACKAGE_TARGET']
-    runtime.mkdir(parents=True, exist_ok=True)
     shutil.copy2(executable, runtime / 'tunnel')
-    if not args.no_cores:
-        if args.reuse_cores:
-            manifest = runtime / 'core-manifest.json'
-            expected = {('XTLS/Xray-core', 'v26.3.27'), ('SagerNet/sing-box', 'v1.14.3')}
-            try:
-                verified = {(item['repository'], item['version']) for item in json.loads(manifest.read_text()) if item['target'] == env['TUNNEL_PACKAGE_TARGET']}
-            except (OSError, ValueError, KeyError, TypeError):
-                parser.error('No valid previously verified core manifest is available for this target.')
-            if verified != expected:
-                parser.error('The cached core manifest does not match the required Xray and sing-box versions.')
-            print('Reusing the verified local networking cores; skipping GitHub downloads.', flush=True)
-        else:
-            run([sys.executable, ROOT / 'scripts/fetch-cores.py'], cwd=ROOT, env=env)
-        for name in ('xray', 'sing-box'):
-            run([runtime / 'cores' / name, 'version'], stdout=subprocess.DEVNULL)
     version = package_version((ROOT / 'Cargo.toml').read_text())
     output = ROOT / 'dist/macos'
     output.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,7 @@ NAME = 'tunnelnest-rust'
 DEPS = {
     'ubuntu-24.04': ['libc6', 'libgcc-s1', 'libstdc++6', 'libgtk-3-0t64', 'libwebkit2gtk-4.1-0', 'libssl3t64', 'libdbus-1-3', 'pkexec', 'iproute2'],
     'fedora-44': ['gtk3', 'webkit2gtk4.1', 'openssl-libs', 'dbus-libs', 'polkit', 'iproute'],
+    'fedora-45': ['gtk3', 'webkit2gtk4.1', 'openssl-libs', 'dbus-libs', 'polkit', 'iproute'],
     'arch': ['gtk3', 'webkit2gtk-4.1', 'openssl', 'dbus', 'polkit', 'iproute2'],
 }
 
@@ -93,7 +94,8 @@ def build_package(root, runtime, target, distro, version, output):
             control.chmod(0o644)
             package = output / f'{NAME}_{version}-1_ubuntu24.04_{deb_arch}.deb'
             subprocess.run(['dpkg-deb', '--build', '--root-owner-group', str(payload), str(package)], check=True)
-        elif distro == 'fedora-44':
+        elif distro in ('fedora-44', 'fedora-45'):
+            fedora_version = distro.removeprefix('fedora-')
             top = work / 'rpm'
             for directory in ('BUILD', 'BUILDROOT', 'RPMS', 'SOURCES', 'SPECS', 'SRPMS'):
                 (top / directory).mkdir(parents=True)
@@ -102,7 +104,7 @@ def build_package(root, runtime, target, distro, version, output):
             spec = top / 'SPECS/tunnelnest.spec'
             spec.write_text(f'''Name: {NAME}
 Version: {version}
-Release: 1.fc44
+Release: 1.fc{fedora_version}
 Summary: TunnelNest native Rust desktop and tunnel engine
 License: LicenseRef-TunnelNest AND MPL-2.0 AND GPL-3.0-or-later
 BuildArch: {arch}

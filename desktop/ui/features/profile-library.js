@@ -1,6 +1,11 @@
-async function confirmProfileDelete(name) {
+async function confirmProfileDelete(name, willDisconnect = false) {
   const dialog = $("profileDeleteDialog");
-  $("profileDeleteText").textContent = `Delete “${name}” from this device?`;
+  $("profileDeleteText").textContent = willDisconnect
+    ? `“${name}” is connected. TunnelNest will disconnect it, then delete this profile from this device.`
+    : `Delete “${name}” from this device?`;
+  $("confirmProfileDelete").textContent = willDisconnect
+    ? "Disconnect & delete"
+    : "Delete from this device";
   return new Promise((resolve) => {
     let accepted = false;
     dialog.onclose = () => resolve(accepted);
@@ -202,18 +207,43 @@ function renderProfiles() {
     del.className = "textbutton danger";
     del.type = "button";
     del.innerHTML = actionIcon("trash") + "<span>Delete</span>";
-    del.disabled = selected && isRunning();
     del.onclick = async () => {
-      if (!(await confirmProfileDelete(p.name))) return;
-      showOperationMessage(`Deleting “${p.name}” from this device…`);
+      const connected = activeProfileId === p.id && isRunning();
+      if (!(await confirmProfileDelete(p.name, connected))) return;
+      del.disabled = true;
+      showOperationMessage(
+        connected
+          ? `Disconnecting “${p.name}” before deleting…`
+          : `Deleting “${p.name}” from this device…`,
+      );
       try {
+        if (connected) {
+          await api("stop", {});
+          for (let attempt = 0; attempt < 12 && isRunning(); attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            await poll();
+          }
+          if (isRunning())
+            throw new Error("The connection is still stopping. The profile was not deleted; wait for disconnect and retry.");
+        }
         await api("profiles/delete", { id: p.id });
         if (activeProfileId === p.id) activeProfileId = 0;
+        if (currentProfileId === p.id) currentProfileId = 0;
+        if (selectedProfileId === p.id) selectedProfileId = 0;
+        try {
+          const recent = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]");
+          localStorage.setItem(
+            "tunnelnest.recentProfiles",
+            JSON.stringify(recent.filter((id) => Number(id) !== Number(p.id))),
+          );
+        } catch {}
         await loadProfiles();
         showOperationMessage(`“${p.name}” deleted from this device.`, "success");
       } catch (e) {
         const reason = typeof e === "string" ? e : e?.message || "Unexpected error. Please retry.";
         showOperationMessage(`Could not delete “${p.name}”: ${reason}`, "error");
+      } finally {
+        del.disabled = false;
       }
     };
     const share = document.createElement("button");

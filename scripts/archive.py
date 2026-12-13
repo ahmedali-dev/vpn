@@ -10,7 +10,7 @@ from version import VERSION, package_version
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 TARGETS = ('linux-x64', 'linux-arm64', 'win32-x64')
-DISTROS = ('ubuntu-24.04', 'fedora-44', 'arch')
+DISTROS = ('ubuntu-24.04', 'fedora-44', 'fedora-45', 'arch')
 
 
 def main():
@@ -47,6 +47,7 @@ def main():
             commands = {
                 'ubuntu-24.04': 'sudo apt install libgtk-3-0t64 libwebkit2gtk-4.1-0 libssl3t64 libdbus-1-3 pkexec',
                 'fedora-44': 'sudo dnf install gtk3 webkit2gtk4.1 openssl-libs dbus-libs polkit',
+                'fedora-45': 'sudo dnf install gtk3 webkit2gtk4.1 openssl-libs dbus-libs polkit',
                 'arch': 'sudo pacman -S gtk3 webkit2gtk-4.1 openssl dbus polkit',
             }
             launch = ('Linux: run ./tunnel --desktop. Built for ' + (args.distro or 'the build host')

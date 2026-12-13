@@ -58,7 +58,7 @@ if [[ "$1" == -c ]]; then echo 1.3.0; fi''')
         path.chmod(0o755)
 
     def run_script(self, distro='ubuntu', args=(), script='build_for_all.sh'):
-        version = {'ubuntu': '24.04', 'fedora': '44', 'arch': ''}[distro]
+        version = {'ubuntu': '24.04', 'fedora': '45', 'arch': ''}[distro]
         self.release.write_text(f'ID={distro}\nVERSION_ID={version}\n')
         return subprocess.run(['bash', str(self.scripts / script), *args], env=self.env,
                               capture_output=True, text=True)
@@ -80,7 +80,7 @@ if [[ "$1" == -c ]]; then echo 1.3.0; fi''')
 
     def test_missing_dependencies_are_installed_before_fetch_build_and_package(self):
         for distro, manager, package_format in [('ubuntu', 'apt-get', 'ubuntu-24.04'),
-                                               ('fedora', 'dnf', 'fedora-44'),
+                                               ('fedora', 'dnf', 'fedora-45'),
                                                ('arch', 'pacman', 'arch')]:
             with self.subTest(distro=distro):
                 self.env.update(MOCK_MISSING='git', MOCK_RUST='missing')

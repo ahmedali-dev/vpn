@@ -8,9 +8,22 @@ function setMode() {
   const ssh = $("mode").value === "ssh";
   $("ray").hidden = ssh;
   $("ssh").hidden = !ssh;
+  for (const tab of document.querySelectorAll("[data-editor-mode]")) {
+    const selected = tab.dataset.editorMode === (ssh ? "ssh" : "xray");
+    tab.classList.toggle("selected", selected);
+    tab.setAttribute("aria-selected", String(selected));
+  }
+  $("editorModeBadge").textContent = ssh ? "SSH / TLS" : "V2Ray";
+  $("editorTitle").textContent = `${currentProfileId ? "Edit" : "Add"} ${ssh ? "SSH / TLS" : "V2Ray"} profile`;
   refreshTrust();
 }
 $("mode").onchange = setMode;
+for (const tab of document.querySelectorAll("[data-editor-mode]")) {
+  tab.addEventListener("click", () => {
+    $("mode").value = tab.dataset.editorMode;
+    $("mode").dispatchEvent(new Event("change"));
+  });
+}
 $("pinMode").onchange = () => {
   $("manualPin").hidden = $("pinMode").value !== "manual";
   $("insecureNotice").hidden = $("pinMode").value !== "insecure";
@@ -193,9 +206,8 @@ function showProfiles() {
 }
 function showEditor() {
   if (savedProfiles.find((p) => p.id === currentProfileId)?.locked) return;
-  $("editorTitle").textContent = currentProfileId
-    ? "Edit profile"
-    : "Add profile";
+  const isSshProfile = $("mode").value === "ssh";
+  $("editorTitle").textContent = `${currentProfileId ? "Edit" : "Add"} ${isSshProfile ? "SSH / TLS" : "V2Ray"} profile`;
   $("profilesNav").classList.remove("selected");
   $("newProfileNav").classList.add("selected");
   refreshDropdowns();

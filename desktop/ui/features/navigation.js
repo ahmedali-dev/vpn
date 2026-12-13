@@ -76,7 +76,6 @@ function setupWorkspaceControls() {
   $("reopenConnectionLog").onclick = () => { connectionLogDismissed = false; connectionLogCompact = false; updateDashboard(); };
   $("connectionLogDialog").addEventListener("cancel", () => { connectionLogDismissed = true; updateDashboard(); });
   $("reconnectConnection").onclick = async () => { const args = [...lastStartedArgs]; if (!args.length || busy) return; await stopConnection(); await startConnection(args); };
-  $("overview").querySelector("footer > span").textContent = "LOCAL PROFILE LIBRARY";
   $("expandLog").onclick = () => { connectionLogCompact = !connectionLogCompact; $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize"; $("expandLog").setAttribute("aria-expanded", String(!connectionLogCompact)); updateDashboard(); };
   trigger.addEventListener("keydown", (event) => {
     if (menu.hidden && ["ArrowDown", "ArrowUp"].includes(event.key)) {

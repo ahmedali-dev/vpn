@@ -19,7 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use russh::client;
 use russh::keys::HashAlg;
-use russh::keys::PublicKey;
+use russh::keys::PublicKeyOrCertificate;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -177,15 +177,16 @@ impl HostVerifier {
 }
 impl client::Handler for HostVerifier {
     type Error = anyhow::Error;
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool> {
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool> {
+        let public_key = key.public_key();
+        let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
         if let Some(r) = &self.report {
             r.event(
                 "INFO",
                 "SSH",
                 format!(
                     "Server host key: {fingerprint}; algorithm={}",
-                    key.algorithm()
+                    public_key.algorithm()
                 ),
             );
         }
@@ -236,7 +237,7 @@ impl client::Handler for HostVerifier {
             return Ok(true);
         }
         let path = std::path::Path::new(&self.known_hosts);
-        let trusted = russh::keys::check_known_hosts_path(&self.host, self.port, key, path)
+        let trusted = russh::keys::check_known_hosts_path(&self.host, self.port, &public_key, path)
             .context("SSH known_hosts verification failed (unknown or changed key)")
             .context(PermanentFailure::Identity)?;
         if let Some(r) = &self.report {

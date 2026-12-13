@@ -1,6 +1,6 @@
 [package]
 name = "tunnelnest"
-version = "3.1.2"
+version = "4.0.0"
 edition = "2024"
 description = "TunnelNest Rust tunnel engine and local desktop control service"
 
@@ -34,7 +34,7 @@ percent-encoding = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-russh = { version = "0.54", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "rsa", "flate2"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-native-certs = "0.8"
 scrypt = "0.11"

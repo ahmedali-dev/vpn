@@ -82,7 +82,7 @@ Live third-party VPN connections, native authorization prompts, and actual route
 Run the matching script from the application checkout. All scripts use the version already set in `Cargo.toml`, fetch checksum-verified networking cores, build the Tauri desktop app, and write packages/checksums to `dist/release/`.
 
 ```sh
-# Linux: automatically choose Ubuntu 24.04, Fedora 44, or Arch.
+# Linux: automatically choose Ubuntu 24.04, Fedora 44 or 45, or Arch.
 bash scripts/build_for_all.sh
 # Or choose a single distribution explicitly:
 bash scripts/build_for_ubuntu.sh
@@ -110,7 +110,7 @@ These scripts require x86_64/AMD64 hosts, with ARM64 additionally supported on U
 
 ### Build Windows, DEB, RPM, and Arch packages without publishing
 
-GitHub Actions builds Windows x64 (`.zip` containing `tunnel.exe`), Ubuntu 24.04 x64 (`.deb`), Fedora 44 x64 (`.rpm`), and Arch Linux x64 (`.pkg.tar.zst`). Portable Linux `.tar.gz` files are retained. The package installs a `tunnelnest` launcher, application-menu entry, icon, and networking cores. A separate workflow validates macOS Intel builds; macOS is excluded from published release assets.
+GitHub Actions builds Windows x64 (`.zip` containing `tunnel.exe`), Ubuntu 24.04 x64 (`.deb`), Fedora 44 or 45 x64 (`.rpm`), and Arch Linux x64 (`.pkg.tar.zst`). Portable Linux `.tar.gz` files are retained. The package installs a `tunnelnest` launcher, application-menu entry, icon, and networking cores. A separate workflow validates macOS Intel builds; macOS is excluded from published release assets.
 
 You can trigger all platforms from a Mac. Install GitHub CLI and authenticate, then install the workflow at the actual repository root:
 
@@ -141,7 +141,7 @@ export OPENSSL_STATIC=0 TUNNEL_PACKAGE_TARGET=linux-x64
 python3 scripts/fetch-cores.py
 python3 scripts/build.py
 python3 scripts/archive.py --target linux-x64 --distro ubuntu-24.04 --version 1.3.0 --native-package
-# Fedora: replace --distro with fedora-44 (requires rpm-build).
+# Fedora: replace --distro with fedora-45 (requires rpm-build).
 # Arch: replace --distro with arch (requires base-devel and zstd).
 ```
 
@@ -178,14 +178,14 @@ If this project has no Git repository, the script initializes one. If there is n
 
 The script stages the project, shows the actual changes, and asks before committing and pushing. Cancellation leaves the local version changes staged. After confirmation, it commits, creates a `rust-vX.Y.Z` tag, and atomically pushes the branch and tag. Existing local/remote tags are refused; pushes are never forced. Build outputs and dependencies remain excluded by the existing `.gitignore` files.
 
-The root `.github/workflows/rust-release.yml` reacts to `rust-v*` tags. It checks the version, installs dependencies, downloads verified cores, runs the Rust and interface tests, and builds Ubuntu 24.04 x64, Fedora 44 x64, Arch Linux x64, and Windows x64. The three Linux jobs compile inside Ubuntu, Fedora, or Arch containers with their own native development libraries. macOS is excluded from the release workflow. Runner labels follow [GitHub's hosted runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Private repositories use your account's Actions minutes.
+The root `.github/workflows/rust-release.yml` reacts to `rust-v*` tags. It checks the version, installs dependencies, downloads verified cores, runs the Rust and interface tests, and builds Ubuntu 24.04 x64, Fedora 44 or 45 x64, Arch Linux x64, and Windows x64. The three Linux jobs compile inside Ubuntu, Fedora, or Arch containers with their own native development libraries. macOS is excluded from the release workflow. Runner labels follow [GitHub's hosted runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Private repositories use your account's Actions minutes.
 
 Only after all four builds succeed for a tag push does the publish job create a draft release, upload the three native Linux packages, four portable archives and `SHA256SUMS.txt`, and publish it. Manual runs skip publication. Failed uploads leave a draft that a workflow rerun can resume; already published releases are never overwritten. Optional release notes belong in `release-notes/rust-vX.Y.Z.md`. Otherwise the workflow generates brief runtime instructions. Linux packages use their distribution's OpenSSL, GTK 3, WebKitGTK 4.1, and D-Bus libraries. Arch targets the rolling release at build time. All packages and archives include the required networking cores and their license files.
 
 The versioning, build, packaging, push, and release steps run only when you explicitly execute the script and approve its prompt. Remote Actions execution and all platform builds must still be verified on your GitHub repository.
 
 
-Linux release builds use Ubuntu 24.04, Fedora 44, and official Arch Linux containers, all on x86_64 runners. Windows uses an x64 runner. No ARM64, 32-bit, or macOS release assets are built. The workflow uses Fedora's `webkit2gtk4.1-devel` and Arch's `webkit2gtk-4.1` development packages. Packaging verifies that the app, Xray, and sing-box match the selected architecture.
+Linux release builds use Ubuntu 24.04, Fedora 44 or 45, and official Arch Linux containers, all on x86_64 runners. Windows uses an x64 runner. No ARM64, 32-bit, or macOS release assets are built. The workflow uses Fedora's `webkit2gtk4.1-devel` and Arch's `webkit2gtk-4.1` development packages. Packaging verifies that the app, Xray, and sing-box match the selected architecture.
 
 ## Desktop appearance and dropdowns
 

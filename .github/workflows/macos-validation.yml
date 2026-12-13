@@ -61,7 +61,7 @@ jobs:
           path: dist/core-downloads
           key: cores-${{ runner.os }}-${{ env.TUNNEL_PACKAGE_TARGET }}-${{ hashFiles('scripts/fetch-cores.py') }}
           restore-keys: cores-${{ runner.os }}-${{ env.TUNNEL_PACKAGE_TARGET }}-
-      - name: Verified matching cores
+      - name: Fetch latest checksum-verified cores
         run: python3 scripts/fetch-cores.py
       - name: Rust checks and local transport tests
         run: |

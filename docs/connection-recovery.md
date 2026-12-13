@@ -39,7 +39,7 @@ The TLS handshake retains its existing thirty-second deadline; TLS discovery ret
 
 Automated tests cover network change debouncing, DNS rotation, preservation of identity checks, readiness delays/timeouts/cancellation, child crashes during pending probes, rejected core configurations, MTU/routing policy generation, profile option validation, and soak report calculations. Core schema/DNS tests use bundled binaries when available.
 
-Live acceptance tests must run on Windows x64, Ubuntu 24.04 x64, Fedora 44 x64, and Arch x64. Test each of SSH proxy, SSH full-device, Xray proxy and Xray full-device. Live Windows/Linux routing and eight-hour runs have not been performed by adding the harness. Use [vpn-stability-testing.md](vpn-stability-testing.md) for the exact procedure. Endpoint failover is outside this change.
+Live acceptance tests must run on Windows x64, Ubuntu 24.04 x64, Fedora 44 or 45 x64, and Arch x64. Test each of SSH proxy, SSH full-device, Xray proxy and Xray full-device. Live Windows/Linux routing and eight-hour runs have not been performed by adding the harness. Use [vpn-stability-testing.md](vpn-stability-testing.md) for the exact procedure. Endpoint failover is outside this change.
 
 ## WebSocket/UDP stream diagnostics and rolling helper logs
 

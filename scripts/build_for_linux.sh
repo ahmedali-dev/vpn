@@ -25,8 +25,8 @@ case "$expected" in
     packages=(git curl ca-certificates python3 build-essential pkg-config libssl-dev libdbus-1-dev libgtk-3-dev libwebkit2gtk-4.1-dev tar gzip unzip zstd dpkg-dev desktop-file-utils pkexec iproute2)
     ;;
   fedora)
-    [[ "${VERSION_ID:-}" == 44 ]] || fail 'Fedora packaging requires Fedora 44.'
-    distro=fedora-44
+    [[ "${VERSION_ID:-}" == 44 || "${VERSION_ID:-}" == 45 ]] || fail 'Fedora packaging requires Fedora 44 or 45.'
+    distro="fedora-${VERSION_ID}"
     packages=(git curl-minimal ca-certificates python3 gcc gcc-c++ make perl pkgconf-pkg-config openssl-devel dbus-devel gtk3-devel webkit2gtk4.1-devel tar gzip unzip zstd which rpm-build desktop-file-utils polkit iproute)
     ;;
   arch)

@@ -13,7 +13,7 @@ case "$(uname -s)" in
     . /etc/os-release
     case "${ID:-}" in
       ubuntu|fedora|arch) exec bash "$scripts/build_for_${ID}.sh" "$@" ;;
-      *) echo 'Supported Linux distributions: Ubuntu 24.04, Fedora 44, Arch.' >&2; exit 1 ;;
+      *) echo 'Supported Linux distributions: Ubuntu 24.04, Fedora 44/45, Arch.' >&2; exit 1 ;;
     esac ;;
   MINGW*|MSYS*|CYGWIN*)
     powershell=()
