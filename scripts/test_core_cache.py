@@ -24,10 +24,11 @@ class CoreCacheTests(unittest.TestCase):
             root=Path(directory)
             cache=root/'cache'
             cache.mkdir()
-            file=cache/'fixture.zip'
+            digest=hashlib.sha256(data).hexdigest()
+            file=cache/(digest+'-fixture.zip')
             file.write_bytes(data)
-            asset={'digest':'sha256:'+hashlib.sha256(data).hexdigest(),'browser_download_url':'https://example.invalid/never-requested'}
-            task=('linux-x64','XTLS/Xray-core','fixture.zip',asset)
+            asset={'digest':'sha256:'+digest,'browser_download_url':'https://example.invalid/never-requested'}
+            task=('linux-x64','XTLS/Xray-core','fixture.zip','v26.3.27',asset)
             with mock.patch.dict(os.environ,{'TUNNEL_CORE_CACHE_DIR':str(cache)}), mock.patch.object(fetcher,'ROOT',root), mock.patch.object(fetcher,'get',side_effect=AssertionError('unexpected network access')):
                 manifest=fetcher.fetch(task)
                 self.assertEqual(manifest['sha256'],hashlib.sha256(data).hexdigest())
