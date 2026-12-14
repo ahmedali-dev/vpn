@@ -125,7 +125,9 @@ pub async fn certificate_pin(
     ca: &str,
     version: &str,
 ) -> Result<String> {
-    let stream: BoxStream = Box::new(TcpStream::connect(authority(host, port)).await?);
+    let socket = TcpStream::connect(authority(host, port)).await?;
+    super::ssh::enable_tcp_keepalive(&socket);
+    let stream: BoxStream = Box::new(socket);
     let mut b = SslConnector::builder(SslMethod::tls_client())?;
     b.set_min_proto_version(Some(if version == "tls1.3" {
         SslVersion::TLS1_3

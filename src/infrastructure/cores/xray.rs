@@ -68,7 +68,21 @@ pub fn xray_config(c: &Config, p: &Protocol, pin: Option<&str>) -> Value {
     } else if p.security == "reality" {
         stream["realitySettings"] = json!({"serverName":p.effective_sni,"fingerprint":if p.fingerprint.is_empty(){"chrome"}else{&p.fingerprint},"password":p.reality_public_key,"shortId":p.reality_short_id,"spiderX":p.reality_spider_x,"show":false});
     }
-    let mut config = json!({"log":{"loglevel":"info"},"inbounds":[{"listen":"127.0.0.1","port":c.socks_port(),"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":[{"protocol":p.protocol,"settings":settings,"streamSettings":stream},{"protocol":"freedom","tag":"direct"}],"routing":{"domainStrategy":"IPIfNonMatch","rules":[{"type":"field","outboundTag":"direct","domain":["geosite:private"]}]}});
+    // domainStrategy AsIs: the only domain rule is geosite:private, and there
+    // are no IP rules, so IPIfNonMatch would only make Xray resolve unmatched
+    // domains with the local resolver before routing (a DNS leak outside the
+    // tunnel). With AsIs, domain destinations are passed to the outbound
+    // server, which resolves them remotely; geosite:private names still match
+    // by domain and go direct as intended. The explicit dns section pins
+    // Xray's internal resolver (used for any name Xray itself must resolve)
+    // to the configured server instead of the system resolver. In TUN mode
+    // sing-box additionally hijacks port 53 into the tunnel, so application
+    // DNS never reaches the physical interface either way. Packet-capture
+    // confirmation on a real network remains a live check.
+    // policy: handshake/idle limits raised for lossy links (Xray defaults are
+    // handshake 60s, connIdle 300s, uplink/downlinkOnly 1s); bufferSize is
+    // capped well below the 10240 KiB default to bound per-connection memory.
+    let mut config = json!({"log":{"loglevel":c.xray_log_level()},"dns":{"servers":[c.tun_dns_server()],"disableCache":false},"policy":{"levels":{"0":{"handshake":90,"connIdle":600,"uplinkOnly":5,"downlinkOnly":5,"bufferSize":2048}}},"inbounds":[{"listen":"127.0.0.1","port":c.socks_port(),"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":[{"protocol":p.protocol,"settings":settings,"streamSettings":stream},{"protocol":"freedom","tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","outboundTag":"direct","domain":["geosite:private"]}]}});
     if c.boolean("block-quic") {
         config["outbounds"]
             .as_array_mut()

@@ -68,6 +68,10 @@ pub const FLAGS: &[&str] = &[
     "-tun-address4",
     "-tun-address6",
     "-tun-stack",
+    // Append only (v4.2): indices above are the existing wire format.
+    "-ssh-pool-size",
+    "-tun-dns-server",
+    "-xray-log-level",
 ];
 const MAX: usize = 65536;
 fn boolean(f: &str) -> bool {

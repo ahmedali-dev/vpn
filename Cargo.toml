@@ -1,6 +1,6 @@
 [package]
 name = "tunnelnest"
-version = "4.1.5"
+version = "5.0.0"
 edition = "2024"
 description = "TunnelNest Rust tunnel engine and local desktop control service"
 
@@ -34,7 +34,16 @@ percent-encoding = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-russh = { version = "0.66", default-features = false, features = ["ring", "rsa", "flate2"] }
+# default-features is off to keep the build small, but the cipher/kex/key/MAC
+# features below must stay on: without them russh only speaks ChaCha20-Poly1305
+# and fails against OpenSSH/Dropbear servers that offer AES-CTR/GCM or ECDSA keys.
+russh = { version = "0.66", default-features = false, features = [
+    "ring", "flate2",
+    "cipher-aes-ctr", "cipher-aes-gcm", "cipher-aes-cbc",
+    "kex-dh", "kex-ecdh",
+    "key-rsa", "key-ecdsa",
+    "hash-sha1",
+] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 rustls-native-certs = "0.8"
 scrypt = "0.11"

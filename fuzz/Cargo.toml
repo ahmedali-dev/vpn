@@ -1,0 +1,28 @@
+[package]
+name = "tunnelnest-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+tunnelnest = { path = ".." }
+
+# Only needed under `cargo fuzz` (which sets cfg(fuzzing)); a plain
+# `cargo check`/`cargo run` of the harness needs no libFuzzer download.
+[target.'cfg(fuzzing)'.dependencies]
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "socks_parser"
+path = "fuzz_targets/socks_parser.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

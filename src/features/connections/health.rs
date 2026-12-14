@@ -139,9 +139,14 @@ where
     let mut probes = JoinSet::new();
     let mut gate = HealthGate::default();
     let probe_requested = r.0.lock().unwrap().probe_requested.clone();
-    let mut health = tokio::time::interval(health_period);
-    health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    health.tick().await;
+    // Suspect mode: after the first failed probe the cadence drops from the
+    // healthy period (30s) to SUSPECT_PROBE_INTERVAL (4s) until a probe
+    // succeeds, so a black-holed tunnel is confirmed in ~12s, not ~90s.
+    // Scale with the configured period so short test periods stay short;
+    // with the production 30s period this is exactly 4s.
+    let suspect_period = crate::recovery::SUSPECT_PROBE_INTERVAL.min(health_period / 4);
+    let health = tokio::time::sleep(health_period);
+    tokio::pin!(health);
     let mut liveness = tokio::time::interval(liveness_period);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result=async {
@@ -149,17 +154,24 @@ where
             tokio::select! {
                 _=cancel.cancelled()=>return Ok(()),
                 _=liveness.tick()=>alive()?,
-                _=health.tick(), if probes.is_empty()=>{probes.spawn(probe());},
+                _=&mut health, if probes.is_empty()=>{probes.spawn(probe());},
                 _=probe_requested.notified(), if probes.is_empty()=>{probes.spawn(probe());},
                 result=probes.join_next(), if !probes.is_empty()=>{
                     let checked=result.context("health task missing")?.context("health task failed")?;
                     match checked {
-                        Ok(())=>{gate.recovered();r.health("healthy","");},
+                        Ok(())=>{
+                            if gate.suspect() {
+                                r.event("INFO","HEALTH","Probe recovered; returning to the routine health interval");
+                            }
+                            gate.recovered();r.health("healthy","");
+                            health.as_mut().reset(tokio::time::Instant::now()+health_period);
+                        },
                         Err(error)=>{
                             let restart=gate.failed();
                             r.health("degraded", &error.to_string());
-                            r.event("WARN","HEALTH",format!("Probe cycle failed {}/3: {error:#}",gate.failures()));
+                            r.event("WARN","HEALTH",format!("Probe cycle failed {}/{}: {error:#}; next probe in {}s (suspect mode)",gate.failures(),crate::recovery::HEALTH_FAILURE_LIMIT,suspect_period.as_secs()));
                             if restart { return Err(error.context("three consecutive health probe cycles failed")); }
+                            health.as_mut().reset(tokio::time::Instant::now()+suspect_period);
                         }
                     }
                 }
@@ -169,6 +181,42 @@ where
     probes.abort_all();
     while probes.join_next().await.is_some() {}
     result
+}
+
+/// Readiness probe *through* a SOCKS core, not just an open port: completes
+/// the SOCKS5 greeting and asks the core to CONNECT to a fixed anycast
+/// address. Returns true only when the core answers the greeting; the
+/// CONNECT result is reported separately by startup HTTPS verification, so
+/// an upstream outage does not make a live core look dead (and restart
+/// loops cannot mask a dead upstream).
+pub async fn core_socks_ready(port: u16) -> bool {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    let work = async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream.write_all(&[5, 1, 0]).await.ok()?;
+        let mut method = [0u8; 2];
+        stream.read_exact(&mut method).await.ok()?;
+        if method != [5, 0] {
+            return None;
+        }
+        // CONNECT 1.1.1.1:443 through the core; any well-formed reply (even a
+        // refusal from the upstream) proves the core is processing requests.
+        stream
+            .write_all(&[5, 1, 0, 1, 1, 1, 1, 1, 0x01, 0xbb])
+            .await
+            .ok()?;
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).await.ok()?;
+        (reply[0] == 5).then_some(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), work)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 pub fn has_split_policy(c: &Config) -> Result<bool> {

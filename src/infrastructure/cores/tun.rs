@@ -65,7 +65,12 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
     {
         outbounds.push(json!({"type":"direct","tag":"direct"}));
     }
-    let mut config = json!({"log":{"level":"info","timestamp":true},"inbounds":[inbound],"outbounds":outbounds,"dns":{"servers":[{"type":"tcp","tag":"tunnel-dns","server":"1.1.1.1","detour":"proxy"}],"rules":dns_rules,"final":"tunnel-dns","strategy":if ipv4{"ipv4_only"}else{"prefer_ipv4"}},"route":{"auto_detect_interface":true,"rules":rules,"final":"proxy"}});
+    // DNS server is a validated profile setting (default 1.1.1.1), always
+    // reached over TCP through the proxy detour so queries stay in the
+    // tunnel. No independent_cache: there is a single DNS server, so it
+    // would do nothing, and sing-box 1.14 deprecated the field (removed
+    // in 1.16; fetch-cores always pulls the latest stable core).
+    let mut config = json!({"log":{"level":"info","timestamp":true},"inbounds":[inbound],"outbounds":outbounds,"dns":{"servers":[{"type":"tcp","tag":"tunnel-dns","server":c.tun_dns_server(),"detour":"proxy"}],"rules":dns_rules,"final":"tunnel-dns","strategy":if ipv4{"ipv4_only"}else{"prefer_ipv4"}},"route":{"auto_detect_interface":true,"rules":rules,"final":"proxy"}});
     if !policy.is_empty() {
         config["route"]["default_domain_resolver"] = json!("tunnel-dns");
     }

@@ -218,6 +218,9 @@ function newProfile(mode = "xray") {
   $("tunAddress6").value = "fdfe:dcba:9876::1/126";
   $("tunStack").value = "auto";
   $("tunMTU").value = "1500";
+  $("sshPoolSize").value = "2";
+  $("tunDnsServer").value = "1.1.1.1";
+  $("xrayLogLevel").value = "info";
   $("verifiedObservedKey").checked = false;
   importGeneration++;
   sniOverride = false;

@@ -18,6 +18,27 @@ async function confirmProfileDelete(name, willDisconnect = false) {
 "use strict";
 
 /**
+ * Operation feedback banner (#operationFeedback in index.html).
+ * This helper was called by the delete/legacy-removal flows but never
+ * defined, so confirming a delete threw before the request was sent
+ * and the profile silently stayed. Keep it defined here, next to its
+ * callers, and never let feedback rendering break the operation.
+ */
+function showOperationMessage(message, kind = "info") {
+  try {
+    const banner = $("operationFeedback");
+    const text = $("operationFeedbackText");
+    if (!banner || !text) return;
+    text.textContent = message;
+    banner.dataset.kind = kind;
+    banner.hidden = false;
+  } catch {}
+}
+function hideOperationMessage() {
+  try { $("operationFeedback").hidden = true; } catch {}
+}
+
+/**
  * Connection library controller.
  * Renders saved profile rows and performs profile selection, loading, saving and run requests.
  */
@@ -69,7 +90,25 @@ function rememberRecentProfile(id) {
   let ids = [];
   try { ids = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]"); } catch {}
   ids = [Number(id), ...ids.filter((value) => Number(value) !== Number(id))].slice(0, 20);
-  localStorage.setItem("tunnelnest.recentProfiles", JSON.stringify(ids));
+  try {
+    localStorage.setItem("tunnelnest.recentProfiles", JSON.stringify(ids));
+    localStorage.setItem("tunnelnest.lastProfileId", String(Number(id)));
+  } catch {}
+  // Durable copy in the profile database: webview localStorage is not
+  // reliably retained when the desktop app closes, which is why the
+  // last used server was forgotten on relaunch.
+  try {
+    const pending = api("profiles/remember", { id: Number(id) });
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch {}
+}
+function storedLastProfileId() {
+  try {
+    const last = Number(localStorage.getItem("tunnelnest.lastProfileId") || 0);
+    if (last > 0) return last;
+    const recent = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]");
+    return Number(recent[0] || 0);
+  } catch { return 0; }
 }
 function isRunning() {
   return [
@@ -97,7 +136,11 @@ function renderProfiles() {
   const cards = $("profileCards");
   const usableProfiles = savedProfiles.filter((p) => !p.locked);
   if (!usableProfiles.some((p) => p.id === selectedProfileId)) {
-    selectedProfileId = usableProfiles[0]?.id || 0;
+    const last = storedLastProfileId();
+    selectedProfileId =
+      usableProfiles.find((p) => p.id === last)?.id ||
+      usableProfiles[0]?.id ||
+      0;
     quickRoutingOverride = null;
   }
   cards.replaceChildren();
@@ -155,6 +198,7 @@ function renderProfiles() {
       if (isRunning() || busy) return;
       selectedProfileId = p.id;
       quickRoutingOverride = null;
+      rememberRecentProfile(p.id);
       renderProfiles();
     };
     title.querySelector("h3").append(pick);
@@ -211,12 +255,12 @@ function renderProfiles() {
       const connected = activeProfileId === p.id && isRunning();
       if (!(await confirmProfileDelete(p.name, connected))) return;
       del.disabled = true;
-      showOperationMessage(
-        connected
-          ? `Disconnecting “${p.name}” before deleting…`
-          : `Deleting “${p.name}” from this device…`,
-      );
       try {
+        showOperationMessage(
+          connected
+            ? `Disconnecting “${p.name}” before deleting…`
+            : `Deleting “${p.name}” from this device…`,
+        );
         if (connected) {
           await api("stop", {});
           for (let attempt = 0; attempt < 12 && isRunning(); attempt++) {
@@ -236,8 +280,13 @@ function renderProfiles() {
             "tunnelnest.recentProfiles",
             JSON.stringify(recent.filter((id) => Number(id) !== Number(p.id))),
           );
+          if (Number(localStorage.getItem("tunnelnest.lastProfileId") || 0) === Number(p.id))
+            localStorage.removeItem("tunnelnest.lastProfileId");
         } catch {}
         await loadProfiles();
+        // Whatever is selected now (next recent/first) becomes the
+        // remembered profile, so a relaunch opens on the same server.
+        if (selectedProfileId) rememberRecentProfile(selectedProfileId);
         showOperationMessage(`“${p.name}” deleted from this device.`, "success");
       } catch (e) {
         const reason = typeof e === "string" ? e : e?.message || "Unexpected error. Please retry.";
@@ -313,6 +362,7 @@ async function runProfile(p) {
   applyArgs(p.args);
   $("profileName").value = p.name;
   selectedProfileId = p.id;
+  rememberRecentProfile(p.id);
   let values = TunnelNestProfileOptions.withSessionTrustDefault(p.args);
   if (quickRoutingOverride !== null) {
     values = TunnelNestProfileOptions.withRouting(values, quickRoutingOverride);
@@ -326,6 +376,15 @@ async function loadProfiles() {
     $("legacyNotice").hidden = !legacy.pending;
     $("legacyCount").textContent = legacy.count ? `${legacy.count} old encrypted profile${legacy.count === 1 ? "" : "s"} found.` : "Old vault data found.";
     savedProfiles = (await api("profiles")) || [];
+    // Restore the last used/selected server (backend copy first, so it
+    // survives closing the app; localStorage only as a fallback).
+    if (!savedProfiles.some((p) => p.id === selectedProfileId && !p.locked)) {
+      let lastId = 0;
+      try { lastId = Number((await api("profiles/last"))?.id || 0); } catch {}
+      if (!lastId) lastId = storedLastProfileId();
+      if (savedProfiles.some((p) => p.id === lastId && !p.locked))
+        selectedProfileId = lastId;
+    }
     renderProfiles();
   } catch (e) {
     $("pageError").textContent = "Profiles unavailable: " + e.message;
@@ -344,6 +403,7 @@ $("confirmLegacyRemoval").onclick = async () => {
     $("legacyRemovalError").textContent = error.message || String(error);
   } finally { $("confirmLegacyRemoval").disabled = false; }
 };
+$("dismissOperationFeedback").onclick = hideOperationMessage;
 $("profilesNav").onclick = showProfiles;
 $("newProfileNav").onclick = () => toggleProfileActions();
 $("saveProfile").onclick = async () => {
@@ -361,6 +421,8 @@ $("saveProfile").onclick = async () => {
       args: args(),
     });
     currentProfileId = p.id;
+    selectedProfileId = p.id;
+    rememberRecentProfile(p.id);
     await loadProfiles();
     $("error").textContent = "Profile saved locally.";
     showProfiles();

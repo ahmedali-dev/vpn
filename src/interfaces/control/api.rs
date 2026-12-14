@@ -147,6 +147,24 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
                     .save(p)?,
             )?);
         }
+        "/api/profiles/last" => {
+            return Ok(json!({"id": c
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .context("profiles unavailable")?
+                .last_profile_id()?}));
+        }
+        "/api/profiles/remember" => {
+            let p = read::<Id>(req).await?;
+            c.store
+                .lock()
+                .unwrap()
+                .as_mut()
+                .context("profiles unavailable")?
+                .set_last_profile_id(p.id)?;
+        }
         "/api/profiles/delete" => {
             let p = read::<Id>(req).await?;
             c.store

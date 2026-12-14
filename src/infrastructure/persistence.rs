@@ -32,7 +32,7 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
-        db.execute_batch("PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE,mode TEXT NOT NULL,args TEXT NOT NULL,updated_at TEXT NOT NULL,session_only INTEGER NOT NULL DEFAULT 0,args_encrypted INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS vault_metadata(id INTEGER PRIMARY KEY CHECK(id=1),mode TEXT NOT NULL,salt TEXT NOT NULL,check_value TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS profiles(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL UNIQUE,mode TEXT NOT NULL,args TEXT NOT NULL,updated_at TEXT NOT NULL,session_only INTEGER NOT NULL DEFAULT 0,args_encrypted INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS vault_metadata(id INTEGER PRIMARY KEY CHECK(id=1),mode TEXT NOT NULL,salt TEXT NOT NULL,check_value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
         let columns = db
             .prepare("PRAGMA table_info(profiles)")?
             .query_map([], |r| r.get::<_, String>(1))?
@@ -186,7 +186,50 @@ impl Store {
             id > 0 && self.db.execute("DELETE FROM profiles WHERE id=?", [id])? == 1,
             "profile not found"
         );
+        // Never leave the remembered profile pointing at a deleted row.
+        self.db.execute(
+            "DELETE FROM app_settings WHERE key='last_profile_id' AND value=?",
+            [id.to_string()],
+        )?;
         self.session.remove(&id);
+        Ok(())
+    }
+    /// The profile the user last selected/used, restored on the next launch.
+    /// Stored in SQLite (not webview localStorage, which the desktop shell
+    /// does not reliably retain between runs). Returns None when unset or
+    /// when the remembered profile no longer exists.
+    pub fn last_profile_id(&self) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT p.id FROM app_settings s JOIN profiles p \
+                 ON p.id = CAST(s.value AS INTEGER) \
+                 WHERE s.key='last_profile_id' AND p.args_encrypted=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .filter(|id| *id > 0))
+    }
+    pub fn set_last_profile_id(&mut self, id: i64) -> Result<()> {
+        if id == 0 {
+            self.db
+                .execute("DELETE FROM app_settings WHERE key='last_profile_id'", [])?;
+            return Ok(());
+        }
+        ensure!(
+            self.db.query_row(
+                "SELECT COUNT(*) FROM profiles WHERE id=? AND args_encrypted=0",
+                [id],
+                |r| r.get::<_, i64>(0),
+            )? == 1,
+            "profile not found"
+        );
+        self.db.execute(
+            "INSERT INTO app_settings(key,value) VALUES('last_profile_id',?) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [id.to_string()],
+        )?;
         Ok(())
     }
 }

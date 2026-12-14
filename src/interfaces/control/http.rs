@@ -142,6 +142,7 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
         "/api/status",
         "/api/profiles",
         "/api/profiles/legacy",
+        "/api/profiles/last",
         "/api/diagnostics",
         "/api/logs",
     ]

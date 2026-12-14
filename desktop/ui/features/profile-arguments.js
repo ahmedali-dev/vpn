@@ -130,6 +130,10 @@ args = () => {
   );
   if (routing.length) result.push("-routing-rules", JSON.stringify(routing));
   if ($("bypassLan").checked) result.push("-bypass-lan");
+  if ($("mode").value === "ssh")
+    result.push("-ssh-pool-size", $("sshPoolSize").value || "2");
+  result.push("-tun-dns-server", $("tunDnsServer").value.trim() || "1.1.1.1");
+  result.push("-xray-log-level", $("xrayLogLevel").value || "info");
   result.push("-health-timeout", $("healthTimeout").value || "20");
   if ($("blockQuic").checked) result.push("-block-quic");
   result.push("-tls-version", $("tlsVersion").value);
@@ -146,6 +150,9 @@ applyArgs = (values) => {
   $("tunAddress6").value = take("-tun-address6", "fdfe:dcba:9876::1/126");
   $("tunStack").value = take("-tun-stack", "auto");
   $("tunMTU").value = take("-tun-mtu", "1500");
+  $("sshPoolSize").value = take("-ssh-pool-size", "2");
+  $("tunDnsServer").value = take("-tun-dns-server", "1.1.1.1");
+  $("xrayLogLevel").value = take("-xray-log-level", "info");
   $("verifiedObservedKey").checked = false;
   refreshTrust();
   const routeIndex = values.indexOf("-routing-rules");

@@ -61,16 +61,23 @@ impl CoreProcess {
             .file_stem()
             .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("v2ray"));
         let v2ray_legacy = if !sing_box && is_v2ray {
-            let version = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
+            // First launch can be slow (antivirus scan, cold disk). A failed or slow probe
+            // must not abort the connection: assume the modern command set instead.
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
                 Command::new(&binary)
                     .arg("-version")
                     .kill_on_drop(true)
                     .output(),
             )
-            .await??;
-            version.status.success()
-                && String::from_utf8_lossy(&version.stdout).starts_with("V2Ray 4.")
+            .await
+            {
+                Ok(Ok(version)) => {
+                    version.status.success()
+                        && String::from_utf8_lossy(&version.stdout).starts_with("V2Ray 4.")
+                }
+                _ => false,
+            }
         } else {
             false
         };

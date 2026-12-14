@@ -33,30 +33,56 @@ pub fn permanent(error: &anyhow::Error) -> bool {
         })
 }
 
+/// Fast-retry budget: failures 1..=5 back off 2/4/8/16/30s (jittered). After
+/// that the policy never gives up on its own: it drops to a slow retry of
+/// about 60s so flaky mobile/hotel networks recover without user action.
+/// Permanent failures (trust, auth, configuration) are classified by
+/// [`permanent`] and stopped by the orchestrator before consulting this
+/// policy, and the orchestrator waits offline instead of spending attempts
+/// while no physical network is present.
+pub const FAST_RETRY_BUDGET: u32 = 5;
+pub const SLOW_RETRY_BASE: Duration = Duration::from_secs(60);
+
 #[derive(Default)]
 pub struct RetryPolicy {
     failures: u32,
 }
 impl RetryPolicy {
-    /// Six consecutive failures; a minute of connected service restores the budget.
+    /// A minute of connected service restores the fast budget.
     /// Jitter is supplied by the caller to make policy tests deterministic.
+    /// Always returns a delay; only permanent errors or user disconnect stop
+    /// reconnecting.
     pub fn failed(&mut self, connected: Duration, jitter: f64) -> Option<Duration> {
         if connected >= Duration::from_secs(60) {
             self.failures = 0;
         }
         self.failures += 1;
-        if self.failures >= 6 {
-            return None;
+        let jitter_factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
+        if self.is_slow() {
+            return Some(Duration::from_secs_f64(
+                SLOW_RETRY_BASE.as_secs_f64() * jitter_factor,
+            ));
         }
         let base = (2u64 << (self.failures - 1)).min(30) as f64;
-        Some(Duration::from_secs_f64(
-            (base * (0.8 + jitter.clamp(0.0, 1.0) * 0.4)).min(30.0),
-        ))
+        Some(Duration::from_secs_f64((base * jitter_factor).min(30.0)))
     }
     pub fn failures(&self) -> u32 {
         self.failures
     }
+    /// True once the fast budget is exhausted and slow (~60s) retries apply.
+    pub fn is_slow(&self) -> bool {
+        self.failures > FAST_RETRY_BUDGET
+    }
 }
+
+/// Routine probe cadence while healthy.
+pub const HEALTHY_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// Cadence after the first failed probe ("suspect" mode): a black-holed
+/// tunnel is confirmed in roughly 3 x 4s instead of 3 x 30s, while a single
+/// transient failure still does not restart the connection.
+pub const SUSPECT_PROBE_INTERVAL: Duration = Duration::from_secs(4);
+/// Consecutive failed probe cycles that restart the connection.
+pub const HEALTH_FAILURE_LIMIT: u32 = 3;
 
 #[derive(Default)]
 pub struct HealthGate {
@@ -65,13 +91,25 @@ pub struct HealthGate {
 impl HealthGate {
     pub fn failed(&mut self) -> bool {
         self.failures += 1;
-        self.failures >= 3
+        self.failures >= HEALTH_FAILURE_LIMIT
     }
     pub fn recovered(&mut self) {
         self.failures = 0;
     }
     pub fn failures(&self) -> u32 {
         self.failures
+    }
+    /// True after at least one failed probe and before recovery.
+    pub fn suspect(&self) -> bool {
+        self.failures > 0
+    }
+    /// Delay before the next probe cycle given the current gate state.
+    pub fn next_interval(&self) -> Duration {
+        if self.suspect() {
+            SUSPECT_PROBE_INTERVAL
+        } else {
+            HEALTHY_PROBE_INTERVAL
+        }
     }
 }
 
@@ -81,13 +119,45 @@ mod tests {
     #[test]
     fn retry_budget_backoff_and_cap() {
         let mut p = RetryPolicy::default();
-        let delays: Vec<_> = (0..6)
+        let delays: Vec<_> = (0..5)
             .map(|_| p.failed(Duration::ZERO, 0.5).map(|d| d.as_secs()))
             .collect();
+        assert_eq!(delays, vec![Some(2), Some(4), Some(8), Some(16), Some(30)]);
+        assert!(!p.is_slow());
+    }
+    #[test]
+    fn after_fast_budget_slow_retry_never_gives_up() {
+        let mut p = RetryPolicy::default();
+        for _ in 0..5 {
+            p.failed(Duration::ZERO, 0.5);
+        }
+        // Sixth and later failures: ~60s slow retry, indefinitely.
+        for _ in 0..20 {
+            assert_eq!(p.failed(Duration::ZERO, 0.5), Some(Duration::from_secs(60)));
+            assert!(p.is_slow());
+        }
+        // Jitter stays within +/-20% of 60s.
+        assert_eq!(p.failed(Duration::ZERO, 0.0), Some(Duration::from_secs(48)));
+        assert_eq!(p.failed(Duration::ZERO, 1.0), Some(Duration::from_secs(72)));
+        // A minute of service restores the fast budget even from slow mode.
         assert_eq!(
-            delays,
-            vec![Some(2), Some(4), Some(8), Some(16), Some(30), None]
+            p.failed(Duration::from_secs(60), 0.5),
+            Some(Duration::from_secs(2))
         );
+        assert!(!p.is_slow());
+    }
+    #[test]
+    fn suspect_mode_probes_fast_until_recovery() {
+        let mut h = HealthGate::default();
+        assert_eq!(h.next_interval(), HEALTHY_PROBE_INTERVAL);
+        assert!(!h.failed());
+        assert!(h.suspect());
+        assert_eq!(h.next_interval(), SUSPECT_PROBE_INTERVAL);
+        assert!(!h.failed());
+        assert_eq!(h.next_interval(), SUSPECT_PROBE_INTERVAL);
+        h.recovered();
+        assert!(!h.suspect());
+        assert_eq!(h.next_interval(), HEALTHY_PROBE_INTERVAL);
     }
     #[test]
     fn stable_service_restores_budget() {

@@ -1,0 +1,96 @@
+/* polish.css — loaded after style.css and orbit.css.
+   Accessibility and layout corrections only; no new visual language. */
+
+/* 1. Readable text: nothing under 11px, and labels with real contrast. */
+.eyebrow,
+.panelHeading .eyebrow,
+.selectedConnection .eyebrow,
+.toolbar .eyebrow,
+.intro .eyebrow,
+.clarityIntro .eyebrow,
+.connectionMetrics dt,
+.stateTag,
+.count,
+#quickRoutingHint,
+#profileCount,
+.badge {
+  font-size: 11px !important;
+}
+.eyebrow,
+.connectionMetrics dt {
+  letter-spacing: 0.8px !important;
+  line-height: 1.4;
+}
+html:not([data-theme="dark"]) .eyebrow:not(.clarityIntro .eyebrow),
+html:not([data-theme="dark"]) .connectionMetrics dt {
+  color: #52647d !important;
+}
+
+/* Headings that reuse the eyebrow class keep heading size. */
+.panelHeading h2.eyebrow,
+h2.eyebrow,
+h3.eyebrow {
+  font-size: 15px !important;
+  letter-spacing: 0 !important;
+}
+
+/* 2. Status badge: never truncate "Control service unavailable"; wrap instead. */
+.badge {
+  max-width: none !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  white-space: normal !important;
+  line-height: 1.3;
+  padding: 6px 10px !important;
+}
+@media (max-width: 700px) {
+  .appHeader {
+    flex-wrap: wrap !important;
+  }
+  .appHeader .badge {
+    order: 9;
+    flex: 1 1 100%;
+    text-align: center;
+  }
+  /* 3. Route mode / TLS setting: two equal cells instead of half + full width. */
+  .connectionMetrics {
+    grid-template-columns: 1fr 1fr !important;
+  }
+  .connectionMetrics > div:last-child {
+    display: block !important;
+    grid-column: auto !important;
+  }
+}
+
+/* 4. Status reactor: it was 132px tall behind a 92px card, so only a stray arc
+      leaked out below it. Scale it to fit inside the card, above it, and make
+      room for it. The text label is redundant with the state tag. */
+.reactor {
+  transform: scale(0.56);
+  transform-origin: 100% 0;
+  z-index: 3;
+  pointer-events: none;
+}
+.reactorLabel {
+  display: none !important;
+}
+.connectionSummary > .selectedConnection {
+  padding-right: 104px;
+}
+
+/* 5. Keyboard focus must always be visible. */
+button:focus-visible,
+a:focus-visible,
+select:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+summary:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent, #5b6cff);
+  outline-offset: 2px;
+}
+
+/* 6. Page background reaches the bottom edge on short pages. */
+html {
+  background-attachment: fixed;
+}

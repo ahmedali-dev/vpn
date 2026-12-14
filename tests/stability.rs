@@ -165,3 +165,111 @@ fn quic_fallback_is_opt_in_and_only_blocks_udp_443() {
     let code = sharing::encode(p.clone(), "").unwrap();
     assert_eq!(sharing::decode(&code, "").unwrap().args, p.args);
 }
+
+#[test]
+fn pool_dns_and_log_level_settings_are_validated_shared_and_generated() {
+    use tunnelnest::core::xray_config;
+    let values = args(&[
+        "-mode",
+        "ssh",
+        "-H",
+        "example.com",
+        "-P",
+        "443",
+        "-u",
+        "alice",
+        "-p",
+        "fixture-password",
+        "-ssh-pool-size",
+        "4",
+        "-tun-dns-server",
+        "9.9.9.9",
+        "-xray-log-level",
+        "warning",
+    ]);
+    let c = Config::parse(&values).unwrap();
+    assert_eq!(c.ssh_pool_size(), 4);
+    assert_eq!(c.tun_dns_server(), "9.9.9.9");
+    assert_eq!(c.xray_log_level(), "warning");
+    // Sharing round-trips the new settings (append-only flag indices).
+    let p = Profile {
+        name: "pool-dns-log".into(),
+        mode: "ssh".into(),
+        args: c.canonical_args(),
+        ..Default::default()
+    };
+    let code = sharing::encode(p.clone(), "").unwrap();
+    assert_eq!(sharing::decode(&code, "").unwrap().args, p.args);
+    // TUN DNS uses the configured server over TCP through the proxy detour.
+    let tun = tun_config(&c, &[], "linux");
+    assert_eq!(tun["dns"]["servers"][0]["server"], "9.9.9.9");
+    assert_eq!(tun["dns"]["servers"][0]["type"], "tcp");
+    assert_eq!(tun["dns"]["servers"][0]["detour"], "proxy");
+    assert!(tun["dns"].get("independent_cache").is_none());
+    // Defaults stay 1.1.1.1 / pool 2 / info.
+    let default = Config::parse(&args(&[
+        "-mode",
+        "ssh",
+        "-H",
+        "example.com",
+        "-P",
+        "443",
+        "-u",
+        "alice",
+        "-p",
+        "fixture-password",
+    ]))
+    .unwrap();
+    assert_eq!(default.ssh_pool_size(), 2);
+    assert_eq!(
+        tun_config(&default, &[], "macos")["dns"]["servers"][0]["server"],
+        "1.1.1.1"
+    );
+    // Invalid values are rejected by configuration validation.
+    for (key, value) in [
+        ("ssh-pool-size", "0"),
+        ("ssh-pool-size", "5"),
+        ("tun-dns-server", "dns.example.com"),
+        ("tun-dns-server", "127.0.0.1"),
+        ("tun-dns-server", "0.0.0.0"),
+        ("xray-log-level", "verbose"),
+    ] {
+        let mut bad = values.clone();
+        bad.push(format!("-{key}"));
+        bad.push(value.into());
+        assert!(
+            Config::parse(&bad).is_err(),
+            "{key}={value} must be rejected"
+        );
+    }
+    // IPv6 DNS is rejected while SSH IPv4 compatibility is on.
+    let mut bad = values.clone();
+    bad.push("-ssh-ipv4-only".into());
+    bad.push("-tun-dns-server".into());
+    bad.push("2620:fe::fe".into());
+    assert!(Config::parse(&bad).is_err());
+
+    // Xray generation: AsIs routing, explicit DNS, policy, configured log.
+    let xray = Config::parse(&args(&[
+        "-mode",
+        "xray",
+        "-v2ray-link",
+        "vless://uuid@example.com:443?security=tls&type=ws",
+        "-tun-dns-server",
+        "9.9.9.9",
+        "-xray-log-level",
+        "error",
+    ]))
+    .unwrap();
+    let generated = xray_config(&xray, &xray.protocol().unwrap(), None);
+    assert_eq!(generated["routing"]["domainStrategy"], "AsIs");
+    assert_eq!(
+        generated["routing"]["rules"][0]["domain"][0],
+        "geosite:private"
+    );
+    assert_eq!(generated["dns"]["servers"][0], "9.9.9.9");
+    assert_eq!(generated["log"]["loglevel"], "error");
+    assert_eq!(generated["policy"]["levels"]["0"]["handshake"], 90);
+    assert_eq!(generated["policy"]["levels"]["0"]["connIdle"], 600);
+    assert_eq!(generated["policy"]["levels"]["0"]["bufferSize"], 2048);
+}

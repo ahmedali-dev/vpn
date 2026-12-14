@@ -80,7 +80,8 @@ mod forwarding_tests {
             .unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         let log = report.clone();
-        let task = tokio::spawn(async move { socks_connection(stream, ssh, true, &log).await });
+        let pool = Arc::new(transport::SshPool::from_sessions(vec![ssh]));
+        let task = tokio::spawn(async move { socks_connection(stream, pool, true, &log).await });
         client.write_all(&[5, 1, 0]).await.unwrap();
         let mut method = [0; 2];
         client.read_exact(&mut method).await.unwrap();
@@ -113,6 +114,148 @@ mod forwarding_tests {
             "{text}"
         );
         assert!(!text.contains("Opening TCP channel to 2001:db8"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod benchmark_tests {
+    use super::super::forwarding::socks_server;
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    /// Loopback SOCKS -> SSH pool -> echo benchmark (Phase 5 proof).
+    /// Ignored by default so CI stays fast; run explicitly with:
+    /// `cargo test --locked --lib benchmark -- --ignored --nocapture`
+    /// Uses the TLS-wrapped SSH echo fixture in tests/common; numbers are
+    /// loopback-only and comparative (buffer/pool changes), not WAN claims.
+    #[tokio::test]
+    #[ignore = "manual loopback benchmark; run with --ignored --nocapture"]
+    async fn socks_ssh_echo_throughput_and_latency() {
+        let server = test_server::server().await;
+        let c = Config::parse(&[
+            "-H".into(),
+            "127.0.0.1".into(),
+            "-P".into(),
+            server.port.to_string(),
+            "-S".into(),
+            "localhost".into(),
+            "-u".into(),
+            "alice".into(),
+            "-p".into(),
+            "secret".into(),
+            "-tls-ca".into(),
+            server.ca.path().to_str().unwrap().into(),
+            "-ssh-host-key".into(),
+            server.ssh_fingerprint.clone(),
+            "-ssh-pool-size".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        let report = Reporter::default();
+        let pool = Arc::new(
+            transport::connect_ssh_pool_logged(
+                &c,
+                Some(&server.certificate_pin),
+                Arc::new(Mutex::new(None)),
+                report.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(pool.len(), 2);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let socks_addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let server_task = tokio::spawn(socks_server(
+            listener,
+            pool.clone(),
+            64,
+            false,
+            cancel.clone(),
+            report.clone(),
+            Duration::from_secs(10),
+        ));
+
+        async fn socks_connect(addr: std::net::SocketAddr) -> TcpStream {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0u8; 2];
+            client.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+            // CONNECT example.com:443 (echo fixture ignores the target).
+            let mut request = vec![5, 1, 0, 3, 11];
+            request.extend_from_slice(b"example.com");
+            request.extend_from_slice(&443u16.to_be_bytes());
+            client.write_all(&request).await.unwrap();
+            let mut reply = [0u8; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], 0, "SOCKS CONNECT must succeed");
+            client
+        }
+
+        // Latency: 100 sequential 64-byte ping-pongs on one channel.
+        let mut client = socks_connect(socks_addr).await;
+        let payload = [7u8; 64];
+        let mut rtts = Vec::new();
+        for _ in 0..100 {
+            let started = std::time::Instant::now();
+            client.write_all(&payload).await.unwrap();
+            let mut echo = [0u8; 64];
+            client.read_exact(&mut echo).await.unwrap();
+            assert_eq!(echo, payload);
+            rtts.push(started.elapsed());
+        }
+        rtts.sort();
+        let median_rtt = rtts[rtts.len() / 2];
+        drop(client);
+
+        // Throughput: 4 concurrent channels (round-robin over the pool),
+        // 4 MiB each direction-checked echo.
+        const CHANNELS: usize = 4;
+        const BYTES_PER_CHANNEL: usize = 4 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        let mut jobs = JoinSet::new();
+        for channel in 0..CHANNELS {
+            jobs.spawn(async move {
+                let client = socks_connect(socks_addr).await;
+                let (mut read_half, mut write_half) = client.into_split();
+                let writer = tokio::spawn(async move {
+                    let chunk = vec![channel as u8; 64 * 1024];
+                    let mut sent = 0usize;
+                    while sent < BYTES_PER_CHANNEL {
+                        write_half.write_all(&chunk).await.unwrap();
+                        sent += chunk.len();
+                    }
+                    write_half.shutdown().await.unwrap();
+                });
+                let mut received = 0usize;
+                let mut buffer = vec![0u8; 64 * 1024];
+                while received < BYTES_PER_CHANNEL {
+                    let read = read_half.read(&mut buffer).await.unwrap();
+                    assert!(read > 0, "echo closed early at {received} bytes");
+                    assert!(buffer[..read].iter().all(|b| *b == channel as u8));
+                    received += read;
+                }
+                writer.await.unwrap();
+                received
+            });
+        }
+        let mut total = 0usize;
+        while let Some(result) = jobs.join_next().await {
+            total += result.unwrap();
+        }
+        let elapsed = started.elapsed();
+        let mib_per_sec = (total as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        println!(
+            "BENCHMARK loopback SOCKS->SSH(pool=2)->echo: latency median RTT {:.3} ms (100x64B); throughput {:.1} MiB/s aggregate echo ({CHANNELS} channels x {} MiB in {:.2}s)",
+            median_rtt.as_secs_f64() * 1000.0,
+            mib_per_sec,
+            BYTES_PER_CHANNEL / (1024 * 1024),
+            elapsed.as_secs_f64(),
+        );
+        cancel.cancel();
+        let _ = server_task.await;
+        pool.disconnect_all().await;
     }
 }
 

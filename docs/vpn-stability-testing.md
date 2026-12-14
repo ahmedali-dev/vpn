@@ -51,3 +51,63 @@ Record the event time, expected outcome, recovery time and saved TunnelNest log 
 ## Current evidence
 
 Local automated tests and core schema/DNS checks are distinct from live platform acceptance. Record OS/version, app commit, mode, routing, MTU/timing flags, start/end timestamps and each report directory. Windows/Linux live fault tests and the eight-hour matrix are pending until someone runs them on those systems.
+
+## Fault lab (Linux netns + tc netem)
+
+`scripts/fault_lab.sh` creates two network namespaces (`tn-client`,
+`tn-upstream`) joined by a veth pair and applies `tc netem` impairment on
+the client side. It refuses to run without `--i-understand` and root, never
+touches host routes/DNS/physical interfaces, and cleans up on teardown.
+Use a disposable Linux VM; on macOS run it inside a Linux VM.
+
+```sh
+sudo scripts/fault_lab.sh --i-understand setup
+sudo ip netns exec tn-client ./target/release/tunnel -ui -ui-no-browser
+# connect a full-device profile, then in another terminal:
+sudo scripts/fault_lab.sh --i-understand scenario blackhole
+sudo scripts/fault_lab.sh --i-understand scenario clear
+sudo scripts/fault_lab.sh --i-understand teardown
+```
+
+Scenarios: `loss` (10%), `delay` (300ms ±50ms), `blackhole` (100% loss),
+`clear`. Record from the app log: time from impairment to first failed
+probe, suspect-mode cadence (4s), restart after three failed probes
+(~12s), whether the TUN stayed installed fail-closed during backoff
+(`ip -n tn-client route` must still show the capture routes and the log
+must say traffic is blocked, not direct), slow-retry entry after the fast
+budget, and time from `clear` to Connected with exit-IP re-verification.
+Detection/recovery numbers from this lab are the evidence for the health
+and retry changes; they are not established until someone runs it.
+
+## Leak test during forced reconnect
+
+`scripts/leak_test.sh` captures the physical interface with tcpdump while
+you force a reconnect and fails if non-upstream traffic leaves it. It
+refuses to run without `--i-understand` and never changes routes or DNS.
+
+```sh
+sudo scripts/leak_test.sh --i-understand \
+  --interface en0 --upstream YOUR_SERVER_IP --duration 60
+# during the capture: kill the core, apply the blackhole scenario,
+# or toggle the network
+```
+
+Exit 0 = no leak observed; exit 1 prints the leaking flows (check DNS
+port 53 first). Split-routing direct traffic and LAN bypass are
+intentional and must be excluded by eye. The manual GitHub workflow
+`leak-and-fault-lab.yml` only checks the scripts' guards and runs the
+loopback proofs; the real capture is an on-device check.
+
+## Loopback benchmark and SOCKS parser fuzzing
+
+```sh
+# SOCKS -> SSH pool -> echo throughput/latency (ignored in normal CI):
+cargo test --locked --lib benchmark -- --ignored --nocapture
+# SOCKS parser property sweep (bounded, no libFuzzer needed):
+cargo run --locked --manifest-path fuzz/Cargo.toml --bin socks_parser -- 200000
+# With cargo-fuzz installed:
+cargo fuzz run socks_parser -- -max_total_time=60
+```
+
+Benchmark numbers are loopback-only and comparative (copy-buffer and
+session-pool changes), not WAN throughput claims.

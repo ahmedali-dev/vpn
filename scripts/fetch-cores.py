@@ -85,6 +85,25 @@ def fetch(task):
     return {'target': target, 'repository': repo, 'version': version, 'asset': filename, 'sha256': actual, 'url': asset['browser_download_url']}
 
 
+def verify_core_files(destination, target):
+    """Fail the build when required core files are missing or empty.
+
+    The generated Xray config routes on geosite:private, so a bundle
+    without geosite.dat (or geoip.dat, required by Xray's geo loader)
+    would fail at runtime on the user's machine instead of at build time.
+    """
+    suffix = '.exe' if target.startswith('win32') else ''
+    required = ('xray' + suffix, 'sing-box' + suffix, 'geosite.dat', 'geoip.dat')
+    missing = [name for name in required
+               if not (destination / name).is_file() or (destination / name).stat().st_size == 0]
+    if missing:
+        raise RuntimeError(
+            f'Core bundle for {target} is incomplete; missing or empty: '
+            + ', '.join(missing)
+            + f' in {destination}. Refusing to package a core that cannot load its geo data.')
+    print('Verified core files for', target, ':', ', '.join(required), flush=True)
+
+
 def main():
     targets = TARGETS
     target = os.environ.get('TUNNEL_PACKAGE_TARGET')
@@ -105,6 +124,8 @@ def main():
             tasks.append((target_name, repo, filename, version, asset))
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         manifest = list(pool.map(fetch, tasks))
+    for target_name in targets:
+        verify_core_files(ROOT / 'dist/runtime' / target_name / 'cores', target_name)
     path = ROOT / 'dist/core-manifest.json'
     path.write_text(json.dumps(manifest, indent=2) + '\n')
     for target_name in targets:

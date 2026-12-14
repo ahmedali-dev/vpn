@@ -54,6 +54,7 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "status",
         "profiles",
         "profiles/legacy",
+        "profiles/last",
         "diagnostics",
         "logs",
     ]
@@ -64,6 +65,7 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "import",
         "profiles/save",
         "profiles/delete",
+        "profiles/remember",
         "profiles/clear-legacy",
         "profiles/share",
         "profiles/diagnose",

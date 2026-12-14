@@ -36,6 +36,9 @@ pub const VALUE_FLAGS: &[&str] = &[
     "ssh-channel-timeout",
     "ssh-keepalive-interval",
     "ssh-keepalive-max",
+    "ssh-pool-size",
+    "tun-dns-server",
+    "xray-log-level",
     "ssh-inactivity-timeout",
     "tun-mtu",
     "startup-timeout",
@@ -150,6 +153,7 @@ impl Config {
             ("ssh-channel-timeout", 30, 1, 300),
             ("ssh-keepalive-interval", 15, 0, 300),
             ("ssh-keepalive-max", 3, 1, 10),
+            ("ssh-pool-size", 2, 1, 4),
             ("ssh-inactivity-timeout", 90, 0, 3600),
             ("tun-mtu", 1500, 1280, 9000),
             ("startup-timeout", 30, 5, 180),
@@ -167,6 +171,25 @@ impl Config {
             idle == 0 || keepalive == 0 || idle > keepalive * c.number("ssh-keepalive-max", 3)?,
             "SSH inactivity timeout must exceed the keepalive failure window (or use 0 to disable it)"
         );
+        ensure!(
+            ["none", "error", "warning", "info", "debug"]
+                .contains(&c.get("xray-log-level", "info")),
+            "invalid xray-log-level: expected none, error, warning, info or debug"
+        );
+        {
+            let dns: std::net::IpAddr = c
+                .get("tun-dns-server", "1.1.1.1")
+                .parse()
+                .map_err(|_| anyhow::anyhow!("invalid tun-dns-server: expected an IP address"))?;
+            ensure!(
+                !dns.is_unspecified() && !dns.is_loopback() && !dns.is_multicast(),
+                "invalid tun-dns-server: expected a usable unicast IP address"
+            );
+            ensure!(
+                !(c.boolean("ssh-ipv4-only") && dns.is_ipv6()),
+                "tun-dns-server must be IPv4 while SSH IPv4 compatibility is on"
+            );
+        }
         if !c.get("proxy", "").is_empty() {
             parse_proxy(c.get("proxy", ""))?;
         }
@@ -262,6 +285,15 @@ impl Config {
     }
     pub fn health_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.number("health-timeout", 20).unwrap_or(20) as u64)
+    }
+    pub fn ssh_pool_size(&self) -> usize {
+        self.number("ssh-pool-size", 2).unwrap_or(2).clamp(1, 4) as usize
+    }
+    pub fn tun_dns_server(&self) -> &str {
+        self.get("tun-dns-server", "1.1.1.1")
+    }
+    pub fn xray_log_level(&self) -> &str {
+        self.get("xray-log-level", "info")
     }
     pub fn socks_port(&self) -> u16 {
         self.number("socks-port", 1080).unwrap_or(1080) as u16

@@ -45,3 +45,18 @@ test('feature controllers load as separate strict scripts in the declared browse
  assert.equal(run('typeof readProfile'),'function');assert.equal(run('typeof args'),'function');assert.equal(run('typeof refreshTrust'),'function');
  assert.equal(typeof el('useObservedKey').onclick,'function');
 });
+
+test('pool size, TUN DNS and Xray log level round-trip through the editor',()=>{
+ const{el,context,run}=fixture();
+ context.saved=['-mode','ssh','-H','example.com','-ssh-pool-size','4','-tun-dns-server','9.9.9.9','-xray-log-level','warning'];
+ run('applyArgs(saved)');
+ assert.equal(el('sshPoolSize').value,'4');assert.equal(el('tunDnsServer').value,'9.9.9.9');assert.equal(el('xrayLogLevel').value,'warning');
+ el('sshPoolSize').value='3';
+ const args=run('args()');
+ for(const [flag,value] of [['-ssh-pool-size','3'],['-tun-dns-server','9.9.9.9'],['-xray-log-level','warning']]){
+  assert.equal(args.filter(f=>f===flag).length,1,flag);
+  assert.equal(args[args.indexOf(flag)+1],value,flag);
+ }
+ context.saved=['-mode','ssh'];run('applyArgs(saved)');
+ assert.equal(el('sshPoolSize').value,'2');assert.equal(el('tunDnsServer').value,'1.1.1.1');assert.equal(el('xrayLogLevel').value,'info');
+});

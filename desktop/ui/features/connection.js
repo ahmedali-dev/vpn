@@ -40,7 +40,10 @@ async function startConnection(values) {
     const detail = String(error?.message || error || "Unknown connection error");
     const friendlyError = /password.{0,40}auth|auth.{0,40}password/i.test(detail)
       ? "The SSH server rejected the password. Check the username and password, and confirm that password login is enabled."
-      : detail;
+      : /host key (is not trusted|mismatch)/i.test(detail)
+        ? detail +
+          " To continue: edit this profile, open Trusted SSH fingerprint, and either paste the fingerprint you verified or tick the first-use session trust option."
+        : detail;
     $("pageError").textContent = friendlyError;
     $("error").textContent = friendlyError;
     $("logs").textContent = "Connection failed: " + friendlyError;

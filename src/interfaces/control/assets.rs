@@ -158,6 +158,17 @@ pub(super) fn asset(path: &str) -> Response {
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/qrcode.js")),
             "text/javascript; charset=utf-8",
         ),
+        "/orbit.css" => (
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/orbit.css")),
+            "text/css; charset=utf-8",
+        ),
+        "/polish.css" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/polish.css"
+            )),
+            "text/css; charset=utf-8",
+        ),
         "/style.css" => (
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/style.css")),
             "text/css; charset=utf-8",
@@ -175,4 +186,45 @@ pub(super) fn asset(path: &str) -> Response {
         .header(header::CONTENT_TYPE, mime)
         .body(Body::from(bytes))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::asset;
+    use axum::http::StatusCode;
+
+    /// Regression: orbit.css was referenced by index.html but never registered, so the
+    /// shipped app answered 404 for its own stylesheet.
+    #[test]
+    fn every_asset_referenced_by_index_html_is_served() {
+        let html = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/desktop/ui/index.html"
+        ));
+        let mut checked = 0;
+        for attr in ["src=\"", "href=\""] {
+            for part in html.split(attr).skip(1) {
+                let reference = part.split('"').next().unwrap();
+                if reference.is_empty()
+                    || reference.starts_with(['#', 'h', 'd'])
+                        && (reference.starts_with('#')
+                            || reference.starts_with("http")
+                            || reference.starts_with("data:"))
+                {
+                    continue;
+                }
+                let response = asset(&format!("/{reference}"));
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{reference} is not served"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 20,
+            "expected to check the page's assets, got {checked}"
+        );
+    }
 }

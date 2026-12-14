@@ -70,6 +70,9 @@
     "-tun-address6",
     "-tun-stack",
     "-tun-mtu",
+    "-ssh-pool-size",
+    "-tun-dns-server",
+    "-xray-log-level",
   ]);
   function merge(original, edited) {
     original = normalize(original);

@@ -39,24 +39,41 @@ fn domain(authority: &str) -> Result<String> {
 /// Bytes read here must be replayed verbatim to the SSH channel. The client
 /// still negotiates and verifies TLS directly with its destination server.
 pub async fn recover<R: AsyncRead + Unpin>(stream: &mut R) -> Result<(String, Vec<u8>)> {
+    recover_from(&[], stream).await
+}
+
+/// Like [`recover`], but `prefix` holds bytes already read from the client
+/// (for example pipelined after the SOCKS request); they are parsed first
+/// and replayed verbatim with everything read afterwards.
+pub async fn recover_from<R: AsyncRead + Unpin>(
+    prefix: &[u8],
+    stream: &mut R,
+) -> Result<(String, Vec<u8>)> {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut bytes = Vec::new();
+        let mut pending = prefix.to_vec();
         let mut acceptor = rustls::server::Acceptor::default();
         loop {
             ensure!(
                 bytes.len() < 65536,
                 "initial request exceeds hostname recovery limit"
             );
-            let mut chunk = [0; 4096];
-            let size = stream.read(&mut chunk).await?;
-            ensure!(size > 0, "connection closed before hostname was available");
+            let chunk = if pending.is_empty() {
+                let mut buf = [0; 4096];
+                let size = stream.read(&mut buf).await?;
+                ensure!(size > 0, "connection closed before hostname was available");
+                buf[..size].to_vec()
+            } else {
+                std::mem::take(&mut pending)
+            };
+            let size = chunk.len();
             ensure!(
                 bytes.len() + size <= 65536,
                 "initial request exceeds hostname recovery limit"
             );
-            bytes.extend_from_slice(&chunk[..size]);
+            bytes.extend_from_slice(&chunk);
             if bytes[0] == 0x16 {
-                let mut cursor = Cursor::new(&chunk[..size]);
+                let mut cursor = Cursor::new(&chunk[..]);
                 while (cursor.position() as usize) < size {
                     acceptor.read_tls(&mut cursor)?;
                 }
