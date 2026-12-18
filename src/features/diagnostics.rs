@@ -49,6 +49,9 @@ struct Target {
     port: u16,
     sni: String,
     tls: bool,
+    /// REALITY target: DNS/TCP stages run, TLS/auth stages are honest skips
+    /// (REALITY identity can only be proven by a live protocol connection).
+    reality: bool,
     setting: String,
     ca: String,
 }
@@ -72,20 +75,18 @@ fn target(c: &Config) -> Result<Target> {
             host,
             port: c.number("P", 0)? as u16,
             tls: true,
+            reality: false,
             setting: c.get("ssh-cert-sha256", "auto").into(),
             ca: c.get("tls-ca", "").into(),
         }
     } else {
         let p = c.protocol()?;
-        ensure!(
-            p.security != "reality",
-            "REALITY identity requires a live protocol connection to diagnose"
-        );
         Target {
             host: p.address,
             port: p.port as u16,
             sni: p.effective_sni,
             tls: p.security == "tls",
+            reality: p.security == "reality",
             setting: c.get("v2ray-cert-sha256", "auto").into(),
             ca: String::new(),
         }
@@ -223,6 +224,16 @@ async fn preflight(c: &Config) -> Vec<Check> {
             return checks;
         }
     }
+    if t.reality {
+        checks.push(check(
+            "TLS / REALITY identity",
+            "skipped",
+            "DNS and TCP reachability were tested. REALITY identity (public key, short ID and camouflage SNI) can only be proven by a live protocol connection, so no TLS or authentication test was performed.",
+            "Connect this profile to verify REALITY identity and authentication.",
+            Instant::now(),
+        ));
+        return checks;
+    }
     if !t.tls {
         checks.push(check(
             "TLS",
@@ -275,6 +286,104 @@ async fn preflight(c: &Config) -> Vec<Check> {
     }
     checks
 }
+
+/// Result of a credential-free latency probe.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Latency {
+    pub latency_ms: i64,
+    /// Honest method label: `"tcp"` or `"tcp+tls"`. REALITY profiles are
+    /// always `"tcp"`; TLS timing is only added when a verified handshake
+    /// (CA/hostname or explicit pin) actually completed.
+    pub method: &'static str,
+    /// Why TLS timing was not included, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Bounded, credential-free latency probe for one profile (Phase 6).
+///
+/// Measures TCP connect time, plus verified TLS handshake time when the
+/// profile uses TLS with a known SNI and a verification policy that does
+/// not require pin discovery (`none`, `auto` with SNI == host, or an
+/// explicit pin). REALITY is TCP-only. No credentials are sent, no core is
+/// started and no routes are touched. DNS resolution is excluded from the
+/// reported latency but bounded by the same overall 5-second deadline.
+pub async fn latency(c: &Config) -> Result<Latency> {
+    tokio::time::timeout(Duration::from_secs(5), latency_inner(c))
+        .await
+        .map_err(|_| anyhow::anyhow!("latency probe timed out after 5 seconds"))?
+}
+
+async fn latency_inner(c: &Config) -> Result<Latency> {
+    let t = target(c)?;
+    let addresses: Vec<_> = lookup_host((t.host.as_str(), t.port))
+        .await
+        .context("server name could not be resolved")?
+        .collect();
+    ensure!(!addresses.is_empty(), "server name returned no addresses");
+    let start = Instant::now();
+    let stream = TcpStream::connect(addresses.as_slice())
+        .await
+        .context("server port refused the connection or did not respond")?;
+    let tcp_ms = start.elapsed().as_millis() as i64;
+    if t.reality {
+        return Ok(Latency {
+            latency_ms: tcp_ms,
+            method: "tcp",
+            note: Some(
+                "REALITY profile: TCP connect time only; REALITY identity is not tested by this probe"
+                    .into(),
+            ),
+        });
+    }
+    if !t.tls || t.sni.is_empty() {
+        return Ok(Latency {
+            latency_ms: tcp_ms,
+            method: "tcp",
+            note: None,
+        });
+    }
+    // Decide the verification policy without any unverified handshake and
+    // without pin-discovery connections distorting the measurement.
+    let pin: Option<Option<String>> = match t.setting.as_str() {
+        "none" => Some(None),
+        "auto" if t.host.eq_ignore_ascii_case(&t.sni) => Some(None),
+        "insecure" => None,
+        pin if pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(Some(pin.to_lowercase()))
+        }
+        _ => None,
+    };
+    let Some(pin) = pin else {
+        return Ok(Latency {
+            latency_ms: tcp_ms,
+            method: "tcp",
+            note: Some(
+                "TLS handshake timing skipped: this profile's certificate policy requires pin discovery or disables verification"
+                    .into(),
+            ),
+        });
+    };
+    let version = c.get("tls-version", "auto");
+    let start = Instant::now();
+    match transport::tls(Box::new(stream), &t.sni, pin.as_deref(), &t.ca, version).await {
+        Ok(_) => Ok(Latency {
+            latency_ms: tcp_ms + start.elapsed().as_millis() as i64,
+            method: "tcp+tls",
+            note: None,
+        }),
+        Err(_) => Ok(Latency {
+            latency_ms: tcp_ms,
+            method: "tcp",
+            note: Some(
+                "TLS handshake did not pass the profile's certificate policy; reporting TCP connect time only"
+                    .into(),
+            ),
+        }),
+    }
+}
+
 /// Only allowlisted results are exported; no arguments, paths, names or credentials.
 pub async fn run(c: &Config) -> Value {
     let mut checks = preflight(c).await;
@@ -400,5 +509,52 @@ mod tests {
         assert_eq!(report["checks"][3]["state"], "skipped");
         assert_eq!(report["result"], "failed");
         assert!(!report.to_string().contains("private-password"));
+    }
+
+    #[tokio::test]
+    async fn reality_preflight_runs_dns_tcp_and_honestly_skips_identity() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        // pbk is base64url for 32 bytes.
+        let link = format!(
+            "vless://00000000-0000-0000-0000-000000000001@127.0.0.1:{port}?security=reality&type=tcp&sni=cdn.example&pbk=qR9bb5s1e4p7Afvz30C_BM1Ww6qg1EWhC2xLr6vj4Gs&sid=ab"
+        );
+        let c = Config::parse(&["-mode", "xray", "-v2ray-link", &link].map(String::from)).unwrap();
+        let report = run(&c).await;
+        server.abort();
+        let checks = report["checks"].as_array().unwrap();
+        assert_eq!(checks[0]["stage"], "DNS");
+        assert_eq!(checks[0]["state"], "passed");
+        assert_eq!(checks[1]["stage"], "TCP");
+        assert_eq!(checks[1]["state"], "passed");
+        assert_eq!(checks[2]["state"], "skipped");
+        assert!(checks[2]["message"].as_str().unwrap().contains("REALITY"));
+        assert_eq!(checks[3]["state"], "skipped");
+        // Latency for REALITY is TCP-only and says so.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let link = format!(
+            "vless://00000000-0000-0000-0000-000000000001@127.0.0.1:{port}?security=reality&type=tcp&sni=cdn.example&pbk=qR9bb5s1e4p7Afvz30C_BM1Ww6qg1EWhC2xLr6vj4Gs&sid=ab"
+        );
+        let c = Config::parse(&["-mode", "xray", "-v2ray-link", &link].map(String::from)).unwrap();
+        let probe = latency(&c).await.unwrap();
+        server.abort();
+        assert_eq!(probe.method, "tcp");
+        assert!(probe.latency_ms >= 0);
+        assert!(probe.note.unwrap().contains("REALITY"));
     }
 }

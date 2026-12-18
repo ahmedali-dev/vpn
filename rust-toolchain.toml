@@ -1,0 +1,6 @@
+# Pinned Rust toolchain (roadmap Phase 12). Matches the sandbox rustc used to
+# verify v8 (rustc 1.100.0). Bump deliberately in its own PR after CI passes
+# on every platform; do not float on "stable" for release builds.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

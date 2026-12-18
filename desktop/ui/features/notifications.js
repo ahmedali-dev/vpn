@@ -22,7 +22,10 @@ function renderNotificationSettings(data) {
           "Preferences apply while the desktop app is running. Closing the app stops the connection and notifications.");
 }
 async function openNotificationSettings() {
-  if (!$("notificationsDialog").open) $("notificationsDialog").showModal();
+  if (!$("notificationsDialog").open) {
+    if (typeof openDialog === "function") openDialog($("notificationsDialog"), "closeNotifications");
+    else $("notificationsDialog").showModal();
+  }
   if (
     typeof window === "undefined" ||
     !window.tunnelDesktop?.notificationSettings

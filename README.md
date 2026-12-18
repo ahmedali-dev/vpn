@@ -1,6 +1,6 @@
 # TunnelNest — Rust desktop
 
-A Rust implementation of the tunnel engine, local control service, and native desktop window. The existing HTML/CSS/JavaScript interface is embedded into the Rust binary. The native desktop shell uses Tauri 2 and the operating system webview; the previous direct Wry/Tao shell has been replaced. Electron remains optional. No Go executable or Go toolchain is needed to run or build this port.
+A Rust implementation of the tunnel engine, local control service, and native desktop window. The existing HTML/CSS/JavaScript interface is embedded into the Rust binary. The native desktop shell uses Tauri 2 and the operating system webview; the previous direct Wry/Tao shell has been replaced. **Electron is deprecated** (frozen compatibility surface, not published; see `docs/adr/0001-shell-decision.md`). No Go executable or Go toolchain is needed to run or build this port.
 
 The application source, Cargo manifest, desktop UI, and scripts live directly in the Git repository root. Run all commands below from that root. Older source is preserved in local archives (see below).
 
@@ -41,7 +41,7 @@ python3 scripts/build.py
 ./dist/runtime/linux-x64/tunnel --desktop
 ```
 
-Local release builders support matching native hosts: `linux-x64` (Ubuntu/Fedora/Arch), `linux-arm64` (Ubuntu 24.04), and `win32-x64`. Windows ARM64, other distributions’ native ARM64 packages, and 32-bit builds are not provided. Set `TUNNELNEST_CLI_ONLY=1` to omit the native window. The fetch script retains the original pinned versions and verifies the official release SHA-256 metadata.
+Local release builders support matching native hosts: `linux-x64` (Ubuntu/Fedora/Arch), `linux-arm64` (Ubuntu 24.04), and `win32-x64`. Windows ARM64, other distributions’ native ARM64 packages, and 32-bit builds are not provided. Set `TUNNELNEST_CLI_ONLY=1` to omit the native window. The fetch script downloads the core versions pinned in `scripts/core-pins.json` and verifies SHA-256 (GitHub release metadata always; the pinned per-asset digest when present, failing closed on mismatch).
 
 ## Behavior
 
@@ -59,7 +59,7 @@ The Tauri configuration lives in `tauri.conf.json`; `build.rs` generates permiss
 
 `python3 scripts/build.py` continues to use Cargo directly with the Tauri desktop feature; DEB, RPM, Arch x86_64, and Windows portable packaging continue to include cores beside the executable. There is no Tauri JavaScript CLI dependency. `cargo build --release --locked` without `--features desktop` remains the CLI-only build.
 
-The optional Electron shell is kept in `desktop/` for compatibility. It runs the Rust binary from this folder's `dist/runtime/`. Use Node 22.12+ and `npm ci --prefix desktop`, then `npm start --prefix desktop`. The native Rust window needs neither npm nor Electron.
+The deprecated Electron shell is kept in `desktop/` for compatibility only; no new features land there. It runs the Rust binary from this folder's `dist/runtime/`. Use Node 22.12+ and `npm ci --prefix desktop`, then `npm start --prefix desktop`. The native Rust window needs neither npm nor Electron. Support tiers: `docs/SUPPORT.md`. Release channels and signing: `docs/RELEASE.md`. Architecture decisions: `docs/adr/`.
 
 ## Verification
 
@@ -110,7 +110,7 @@ These scripts require x86_64/AMD64 hosts, with ARM64 additionally supported on U
 
 ### Build Windows, DEB, RPM, and Arch packages without publishing
 
-GitHub Actions builds Windows x64 (`.zip` containing `tunnel.exe`), Ubuntu 24.04 x64 (`.deb`), Fedora 44 or 45 x64 (`.rpm`), and Arch Linux x64 (`.pkg.tar.zst`). Portable Linux `.tar.gz` files are retained. The package installs a `tunnelnest` launcher, application-menu entry, icon, and networking cores. A separate workflow validates macOS Intel builds; macOS is excluded from published release assets.
+GitHub Actions builds Windows x64 (`.zip` containing `tunnel.exe`), Ubuntu 24.04 x64 (`.deb`), Fedora 44 or 45 x64 (`.rpm`), and Arch Linux x64 (`.pkg.tar.zst`). Portable Linux `.tar.gz` files are retained. The package installs a `tunnelnest` launcher, application-menu entry, icon, and networking cores. A separate workflow validates macOS Apple Silicon and Intel release-profile builds. Linux ARM64 (Ubuntu 24.04) is built and published alongside x64. See `docs/SUPPORT.md` for tiers.
 
 You can trigger all platforms from a Mac. Install GitHub CLI and authenticate, then install the workflow at the actual repository root:
 
@@ -259,6 +259,8 @@ See [native VPN acceptance](docs/PLATFORM-ACCEPTANCE.md) for Proxy/TUN, rules, s
 The editor saves transport Host/Path changes for VMess, VLESS and Trojan. Imports retain gRPC service names, XHTTP mode/extra JSON and REALITY spider paths. Unknown VMess TLS values are rejected rather than silently disabling TLS. Plain Shadowsocks links are supported; plugins remain unsupported.
 
 Full-device profiles can set `-tun-address4`, `-tun-address6`, `-tun-stack` (`auto`, `system`, `gvisor`, `mixed`), `-tun-mtu` and `-tun-dns-server` (IP address, default `1.1.1.1`, always reached over TCP through the tunnel). SSH profiles can set `-ssh-pool-size` (1-4, default 2): connections are spread round-robin over several authenticated SSH sessions so one slow download does not stall the others, with failover if a session dies. Xray profiles can set `-xray-log-level` (`none`, `error`, `warning`, `info`, `debug`). The editor exposes these under advanced settings, and they are preserved by profile sharing.
+
+New in 5.0.0: `-tun-dns-server-2` (secondary in-tunnel DNS), `-block-doh`, `-pre-tun-kill-switch` (opt-in, experimental), `-health-probe-budget` (2-30s, default 5), `-log-channel-events` (`sampled|all|off`), `-ssh-legacy-algorithms` (`on|off`, default on), and SSH public-key auth via `-ssh-key-file` (+ optional `-ssh-key-passphrase`; local only, never shared, passphrase stripped in session-only mode). Saved profiles are encrypted at rest (AES-256-GCM, key in the OS keyring) with plaintext migration; the editor/import session-only toggle keeps credentials off disk entirely. Favorites, groups, latency measurement, quality scoring and opt-in group failover live in the profile library; tray, close policy, start-at-login and single-instance are in Settings. See `CHANGELOG.md`.
 
 SSH mode carries TCP only: UDP is rejected in the TUN and SOCKS UDP ASSOCIATE is refused, so UDP never leaves outside the tunnel; UDP-only applications do not work in SSH mode and QUIC falls back to TCP where the application supports it. Use Xray mode for UDP. SOCKS failures return specific reply codes (refused, host/network unreachable, not allowed, timeout) so applications fail fast. Generated Xray configs use `domainStrategy: AsIs` with an explicit DNS section (the only domain rule is `geosite:private`, so local resolution of unmatched domains would only leak DNS) and a `policy` section with raised handshake/idle limits for lossy links. `scripts/fetch-cores.py` fails the build if `geosite.dat`/`geoip.dat` are missing from a core bundle. Subnets must stay inside private IPv4/ULA space and must not overlap existing interfaces or the upstream server. Interface readiness and disconnect cleanup use these configured addresses.
 

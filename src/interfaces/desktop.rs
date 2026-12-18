@@ -19,7 +19,10 @@ use std::{
     },
     time::Duration,
 };
-use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
+};
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
 use tokio_util::sync::CancellationToken;
@@ -57,6 +60,7 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "profiles/last",
         "diagnostics",
         "logs",
+        "prefs",
     ]
     .contains(&path);
     let post = [
@@ -64,12 +68,17 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "stop",
         "import",
         "profiles/save",
+        "profiles/favorite",
         "profiles/delete",
         "profiles/remember",
         "profiles/clear-legacy",
         "profiles/share",
         "profiles/diagnose",
         "profiles/import-shared",
+        "profiles/latency",
+        "profiles/bulk-import",
+        "profiles/record-result",
+        "prefs",
         "logs/read",
         "updates/check",
         "updates/open",
@@ -80,8 +89,14 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "unsupported desktop control request"
     );
     if let Some(body) = &body {
+        // Bulk import pastes many links; everything else stays tight.
+        let cap = if path == "profiles/bulk-import" {
+            262_144
+        } else {
+            65_536
+        };
         ensure!(
-            serde_json::to_vec(body)?.len() <= 65536,
+            serde_json::to_vec(body)?.len() <= cap,
             "desktop control request too large"
         );
     }
@@ -115,7 +130,18 @@ async fn control_request(
                 .intentional_stop
                 .store(false, Ordering::SeqCst);
         }
+        let autostart_toggle = (path == "prefs")
+            .then(|| body.as_ref())
+            .flatten()
+            .filter(|body| body["key"].as_str() == Some("autostartEnabled"))
+            .and_then(|body| body["value"].as_bool());
         let result = request_control(&state.control, &path, body).await;
+        if result.is_ok()
+            && let Some(enabled) = autostart_toggle
+            && let Err(error) = crate::interfaces::lifecycle::apply_autostart(enabled)
+        {
+            eprintln!("could not apply start-at-login preference: {error:#}");
+        }
         if path == "stop" && result.is_err() {
             notifications
                 .intentional_stop
@@ -268,11 +294,137 @@ fn prepare_notifications(app: &tauri::AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// Window geometry persisted next to the profile database so the
+/// desktop window reopens where the user left it. Plain JSON numbers
+/// only; anything out of range is ignored.
+fn window_state_path() -> Option<std::path::PathBuf> {
+    crate::store::Store::default_path()
+        .ok()
+        .map(|path| path.with_file_name("window-state.json"))
+}
+fn load_window_state(path: &std::path::Path) -> Option<(i32, i32, u32, u32)> {
+    let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let x = value["x"].as_i64()?;
+    let y = value["y"].as_i64()?;
+    let width = value["width"].as_u64()?;
+    let height = value["height"].as_u64()?;
+    if !(-10_000..=10_000).contains(&x)
+        || !(-10_000..=10_000).contains(&y)
+        || !(820..=10_000).contains(&width)
+        || !(650..=10_000).contains(&height)
+    {
+        return None;
+    }
+    Some((x as i32, y as i32, width as u32, height as u32))
+}
+fn save_window_state(window: &tauri::Window, path: &std::path::Path) {
+    let (Ok(size), Ok(position)) = (window.inner_size(), window.outer_position()) else {
+        return;
+    };
+    if size.width < 820 || size.height < 650 {
+        return;
+    }
+    let text = json!({
+        "x": position.x, "y": position.y,
+        "width": size.width, "height": size.height,
+    })
+    .to_string();
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(path) {
+        let _ = file.write_all(text.as_bytes());
+    }
+}
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+/// System tray with Show / Quit. Failure is non-fatal: the window and
+/// the default close behaviour keep working without a tray.
+fn build_tray(
+    app: &tauri::AppHandle,
+    cancel: CancellationToken,
+    quitting: Arc<AtomicBool>,
+) -> bool {
+    use tauri::{
+        menu::{Menu, MenuItem},
+        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    };
+    let Ok(show) = MenuItem::with_id(app, "show", "Show TunnelNest", true, None::<&str>) else {
+        return false;
+    };
+    let Ok(quit) = MenuItem::with_id(app, "quit", "Quit TunnelNest", true, None::<&str>) else {
+        return false;
+    };
+    let Ok(menu) = Menu::new(app) else {
+        return false;
+    };
+    if menu.append(&show).is_err() || menu.append(&quit).is_err() {
+        return false;
+    }
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("TunnelNest")
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id.0.as_str() {
+            "show" => show_main_window(app),
+            "quit" => {
+                quitting.store(true, Ordering::SeqCst);
+                cancel.cancel();
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    builder.build(app).is_ok()
+}
+/// Close policy from backend prefs. Anything unreadable (older backend
+/// without /api/prefs included) keeps the historical default:
+/// disconnect and quit.
+async fn close_policy_is_minimize(control: &url::Url) -> bool {
+    let Ok(prefs) = request_control(control, "prefs", None).await else {
+        return false;
+    };
+    let value = prefs["closePolicy"]
+        .as_str()
+        .or_else(|| prefs["prefs"]["closePolicy"].as_str())
+        .unwrap_or("disconnect");
+    matches!(value, "minimize" | "hide" | "tray" | "background")
+}
+
 pub fn run() -> Result<()> {
     ensure!(
         !crate::runtime::is_admin(),
         "launch the desktop window as your normal user"
     );
+    // Single instance: hold the loopback lock port for the whole process.
+    // A second launch exits instead of opening a duplicate window/backend.
+    let _single_instance = match crate::interfaces::lifecycle::acquire_single_instance() {
+        Some(listener) => listener,
+        None => {
+            eprintln!("TunnelNest is already running; not opening a second window.");
+            return Ok(());
+        }
+    };
     let runtime = tokio::runtime::Runtime::new()?;
     tauri::async_runtime::set(runtime.handle().clone());
     let cancel = CancellationToken::new();
@@ -294,7 +446,32 @@ pub fn run() -> Result<()> {
         }
     };
     let control_url = valid_helper(&raw)?;
+    // Start-at-login sync from stored prefs (best-effort; a failure here
+    // must not block the app from opening).
+    {
+        let control = control_url.clone();
+        runtime.spawn(async move {
+            if let Ok(prefs) = request_control(&control, "prefs", None).await {
+                let enabled = prefs["autostartEnabled"].as_bool().unwrap_or(false);
+                if let Err(error) = crate::interfaces::lifecycle::apply_autostart(enabled) {
+                    eprintln!("could not sync start-at-login preference: {error:#}");
+                }
+            }
+        });
+    }
     let close_cancel = cancel.clone();
+    let quitting = Arc::new(AtomicBool::new(false));
+    let tray_available = Arc::new(AtomicBool::new(false));
+    let close_deciding = Arc::new(AtomicBool::new(false));
+    let state_path = window_state_path();
+    let setup_state_path = state_path.clone();
+    let setup_cancel = cancel.clone();
+    let setup_quitting = quitting.clone();
+    let setup_tray_available = tray_available.clone();
+    let close_control = control_url.clone();
+    let close_quitting = quitting.clone();
+    let close_tray_available = tray_available.clone();
+    let close_deciding_flag = close_deciding.clone();
     let notification_center = Arc::new(Center::open(
         crate::store::Store::default_path()?.with_file_name("notifications.json"),
     ));
@@ -313,7 +490,7 @@ pub fn run() -> Result<()> {
             notification_preferences,
             test_notification
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let center = app.state::<Arc<Center>>();
             if center.preferences().enabled && prepare_notifications(app.handle()).is_err() {
                 center.delivery_failed();
@@ -331,12 +508,61 @@ pub fn run() -> Result<()> {
                 .on_navigation(app_navigation_allowed)
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
+            if let Some(path) = &setup_state_path {
+                if let Some((x, y, width, height)) = load_window_state(path) {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.set_size(PhysicalSize::new(width, height));
+                        let _ = window.set_position(PhysicalPosition::new(x, y));
+                    }
+                }
+            }
+            setup_tray_available.store(
+                build_tray(app.handle(), setup_cancel.clone(), setup_quitting.clone()),
+                Ordering::SeqCst,
+            );
             Ok(())
         })
-        .on_window_event(move |_, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                close_cancel.cancel();
+        .on_window_event(move |window, event| {
+            match event {
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Focused(false) => {
+                    if let Some(path) = &state_path {
+                        save_window_state(window, path);
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if let Some(path) = &state_path {
+                        save_window_state(window, path);
+                    }
+                    if close_quitting.load(Ordering::SeqCst) {
+                        close_cancel.cancel();
+                        return;
+                    }
+                    if close_deciding_flag.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let window = window.clone();
+                    let control = close_control.clone();
+                    let cancel = close_cancel.clone();
+                    let tray = close_tray_available.clone();
+                    let deciding = close_deciding_flag.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if close_policy_is_minimize(&control).await {
+                            // Opt-in only: keep the connection running.
+                            // Hide to tray when present, else minimize
+                            // so the window stays reachable.
+                            if tray.load(Ordering::SeqCst) {
+                                let _ = window.hide();
+                            } else {
+                                let _ = window.minimize();
+                            }
+                        } else {
+                            cancel.cancel();
+                        }
+                        deciding.store(false, Ordering::SeqCst);
+                    });
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!());
@@ -382,7 +608,11 @@ pub fn run() -> Result<()> {
         signal_cancel.cancel();
     });
     let exit_cancel = cancel.clone();
-    app.run(move |_, event| {
+    app.run(move |_app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { .. } = event {
+            show_main_window(_app_handle);
+        }
         if let RunEvent::ExitRequested { api, .. } = event
             && !finished.load(Ordering::SeqCst)
         {

@@ -25,14 +25,35 @@ pub(super) struct EndpointCache {
     pub excluded: Vec<String>,
     pub dial_address: Option<String>,
     pub proxy_dial_address: Option<String>,
+    /// All resolved upstream addresses, IPv4-preferred first. Retries rotate
+    /// through this list (roadmap R-2) instead of redialling one possibly
+    /// blackholed address forever; every address is already in `excluded`,
+    /// so rotation is safe while the TUN is held fail-closed.
+    pub dial_addresses: Vec<String>,
+    pub proxy_dial_addresses: Vec<String>,
     /// Network generation at resolution time; a different generation means
     /// the physical network changed since resolution.
     pub generation: u64,
 }
 
 impl EndpointCache {
+    #[cfg(test)]
     pub fn apply(&self, c: &mut Config) {
-        match &self.dial_address {
+        self.apply_rotated(c, 0);
+    }
+    /// Applies the cache with the dial address rotated by `attempt`
+    /// (0 = preferred address, 1 = next, wrapping).
+    pub fn apply_rotated(&self, c: &mut Config, attempt: u64) {
+        let rotated = |list: &[String], fallback: &Option<String>| -> Option<String> {
+            if list.is_empty() {
+                fallback.clone()
+            } else {
+                Some(list[(attempt as usize) % list.len()].clone())
+            }
+        };
+        let dial = rotated(&self.dial_addresses, &self.dial_address);
+        let proxy = rotated(&self.proxy_dial_addresses, &self.proxy_dial_address);
+        match &dial {
             Some(value) => {
                 c.flags.insert("dial-address".into(), value.clone());
             }
@@ -40,7 +61,7 @@ impl EndpointCache {
                 c.flags.remove("dial-address");
             }
         }
-        match &self.proxy_dial_address {
+        match &proxy {
             Some(value) => {
                 c.flags.insert("proxy-dial-address".into(), value.clone());
             }
@@ -51,10 +72,21 @@ impl EndpointCache {
     }
 
     fn capture(c: &Config, excluded: Vec<String>, generation: u64) -> Self {
+        Self::capture_lists(c, excluded, generation, Vec::new(), Vec::new())
+    }
+    fn capture_lists(
+        c: &Config,
+        excluded: Vec<String>,
+        generation: u64,
+        dial_addresses: Vec<String>,
+        proxy_dial_addresses: Vec<String>,
+    ) -> Self {
         Self {
             excluded,
             dial_address: c.flags.get("dial-address").cloned(),
             proxy_dial_address: c.flags.get("proxy-dial-address").cloned(),
+            dial_addresses,
+            proxy_dial_addresses,
             generation,
         }
     }
@@ -70,6 +102,8 @@ pub(super) async fn prepare(
     c.flags.remove("dial-address");
     c.flags.remove("proxy-dial-address");
     let mut excluded = vec![];
+    let mut dial_addresses: Vec<String> = vec![];
+    let mut proxy_dial_addresses: Vec<String> = vec![];
     let (host, port) = if c.mode() == "ssh" {
         (c.get("H", "").to_string(), c.number("P", 0)? as u16)
     } else if c.get("v2ray-config", "").is_empty() {
@@ -110,6 +144,24 @@ pub(super) async fn prepare(
         .map(|x| x.ip())
         .collect();
         ensure!(!ips.is_empty(), "upstream DNS returned no addresses");
+        // Ordered fallback list: IPv4 addresses first (preferred), then IPv6,
+        // deduplicated, resolution order preserved within each family.
+        let mut ordered: Vec<String> = Vec::new();
+        for ip in ips
+            .iter()
+            .filter(|x| x.is_ipv4())
+            .chain(ips.iter().filter(|x| x.is_ipv6()))
+        {
+            let text = ip.to_string();
+            if !ordered.contains(&text) {
+                ordered.push(text);
+            }
+        }
+        if name == "dial-address" {
+            dial_addresses = ordered;
+        } else {
+            proxy_dial_addresses = ordered;
+        }
         let ip = ips.iter().find(|x| x.is_ipv4()).unwrap_or(&ips[0]);
         r.event(
             "INFO",
@@ -124,7 +176,13 @@ pub(super) async fn prepare(
     }
     excluded.sort();
     excluded.dedup();
-    Ok(EndpointCache::capture(c, excluded, generation))
+    Ok(EndpointCache::capture_lists(
+        c,
+        excluded,
+        generation,
+        dial_addresses,
+        proxy_dial_addresses,
+    ))
 }
 
 #[cfg(test)]
@@ -137,6 +195,8 @@ mod tests {
             excluded: vec!["192.0.2.1/32".into()],
             dial_address: Some("192.0.2.1".into()),
             proxy_dial_address: None,
+            dial_addresses: vec!["192.0.2.1".into()],
+            proxy_dial_addresses: vec![],
             generation: 7,
         };
         let mut c = Config::default();
@@ -145,7 +205,33 @@ mod tests {
         cache.apply(&mut c);
         assert_eq!(c.get("dial-address", ""), "192.0.2.1");
         assert_eq!(c.get("proxy-dial-address", ""), "");
-        // Capturing after apply reproduces the same cache (stable reconnects).
-        assert_eq!(EndpointCache::capture(&c, cache.excluded.clone(), 7), cache);
+        // Capturing after apply reproduces the same dial address (stable
+        // reconnects); the fallback list lives only in the cache.
+        assert_eq!(
+            EndpointCache::capture(&c, cache.excluded.clone(), 7).dial_address,
+            cache.dial_address
+        );
+    }
+
+    #[test]
+    fn dial_address_rotates_per_attempt_and_wraps() {
+        let cache = EndpointCache {
+            excluded: vec![],
+            dial_address: Some("192.0.2.1".into()),
+            proxy_dial_address: None,
+            dial_addresses: vec!["192.0.2.1".into(), "192.0.2.2".into(), "2001:db8::1".into()],
+            proxy_dial_addresses: vec![],
+            generation: 1,
+        };
+        let mut c = Config::default();
+        for (attempt, expected) in [
+            (0, "192.0.2.1"),
+            (1, "192.0.2.2"),
+            (2, "2001:db8::1"),
+            (3, "192.0.2.1"),
+        ] {
+            cache.apply_rotated(&mut c, attempt);
+            assert_eq!(c.get("dial-address", ""), expected, "attempt {attempt}");
+        }
     }
 }

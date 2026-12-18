@@ -34,6 +34,16 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         !c.tun() || is_admin(),
         "full-device TUN requires the administrator helper"
     );
+    // Orphan TUN recovery (L-2): before the first attempt, reclaim or warn
+    // about a sing-box left behind by a crashed previous process. Earliest
+    // safe point in the session; never kills on uncertain identity.
+    if let Some(warning) = super::tun_ownership::sweep_orphan_tun(&r).await {
+        let mut status = r.0.lock().unwrap();
+        if !status.recovery.is_object() {
+            status.recovery = json!({});
+        }
+        status.recovery["orphanTunWarning"] = json!(warning);
+    }
     let (host, port, sni, setting, ca) = if c.mode() == "ssh" {
         (
             c.get("H", "").to_string(),
@@ -216,7 +226,10 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         );
         let result: Result<()> = async {
             let excluded = if let Some(cache) = &endpoint_cache {
-                cache.apply(&mut c);
+                // Rotate the dial address per attempt so a blackholed first
+                // address does not trap every retry (R-2). All candidates
+                // are already route-excluded, so this is TUN-hold safe.
+                cache.apply_rotated(&mut c, attempt - 1);
                 r.event(
                     "INFO",
                     "DNS",
@@ -330,7 +343,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         // Core-process deaths get a bounded restart budget that does not
         // consume the reconnect retry budget.
         let core_restart = !permanent(&error)
-            && matches!(category, FailureCategory::Core | FailureCategory::Routing)
+            && crate::recovery::core_restart_eligible(category)
             && core_restarts_left > 0;
         let terminal = permanent(&error) && !rediscover_pin;
         let delay = if terminal {
@@ -369,7 +382,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 .chars()
                 .take(4000)
                 .collect();
-            status.recovery["lastFailure"] = json!({"reason":reason,"terminal":terminal,"category":category,"at":chrono::Utc::now().to_rfc3339()});
+            status.recovery["lastFailure"] = json!({"reason":reason,"terminal":terminal,"category":category,"troubleshooting":crate::recovery::troubleshooting(category),"at":chrono::Utc::now().to_rfc3339()});
             status.recovery["consecutiveFailures"] = json!(retries.failures());
             status.recovery["slowRetry"] = json!(retries.is_slow());
             if status.recovery["recoveryStartedAt"].is_null() {

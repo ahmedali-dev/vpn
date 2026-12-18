@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Fetch the latest stable Xray and sing-box cores with SHA-256 verification."""
+"""Fetch pinned Xray and sing-box cores with SHA-256 verification.
+
+Versions (and, once populated, per-asset digests) come from
+scripts/core-pins.json (roadmap Phase 12). Set TUNNEL_CORES_LATEST=1 only
+for a deliberate unpinned experiment; release builds must stay pinned.
+`--update-pins` refreshes digests from the pinned releases' GitHub
+metadata; `--check-pins` validates the pin file offline.
+"""
+import argparse
 import concurrent.futures
 import hashlib
 import io
@@ -11,6 +19,7 @@ import urllib.request
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+PINS_PATH = pathlib.Path(__file__).with_name('core-pins.json')
 REPOSITORIES = ('XTLS/Xray-core', 'SagerNet/sing-box')
 TARGETS = {
     'darwin-arm64': ('Xray-macos-arm64-v8a.zip', 'darwin-arm64.tar.gz'),
@@ -30,14 +39,105 @@ def get(url):
         return response.read()
 
 
-def latest_release(repo):
-    url = f'https://api.github.com/repos/{repo}/releases/latest'
+def load_pins(path=None):
+    """Load and validate scripts/core-pins.json. Raises on malformed pins."""
+    path = pathlib.Path(path) if path else PINS_PATH
+    data = json.loads(path.read_text())
+    if data.get('schema') != 1 or not isinstance(data.get('cores'), dict):
+        raise RuntimeError(f'{path}: unsupported core-pins schema')
+    for repo in REPOSITORIES:
+        entry = data['cores'].get(repo)
+        if not isinstance(entry, dict) or not entry.get('version'):
+            raise RuntimeError(f'{path}: missing pinned version for {repo}')
+        assets = entry.setdefault('assets', {})
+        if not isinstance(assets, dict):
+            raise RuntimeError(f'{path}: assets for {repo} must be an object')
+        for name, digest in assets.items():
+            if digest and not (isinstance(digest, str) and len(digest) == 64
+                               and all(c in '0123456789abcdef' for c in digest)):
+                raise RuntimeError(f'{path}: pinned digest for {repo} {name} is not a sha256 hex digest')
+    return data
+
+
+def pinned_digest(pins, repo, filename):
+    if not pins:
+        return ''
+    return pins.get('cores', {}).get(repo, {}).get('assets', {}).get(filename, '') or ''
+
+
+def verify_pinned_digest(pins, repo, filename, actual, require=False):
+    """Fail closed on a pinned-digest mismatch.
+
+    A missing digest only warns (GitHub release metadata was already
+    verified) unless require/TUNNEL_REQUIRE_CORE_PINS=1, which fails closed
+    so a release cannot silently ship unpinned cores.
+    """
+    expected = pinned_digest(pins, repo, filename)
+    if expected:
+        if actual != expected:
+            raise RuntimeError(
+                f'Pinned digest mismatch for {repo} {filename}: '
+                f'core-pins.json has {expected}, download is {actual}. '
+                'Refusing to package; investigate before updating pins.')
+        print('Pinned digest verified', repo, filename, flush=True)
+    elif require or os.environ.get('TUNNEL_REQUIRE_CORE_PINS') == '1':
+        raise RuntimeError(
+            f'No pinned digest for {repo} {filename} in scripts/core-pins.json '
+            'and TUNNEL_REQUIRE_CORE_PINS=1. Run '
+            '`python3 scripts/fetch-cores.py --update-pins` with network access, '
+            'review and commit the digests, then retry.')
+    else:
+        print(f'WARNING: no pinned digest yet for {repo} {filename}; '
+              'verified against GitHub release metadata only. '
+              'Run --update-pins and commit scripts/core-pins.json.', flush=True)
+
+
+def release_for(repo, pins=None):
+    """Fetch the pinned release (or latest only if explicitly unpinned)."""
+    if pins is None:
+        pins = load_pins()
+    if os.environ.get('TUNNEL_CORES_LATEST') == '1':
+        url = f'https://api.github.com/repos/{repo}/releases/latest'
+        label = 'Latest (UNPINNED, TUNNEL_CORES_LATEST=1)'
+    else:
+        version = pins['cores'][repo]['version']
+        url = f'https://api.github.com/repos/{repo}/releases/tags/{version}'
+        label = 'Pinned'
     release = json.loads(get(url))
     version = release.get('tag_name')
     if not version:
-        raise RuntimeError(f'GitHub latest release for {repo} has no tag_name')
-    print(f'Latest {repo}: {version}', flush=True)
+        raise RuntimeError(f'GitHub release for {repo} has no tag_name')
+    if label == 'Pinned' and version != pins['cores'][repo]['version']:
+        raise RuntimeError(f'Pinned {repo} version mismatch: pins say '
+                           f"{pins['cores'][repo]['version']}, GitHub returned {version}")
+    print(f'{label} {repo}: {version}', flush=True)
     return version, {asset['name']: asset for asset in release.get('assets', [])}
+
+
+def latest_release(repo):
+    # Backwards-compatible alias; now returns the pinned release.
+    return release_for(repo)
+
+
+def update_pins(path=None):
+    """Populate per-asset digests from the pinned releases. Needs network."""
+    path = pathlib.Path(path) if path else PINS_PATH
+    pins = load_pins(path)
+    for repo in REPOSITORIES:
+        version, assets = release_for(repo, pins)
+        wanted = {asset_filename(repo, version, target, names)
+                  for target, names in TARGETS.items()}
+        for filename in sorted(wanted):
+            asset = assets.get(filename)
+            if asset is None:
+                raise RuntimeError(f'Pinned {repo} {version} has no asset {filename}')
+            digest = asset.get('digest', '')
+            if not digest.startswith('sha256:'):
+                raise RuntimeError(f'No trusted SHA256 metadata for {filename}; not updating pins')
+            pins['cores'][repo]['assets'][filename] = digest.removeprefix('sha256:')
+    path.write_text(json.dumps(pins, indent=2) + '\n')
+    print(f'Updated {path} from pinned release metadata; review and commit it.')
+    return pins
 
 
 def asset_filename(repo, version, target, names):
@@ -47,7 +147,7 @@ def asset_filename(repo, version, target, names):
     return f"sing-box-{version.lstrip('v')}-{sing_box_suffix}"
 
 
-def fetch(task):
+def fetch(task, pins=None):
     target, repo, filename, version, asset = task
     expected = asset.get('digest', '')
     if not expected.startswith('sha256:'):
@@ -62,6 +162,7 @@ def fetch(task):
     actual = hashlib.sha256(data).hexdigest()
     if 'sha256:' + actual != expected:
         raise RuntimeError('Checksum mismatch: ' + filename)
+    verify_pinned_digest(pins if pins is not None else load_pins(), repo, filename, actual)
     if not download.exists():
         download.write_bytes(data)
     destination = ROOT / 'dist/runtime' / target / 'cores'
@@ -82,7 +183,19 @@ def fetch(task):
         if basename in {'xray', 'sing-box'}:
             path.chmod(0o755)
     print('Verified', target, repo, version, filename, flush=True)
-    return {'target': target, 'repository': repo, 'version': version, 'asset': filename, 'sha256': actual, 'url': asset['browser_download_url']}
+    entry = {'target': target, 'repository': repo, 'version': version, 'asset': filename, 'sha256': actual, 'url': asset['browser_download_url']}
+    # Per-binary hashes: runtime integrity verification (cores/mod.rs)
+    # matches manifest entries by binary file name, so archive hashes
+    # alone are not load-bearing. Emit one entry per extracted binary.
+    binaries = []
+    for name, content in members:
+        basename = pathlib.PurePosixPath(name).name
+        if basename in {'xray', 'xray.exe', 'sing-box', 'sing-box.exe'}:
+            binaries.append({'target': target, 'repository': repo, 'version': version,
+                             'binary': basename,
+                             'sha256': hashlib.sha256(content).hexdigest()})
+    entry['binaries'] = binaries
+    return entry
 
 
 def verify_core_files(destination, target):
@@ -104,7 +217,25 @@ def verify_core_files(destination, target):
     print('Verified core files for', target, ':', ', '.join(required), flush=True)
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--update-pins', action='store_true',
+                        help='Populate core-pins.json digests from the pinned releases (network), then exit')
+    parser.add_argument('--check-pins', action='store_true',
+                        help='Validate core-pins.json offline and report digest coverage, then exit')
+    args = parser.parse_args(argv)
+    pins = load_pins()
+    if args.check_pins:
+        for repo in REPOSITORIES:
+            entry = pins['cores'][repo]
+            wanted = {asset_filename(repo, entry['version'], t, n) for t, n in TARGETS.items()}
+            have = {name for name, d in entry['assets'].items() if d}
+            print(f"{repo} {entry['version']}: {len(have & wanted)}/{len(wanted)} asset digests pinned"
+                  + ('' if wanted <= have else f"; missing: {', '.join(sorted(wanted - have))}"))
+        return
+    if args.update_pins:
+        update_pins()
+        return
     targets = TARGETS
     target = os.environ.get('TUNNEL_PACKAGE_TARGET')
     if target:
@@ -112,7 +243,7 @@ def main():
             raise SystemExit('Unsupported target: ' + target)
         targets = {target: TARGETS[target]}
 
-    releases = {repo: latest_release(repo) for repo in REPOSITORIES}
+    releases = {repo: release_for(repo, pins) for repo in REPOSITORIES}
     tasks = []
     for target_name, asset_names in targets.items():
         for repo in REPOSITORIES:
@@ -120,10 +251,14 @@ def main():
             filename = asset_filename(repo, version, target_name, asset_names)
             asset = assets.get(filename)
             if asset is None:
-                raise RuntimeError(f'Latest {repo} release {version} has no asset {filename} for {target_name}')
+                raise RuntimeError(f'{repo} release {version} has no asset {filename} for {target_name}')
             tasks.append((target_name, repo, filename, version, asset))
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        manifest = list(pool.map(fetch, tasks))
+        fetched = list(pool.map(lambda task: fetch(task, pins), tasks))
+    manifest = []
+    for entry in fetched:
+        manifest.append({k: v for k, v in entry.items() if k != 'binaries'})
+        manifest.extend(entry.get('binaries', []))
     for target_name in targets:
         verify_core_files(ROOT / 'dist/runtime' / target_name / 'cores', target_name)
     path = ROOT / 'dist/core-manifest.json'

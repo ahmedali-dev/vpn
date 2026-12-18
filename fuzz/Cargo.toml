@@ -26,3 +26,24 @@ bench = false
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+[[bin]]
+name = "share_code_decode"
+path = "fuzz_targets/share_code_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_import"
+path = "fuzz_targets/link_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "routing_rules"
+path = "fuzz_targets/routing_rules.rs"
+test = false
+doc = false
+bench = false

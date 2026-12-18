@@ -2,6 +2,7 @@
 use super::core_logs::core_line;
 use super::core_logs::pipe_log;
 use super::forwarding::socks_connection;
+use super::health::ProbeOutcome;
 use super::health::check_endpoints;
 use super::health::finish_core_logs;
 use super::health::matching_exit;
@@ -174,6 +175,7 @@ mod benchmark_tests {
             cancel.clone(),
             report.clone(),
             Duration::from_secs(10),
+            Arc::new(Mutex::new(None)),
         ));
 
         async fn socks_connect(addr: std::net::SocketAddr) -> TcpStream {
@@ -291,7 +293,7 @@ mod recovery_monitor_tests {
                         }
                         active.fetch_add(1, Ordering::SeqCst);
                         let _guard = Guard(active);
-                        std::future::pending::<Result<()>>().await
+                        std::future::pending::<Result<ProbeOutcome>>().await
                     }
                 },
                 Duration::from_millis(10),
@@ -318,7 +320,7 @@ mod recovery_monitor_tests {
                     let pass = cycle == 3;
                     async move {
                         if pass {
-                            Ok(())
+                            Ok(ProbeOutcome::Healthy)
                         } else {
                             bail!("temporary probe failure")
                         }
@@ -339,6 +341,122 @@ mod recovery_monitor_tests {
         assert_eq!(cycle, 6);
         assert_eq!(report.snapshot()["health"]["state"], "degraded");
     }
+    fn reporter_with_counters() -> Reporter {
+        let report = Reporter::default();
+        report.0.lock().unwrap().quality.bytes_available = true;
+        report
+    }
+    #[tokio::test]
+    async fn probe_failures_under_load_do_not_restart_the_tunnel() {
+        // Every probe fails, but each cycle a megabyte moves through
+        // the counters (a large download saturating the pipe and
+        // queueing the probe). The monitor must never restart; it
+        // only ends when liveness itself fails.
+        let report = reporter_with_counters();
+        let flowing = report.clone();
+        let mut ticks = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            monitor_connection(
+                CancellationToken::new(),
+                report.clone(),
+                || {
+                    ticks += 1;
+                    if ticks >= 60 {
+                        bail!("stop")
+                    }
+                    Ok(())
+                },
+                move || {
+                    let (_, down) = flowing.byte_counters();
+                    down.fetch_add(1024 * 1024, Ordering::Relaxed);
+                    async { bail!("probe timed out behind bulk download") }
+                },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("stop"), "{error}");
+        assert!(!error.contains("three consecutive"), "{error}");
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("under load"), "{logs}");
+        assert!(logs.contains("not counting toward restart"), "{logs}");
+    }
+    #[tokio::test]
+    async fn probe_failures_with_stalled_traffic_restart_the_tunnel() {
+        // Counters available but nothing moves: three failed probes
+        // restart, exactly as before (blackhole detection unchanged).
+        let report = reporter_with_counters();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            monitor_connection(
+                CancellationToken::new(),
+                report.clone(),
+                || Ok(()),
+                || async { bail!("probe blackholed") },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("three consecutive")
+        );
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("traffic stalled"), "{logs}");
+    }
+    #[tokio::test]
+    async fn large_transfer_simulation_survives_probe_timeouts_until_it_stalls() {
+        // Simulated large download: a background task moves bytes at a
+        // throttled rate for ~300ms while every probe times out. No
+        // restart may happen while bytes flow; once the transfer
+        // stalls and probes still fail, the tunnel restarts.
+        let report = reporter_with_counters();
+        let (_, down) = report.byte_counters();
+        let transfer = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_millis(300) {
+                down.fetch_add(256 * 1024, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            monitor_connection(
+                CancellationToken::new(),
+                report.clone(),
+                || Ok(()),
+                || async { bail!("probe timed out") },
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+            ),
+        )
+        .await
+        .unwrap();
+        transfer.await.unwrap();
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("three consecutive")
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(300),
+            "restarted during the transfer after {:?}",
+            started.elapsed()
+        );
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("under load"), "{logs}");
+        assert!(logs.contains("traffic stalled"), "{logs}");
+    }
     #[tokio::test]
     async fn cancellation_stops_pending_health_work() {
         let token = CancellationToken::new();
@@ -353,7 +471,7 @@ mod recovery_monitor_tests {
                 token,
                 Reporter::default(),
                 || Ok(()),
-                std::future::pending::<Result<()>>,
+                std::future::pending::<Result<ProbeOutcome>>,
                 Duration::from_millis(1),
                 Duration::from_millis(1),
             ),
@@ -503,7 +621,7 @@ mod transport_probe_tests {
                     let count = probes.clone();
                     async move {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(())
+                        Ok(ProbeOutcome::Healthy)
                     }
                 },
                 Duration::from_millis(1),
@@ -653,7 +771,7 @@ mod startup_guard_tests {
         let result = startup_work(
             CancellationToken::new(),
             || Err(anyhow::anyhow!("core exited").context(crate::recovery::FailureCategory::Core)),
-            std::future::pending::<Result<()>>(),
+            std::future::pending::<Result<ProbeOutcome>>(),
         )
         .await;
         assert_eq!(

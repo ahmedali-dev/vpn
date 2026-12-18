@@ -33,23 +33,26 @@ fn ssh() -> Profile {
 }
 #[test]
 fn imports_transports_sni_and_ipv6() {
-    let vmess=format!("vmess://{}",STANDARD.encode(serde_json::to_vec(&json!({"add":"server.example","port":443,"id":"uuid","net":"ws","tls":"tls","host":"cdn.example:443","path":"/ws","aid":"0","alpn":"h2,http/1.1"})).unwrap()));
+    let vmess=format!("vmess://{}",STANDARD.encode(serde_json::to_vec(&json!({"add":"server.example","port":443,"id":"00000000-0000-0000-0000-000000000001","net":"ws","tls":"tls","host":"cdn.example:443","path":"/ws","aid":"0","alpn":"h2,http/1.1"})).unwrap()));
     let p = Protocol::parse(&vmess).unwrap();
     assert_eq!(p.sni, "");
     assert_eq!(p.effective_sni, "cdn.example");
     assert_eq!(p.sni_source, "host");
     assert_eq!(p.alpn, vec!["h2", "http/1.1"]);
-    let p=Protocol::parse("vless://uuid@[2001:db8::1]:443?security=reality&sni=cdn.example&pbk=pub&sid=ab&type=grpc&serviceName=a%2Fb&fp=chrome").unwrap();
+    let p=Protocol::parse("vless://00000000-0000-0000-0000-000000000001@[2001:db8::1]:443?security=reality&sni=cdn.example&pbk=qR9bb5s1e4p7Afvz30C_BM1Ww6qg1EWhC2xLr6vj4Gs&sid=ab&type=grpc&serviceName=a%2Fb&fp=chrome").unwrap();
     assert_eq!(p.address, "2001:db8::1");
     assert_eq!(p.service_name, "a/b");
-    assert_eq!(p.reality_public_key, "pub");
+    assert_eq!(
+        p.reality_public_key,
+        "qR9bb5s1e4p7Afvz30C_BM1Ww6qg1EWhC2xLr6vj4Gs"
+    );
     let p = Protocol::parse("trojan://p%40ss@host.example:443?type=ws&host=cdn.example").unwrap();
     assert_eq!(p.uuid, "p@ss");
     assert_eq!(p.security, "tls");
     assert_eq!(p.sni, "");
     assert_eq!(p.effective_sni, "host.example");
     let p =
-        Protocol::parse("vless://uuid@host.example:443?security=tls&sni=explicit.example").unwrap();
+        Protocol::parse("vless://00000000-0000-0000-0000-000000000001@host.example:443?security=tls&sni=explicit.example").unwrap();
     assert_eq!(p.sni, "explicit.example");
 }
 #[test]
@@ -81,7 +84,7 @@ fn rejects_invalid_configuration() {
 }
 #[test]
 fn config_generation_preserves_security_and_routes() {
-    let c=Config::parse(&args(&["-mode","xray","-v2ray-link","vless://uuid@host.example:443?security=tls&sni=cdn.example&type=ws&host=cdn.example&path=%2Fabc","-tls-version","tls1.3"])).unwrap();
+    let c=Config::parse(&args(&["-mode","xray","-v2ray-link","vless://00000000-0000-0000-0000-000000000001@host.example:443?security=tls&sni=cdn.example&type=ws&host=cdn.example&path=%2Fabc","-tls-version","tls1.3"])).unwrap();
     let p = c.protocol().unwrap();
     let v = xray_config(&c, &p, Some(&"ab".repeat(32)));
     assert_eq!(v["inbounds"][0]["listen"], "127.0.0.1");

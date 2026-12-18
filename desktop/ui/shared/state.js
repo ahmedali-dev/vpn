@@ -91,3 +91,330 @@ async function api(path, body) {
     );
   return data;
 }
+
+/* ---------- Phase 8 UI: preferences, focus, formatting helpers ----------
+ * Preferences persist via GET/POST /api/prefs {key,value} when the
+ * backend supports it, with localStorage as fallback and a one-way
+ * migration of pre-existing local values into the backend. Every
+ * helper degrades gracefully when fields/endpoints are absent. */
+const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled"];
+const PREF_LOCAL_KEYS = {
+  theme: "tunnelnest.theme",
+  sidebar: "tunnelnest-sidebar",
+  closePolicy: "tunnelnest.closePolicy",
+  shortcutsEnabled: "tunnelnest.shortcutsEnabled",
+  failoverEnabled: "tunnelnest.failoverEnabled",
+  autostartEnabled: "tunnelnest.autostartEnabled",
+};
+function normalizePref(key, value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (key === "theme")
+    return ["light", "dark", "system"].includes(value) ? value : undefined;
+  if (key === "sidebar") {
+    if (value === true || value === "expanded" || value === "open") return "expanded";
+    if (value === false || value === "collapsed" || value === "closed") return "collapsed";
+    return undefined;
+  }
+  if (key === "closePolicy") {
+    if (["minimize", "hide", "tray", "background"].includes(value)) return "minimize";
+    if (["disconnect", "quit", "exit", "close"].includes(value)) return "disconnect";
+    return undefined;
+  }
+  if (key === "shortcutsEnabled" || key === "failoverEnabled" || key === "autostartEnabled") {
+    if (typeof value === "boolean") return value;
+    if (value === "true" || value === "1" || value === 1) return true;
+    if (value === "false" || value === "0" || value === 0) return false;
+    return undefined;
+  }
+  return undefined;
+}
+function localPref(key) {
+  try {
+    return normalizePref(key, localStorage.getItem(PREF_LOCAL_KEYS[key]));
+  } catch { return undefined; }
+}
+let uiPrefs = {
+  theme: localPref("theme") || "system",
+  sidebar: localPref("sidebar") || "collapsed",
+  closePolicy: localPref("closePolicy") || "disconnect",
+  shortcutsEnabled: localPref("shortcutsEnabled") !== false,
+  failoverEnabled: localPref("failoverEnabled") === true,
+  autostartEnabled: localPref("autostartEnabled") === true,
+};
+let prefsBackendAvailable = null;
+let applySidebarPref = null; // null unknown, true/false after probe
+function effectiveTheme(pref = uiPrefs.theme) {
+  if (pref === "light" || pref === "dark") return pref;
+  try {
+    return typeof matchMedia === "function" &&
+      matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark" : "light";
+  } catch { return "light"; }
+}
+function applyThemePref() {
+  const effective = effectiveTheme();
+  try {
+    document.documentElement.dataset.theme = effective;
+    document.documentElement.dataset.themePref = uiPrefs.theme;
+  } catch {}
+  const button = typeof document !== "undefined" && document.getElementById?.("themeToggle");
+  if (button) {
+    const label = `Theme: ${uiPrefs.theme} (${effective}). Switch theme`;
+    button.setAttribute?.("aria-label", label);
+    button.title = label;
+    button.innerHTML = effective === "dark"
+      ? '<svg class="uiIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 15.2A8.5 8.5 0 0 1 8.8 3.5 8.5 8.5 0 1 0 20.5 15.2Z"/></svg>'
+      : '<svg class="uiIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>';
+  }
+  const select = typeof document !== "undefined" && document.getElementById?.("themePref");
+  if (select && select.value !== uiPrefs.theme) select.value = uiPrefs.theme;
+  return effective;
+}
+function syncPrefControls() {
+  const set = (id, value) => {
+    const el = document.getElementById?.(id);
+    if (el && el.value !== value) el.value = value;
+  };
+  set("themePref", uiPrefs.theme);
+  set("closePolicyPref", uiPrefs.closePolicy);
+  const shortcuts = document.getElementById?.("shortcutsEnabledPref");
+  if (shortcuts) shortcuts.checked = uiPrefs.shortcutsEnabled !== false;
+  const failover = document.getElementById?.("failoverEnabledPref");
+  if (failover) failover.checked = uiPrefs.failoverEnabled === true;
+  const autostart = document.getElementById?.("autostartEnabledPref");
+  if (autostart) autostart.checked = uiPrefs.autostartEnabled === true;
+  const hint = document.getElementById?.("sbHint");
+  if (hint) hint.hidden = uiPrefs.shortcutsEnabled === false;
+  try { globalThis.TunnelNestDropdowns?.refresh(); } catch {}
+}
+async function setPref(key, value) {
+  const normalized = normalizePref(key, value);
+  if (normalized === undefined) return uiPrefs[key];
+  uiPrefs[key] = normalized;
+  try {
+    localStorage.setItem(
+      PREF_LOCAL_KEYS[key],
+      typeof normalized === "boolean" ? String(normalized) : normalized,
+    );
+  } catch {}
+  if (key === "theme") applyThemePref();
+  syncPrefControls();
+  if (prefsBackendAvailable !== false) {
+    try {
+      await api("prefs", { key, value: normalized });
+      prefsBackendAvailable = true;
+    } catch { prefsBackendAvailable = false; }
+  }
+  return normalized;
+}
+async function loadPrefs() {
+  applyThemePref();
+  syncPrefControls();
+  let remote;
+  try {
+    remote = await api("prefs");
+    prefsBackendAvailable = true;
+  } catch {
+    prefsBackendAvailable = false;
+    return { ...uiPrefs };
+  }
+  const source = remote?.prefs && typeof remote.prefs === "object" ? remote.prefs : remote || {};
+  for (const key of PREF_KEYS) {
+    const remoteValue = normalizePref(key, source[key]);
+    if (remoteValue !== undefined) {
+      uiPrefs[key] = remoteValue;
+      try {
+        localStorage.setItem(
+          PREF_LOCAL_KEYS[key],
+          typeof remoteValue === "boolean" ? String(remoteValue) : remoteValue,
+        );
+      } catch {}
+    } else {
+      // One-way migration: a pre-existing local value moves to backend.
+      const local = localPref(key);
+      if (local !== undefined) {
+        uiPrefs[key] = local;
+        try { await api("prefs", { key, value: local }); } catch { prefsBackendAvailable = false; }
+      }
+    }
+  }
+  applyThemePref();
+  syncPrefControls();
+  if (typeof applySidebarPref === "function") applySidebarPref();
+  return { ...uiPrefs };
+}
+try {
+  if (typeof matchMedia === "function")
+    matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+      if (uiPrefs.theme === "system") applyThemePref();
+    });
+} catch {}
+
+/* Focus preservation: describe the focused profile-card action so a
+ * re-render can restore focus to the same action on the same profile
+ * instead of dropping it to <body>. */
+function focusDescriptor(element) {
+  if (!element) return null;
+  const card = element.closest?.("[data-profile-id]");
+  if (card?.dataset?.profileId)
+    return {
+      profileId: String(card.dataset.profileId),
+      action: element.dataset?.action || element.getAttribute?.("data-action") || "pick",
+    };
+  if (element.id) return { id: element.id };
+  return null;
+}
+function captureProfileFocus() {
+  try {
+    const active = document.activeElement;
+    const cards = document.getElementById?.("profileCards");
+    if (!active || !cards?.contains?.(active)) return null;
+    return focusDescriptor(active);
+  } catch { return null; }
+}
+function restoreProfileFocus(descriptor) {
+  if (!descriptor?.profileId) return false;
+  try {
+    const selector =
+      `[data-profile-id="${descriptor.profileId}"] [data-action="${descriptor.action || "pick"}"]`;
+    const target = document.querySelector?.(selector);
+    if (target && !target.disabled) { target.focus?.({ preventScroll: true }); return true; }
+    const fallback = document.querySelector?.(
+      `[data-profile-id="${descriptor.profileId}"] [data-action="pick"]`,
+    );
+    if (fallback) { fallback.focus?.({ preventScroll: true }); return true; }
+  } catch {}
+  return false;
+}
+/* Dialog open/close with explicit autofocus target + focus return. */
+const dialogReturnFocus = new WeakMap();
+/* Dialog layering: every dialog except the connection log is modal
+ * (top layer). The connection log is non-modal and can be fullscreen,
+ * so it must always yield to a modal dialog and only return after the
+ * modal closes — otherwise it covers/competes with editor, delete,
+ * share etc. dialogs (user report: "dialog is not front"). */
+function modalDialogOpen() {
+  try {
+    return [...document.querySelectorAll("dialog[open]")].some(
+      (d) => d.id !== "connectionLogDialog",
+    );
+  } catch { return false; }
+}
+function yieldConnectionLogToModal() {
+  try {
+    const log = $("connectionLogDialog");
+    if (log?.open) log.close();
+  } catch {}
+}
+function openDialog(dialog, focusTarget) {
+  if (!dialog) return;
+  if (dialog.id !== "connectionLogDialog") yieldConnectionLogToModal();
+  try {
+    // Only on real dialog elements: test fixtures stub addEventListener
+    // by assignment, which would clobber their close() method.
+    if (typeof HTMLDialogElement !== "undefined" && dialog instanceof HTMLDialogElement)
+    dialog.addEventListener("close", () => {
+      // Modal closed: let the connection log return if state wants it.
+      if (!modalDialogOpen() && typeof updateDashboard === "function")
+        updateDashboard();
+    }, { once: true });
+  } catch {}
+  try {
+    if (document.activeElement && document.activeElement !== document.body)
+      dialogReturnFocus.set(dialog, document.activeElement);
+  } catch {}
+  if (!dialog.open) dialog.showModal();
+  let target = typeof focusTarget === "string" ? $(focusTarget) : focusTarget;
+  // Custom dropdowns hide the native select; focus its trigger instead.
+  if (target?.id) {
+    const trigger = document.getElementById?.(target.id + "-trigger");
+    if (trigger) target = trigger;
+  }
+  try { target?.focus?.({ preventScroll: true }); } catch {}
+}
+function closeDialog(dialog) {
+  if (!dialog) return;
+  const back = dialogReturnFocus.get(dialog);
+  if (dialog.open) dialog.close();
+  dialogReturnFocus.delete(dialog);
+  if (!modalDialogOpen() && typeof updateDashboard === "function") {
+    try { updateDashboard(); } catch {}
+  }
+  try {
+    if (back?.isConnected !== false && typeof back?.focus === "function")
+      back.focus({ preventScroll: true });
+  } catch {}
+}
+
+/* Show/hide toggles for password fields (SSH + share passwords). */
+function setupPasswordToggles() {
+  let buttons = [];
+  try { buttons = document.querySelectorAll?.("[data-password-for]") || []; } catch {}
+  buttons.forEach?.((button) => {
+    if (button.dataset.passwordWired) return;
+    button.dataset.passwordWired = "1";
+    button.addEventListener?.("click", () => {
+      const input = $(button.dataset.passwordFor);
+      if (!input) return;
+      const show = input.type === "password";
+      input.type = show ? "text" : "password";
+      button.textContent = show ? "Hide" : "Show";
+      button.setAttribute?.("aria-pressed", String(show));
+      const label = (button.getAttribute?.("aria-label") || "password")
+        .replace(/^(Show|Hide)\s+/, "");
+      button.setAttribute?.("aria-label", (show ? "Hide " : "Show ") + label);
+      input.focus?.({ preventScroll: true });
+    });
+  });
+}
+
+/* Trust warnings an import/save response may flag (insecure TLS, TOFU,
+ * allowInsecure...). Accepts several shapes; returns plain strings. */
+function trustWarningsFrom(result) {
+  const warnings = [];
+  const push = (value) => {
+    if (typeof value === "string" && value.trim()) warnings.push(value.trim());
+    else if (value && typeof value === "object")
+      push(value.message || value.warning || value.reason || value.code);
+  };
+  for (const key of ["trustWarnings", "warnings", "trustWarning", "warning"])
+    (Array.isArray(result?.[key]) ? result[key] : [result?.[key]]).forEach(push);
+  if (result?.insecure === true || result?.allowInsecure === true)
+    warnings.push("This profile accepts unverified TLS certificates (insecure). Only use it if you trust the server operator.");
+  if (result?.tofu === true || result?.trustOnFirstUse === true || result?.sshTrustOnFirstUse === true)
+    warnings.push("SSH host key uses trust-on-first-use: the first key seen will be trusted for the session. Verify the fingerprint with the operator.");
+  return [...new Set(warnings)];
+}
+function showTrustWarnings(elementId, result) {
+  const warnings = trustWarningsFrom(result);
+  const el = document.getElementById?.(elementId);
+  if (el) {
+    el.hidden = !warnings.length;
+    el.textContent = warnings.length ? "⚠ Trust warning: " + warnings.join(" ") : "";
+  }
+  return warnings;
+}
+
+/* Real-data formatting for quality/latency (never invents values). */
+function formatBytes(bytes) {
+  if (bytes === null || bytes === undefined || bytes === "") return null;
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return null;
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let value = n / 1024, unit = units[0];
+  for (let i = 1; i < units.length && value >= 1024; i++) { value /= 1024; unit = units[i]; }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${unit}`;
+}
+function formatDuration(totalSec) {
+  const sec = Math.floor(Number(totalSec));
+  if (!Number.isFinite(sec) || sec < 0) return null;
+  if (sec < 60) return `${sec}s`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, "0")}s`;
+  return `${Math.floor(sec / 3600)}h ${String(Math.floor((sec % 3600) / 60)).padStart(2, "0")}m`;
+}
+function formatLatency(ms) {
+  if (ms === null || ms === undefined || ms === "") return null;
+  const n = Number(ms);
+  return Number.isFinite(n) && n >= 0 ? `${Math.round(n)} ms` : null;
+}

@@ -5,5 +5,6 @@
 pub mod control;
 #[cfg(feature = "desktop")]
 pub mod desktop;
+pub mod lifecycle;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
 pub(crate) mod macos_notifications;

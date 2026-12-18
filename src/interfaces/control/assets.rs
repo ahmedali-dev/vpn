@@ -162,6 +162,24 @@ pub(super) fn asset(path: &str) -> Response {
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/orbit.css")),
             "text/css; charset=utf-8",
         ),
+        "/console.css" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/console.css"
+            )),
+            "text/css; charset=utf-8",
+        ),
+        "/nest.css" => (
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/nest.css")),
+            "text/css; charset=utf-8",
+        ),
+        "/stitch.css" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/stitch.css"
+            )),
+            "text/css; charset=utf-8",
+        ),
         "/polish.css" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),

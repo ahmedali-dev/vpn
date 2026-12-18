@@ -30,6 +30,6 @@ pub use ssh::connect_ssh;
 pub use ssh::connect_ssh_logged;
 pub use ssh::connect_ssh_pool_logged;
 pub use ssh::enable_tcp_keepalive;
-pub use ssh::pick_round_robin;
+pub use ssh::pick_least_loaded;
 pub use ssh::ssh_preferred;
 pub use ssh::ssh_transport;

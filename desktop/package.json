@@ -1,12 +1,13 @@
 {
   "name": "tunnel-desktop",
-  "version": "5.0.0",
+  "version": "5.2.0",
   "private": true,
   "description": "Desktop client for SSH TLS and Xray tunnels",
   "main": "main.cjs",
   "scripts": {
     "start": "electron .",
-    "package": "node package.cjs"
+    "package": "node package.cjs",
+    "audit": "npm audit --audit-level=moderate"
   },
   "devDependencies": {
     "@electron/packager": "20.3.0",

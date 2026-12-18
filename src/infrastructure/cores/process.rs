@@ -40,6 +40,21 @@ impl CoreProcess {
         custom: &str,
         sing_box: bool,
     ) -> Result<Self> {
+        // Runtime integrity (F-3): verify before any spawn, including the
+        // config-validation probe. A tampered bundled core must never run,
+        // elevated or not. Missing manifest/entry is allowed (dev builds /
+        // archive-hash packaging manifest) but warned about.
+        match super::verify_core_integrity(&binary)? {
+            super::CoreIntegrity::Verified => {}
+            super::CoreIntegrity::MissingManifest => eprintln!(
+                "[WARN] [CORE] No core-manifest.json beside {}; starting without runtime integrity verification",
+                binary.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            super::CoreIntegrity::NoManifestEntry => eprintln!(
+                "[WARN] [CORE] core-manifest.json has no SHA-256 entry for {}; starting without runtime integrity verification",
+                binary.file_name().unwrap_or_default().to_string_lossy()
+            ),
+        }
         let file = if let Some(config) = config {
             let mut f = tempfile::Builder::new()
                 .prefix("tunnelnest-")
@@ -149,13 +164,31 @@ impl CoreProcess {
                 self.pid,
                 self.started.elapsed().as_millis()
             )
-            .context(if name.starts_with("TUN") {
-                crate::recovery::FailureCategory::Routing
-            } else {
-                crate::recovery::FailureCategory::Core
-            }));
+            // A dead core process (proxy or TUN sing-box) is a Core
+            // failure eligible for the bounded core-restart budget.
+            // Routing is reserved for readiness/route verification
+            // failures where the processes are alive.
+            .context(crate::recovery::FailureCategory::Core));
         }
         Ok(())
+    }
+    /// Exit status string if the child has already exited, else None.
+    /// Used to detect a dead held TUN before reusing it: a sing-box that
+    /// exited (gracefully or not) owns no routes, so holding it
+    /// "fail-closed" is false and reusing it loops forever (live macOS
+    /// log 2026-12-15: TUN exited status 0 after 445s, attempts 2-9 all
+    /// reused the corpse and failed readiness in 1-4ms).
+    pub fn exit_status(&mut self) -> Option<String> {
+        match self.child.as_mut()?.try_wait() {
+            Ok(Some(status)) => Some(status.to_string()),
+            _ => None,
+        }
+    }
+    pub fn is_alive(&mut self) -> bool {
+        self.exit_status().is_none()
+    }
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
     pub fn child(&mut self) -> &mut Child {
         self.child.as_mut().expect("live core child")

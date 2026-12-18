@@ -11,6 +11,8 @@ poll();
 setInterval(poll, 1500);
 $("sshPinMode").dispatchEvent(new Event("change"));
 setupWorkspaceControls();
+setupPasswordToggles();
+applyThemePref();
 
 for (const id of ["hostKey", "knownHosts"])
   $(id).addEventListener("input", () => {

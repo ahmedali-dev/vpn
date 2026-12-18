@@ -6,7 +6,7 @@
 //!   cargo run --manifest-path fuzz/Cargo.toml --bin socks_parser
 #![cfg_attr(fuzzing, no_main)]
 
-use tunnelnest::runtime::{SocksParse, parse_socks_greeting, parse_socks_request};
+use tunnelnest::runtime::{parse_socks_greeting, parse_socks_request, SocksParse};
 
 fn exercise(data: &[u8]) {
     if let SocksParse::Ok(_, consumed) = parse_socks_greeting(data) {

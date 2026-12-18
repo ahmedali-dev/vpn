@@ -16,6 +16,18 @@ pub const BOOL_FLAGS: &[&str] = &[
     "ssh-ipv4-only",
     "block-quic",
     "bypass-lan",
+    // Opt-in, default off: block known DoH/DoT endpoints in TUN/Xray routing
+    // (best-effort list, see cores::tun). Never falls back to local DNS.
+    "block-doh",
+    // Opt-in, default off until live-proven: start the TUN (fail-closed,
+    // proxy outbound pointing at the not-yet-listening SOCKS port) before
+    // backend verification, closing the initial-connect leak window.
+    "pre-tun-kill-switch",
+    // Opt-in MSS clamp request. sing-box exposes no MSS-clamp field in the
+    // schema TunnelNest generates against, so this currently only surfaces a
+    // warning + status check instead of emitting an unknown field the core
+    // would reject (see attempt TUN startup).
+    "tun-mss-clamp",
 ];
 pub const VALUE_FLAGS: &[&str] = &[
     "routing-rules",
@@ -37,7 +49,23 @@ pub const VALUE_FLAGS: &[&str] = &[
     "ssh-keepalive-interval",
     "ssh-keepalive-max",
     "ssh-pool-size",
+    // Legacy SSH algorithms (AES-CBC, HMAC-SHA1, group14-sha1): "on"
+    // (default, compatibility) or "off" (modern algorithms only).
+    "ssh-legacy-algorithms",
+    // Optional private-key file for public-key auth (local path; never
+    // shared) and its passphrase (secret; stripped in session-only mode).
+    "ssh-key-file",
+    "ssh-key-passphrase",
     "tun-dns-server",
+    // Optional secondary in-tunnel resolver (empty = none). Always reached
+    // through the tunnel; never a local-resolver fallback.
+    "tun-dns-server-2",
+    // Routine health-probe budget in seconds (parallel DNS+HTTPS+routes),
+    // separate from the connect-time health-timeout verification deadline.
+    "health-probe-budget",
+    // Per-channel success-log policy: sampled (default) | all | off.
+    // Channel failures are always logged regardless of this setting.
+    "log-channel-events",
     "xray-log-level",
     "ssh-inactivity-timeout",
     "tun-mtu",
@@ -152,12 +180,13 @@ impl Config {
             ("ssh-handshake-timeout", 30, 5, 300),
             ("ssh-channel-timeout", 30, 1, 300),
             ("ssh-keepalive-interval", 15, 0, 300),
-            ("ssh-keepalive-max", 3, 1, 10),
+            ("ssh-keepalive-max", 5, 1, 10),
             ("ssh-pool-size", 2, 1, 4),
             ("ssh-inactivity-timeout", 90, 0, 3600),
             ("tun-mtu", 1500, 1280, 9000),
             ("startup-timeout", 30, 5, 180),
             ("health-timeout", 20, 5, 120),
+            ("health-probe-budget", 5, 2, 30),
         ] {
             let value = c.number(key, default)?;
             ensure!(
@@ -168,7 +197,7 @@ impl Config {
         let idle = c.number("ssh-inactivity-timeout", 90)?;
         let keepalive = c.number("ssh-keepalive-interval", 15)?;
         ensure!(
-            idle == 0 || keepalive == 0 || idle > keepalive * c.number("ssh-keepalive-max", 3)?,
+            idle == 0 || keepalive == 0 || idle > keepalive * c.number("ssh-keepalive-max", 5)?,
             "SSH inactivity timeout must exceed the keepalive failure window (or use 0 to disable it)"
         );
         ensure!(
@@ -176,20 +205,35 @@ impl Config {
                 .contains(&c.get("xray-log-level", "info")),
             "invalid xray-log-level: expected none, error, warning, info or debug"
         );
-        {
-            let dns: std::net::IpAddr = c
-                .get("tun-dns-server", "1.1.1.1")
+        for (key, default) in [("tun-dns-server", "1.1.1.1"), ("tun-dns-server-2", "")] {
+            let raw = c.get(key, default);
+            if raw.is_empty() {
+                ensure!(
+                    key != "tun-dns-server",
+                    "invalid tun-dns-server: expected an IP address"
+                );
+                continue;
+            }
+            let dns: std::net::IpAddr = raw
                 .parse()
-                .map_err(|_| anyhow::anyhow!("invalid tun-dns-server: expected an IP address"))?;
+                .map_err(|_| anyhow::anyhow!("invalid {key}: expected an IP address"))?;
             ensure!(
                 !dns.is_unspecified() && !dns.is_loopback() && !dns.is_multicast(),
-                "invalid tun-dns-server: expected a usable unicast IP address"
+                "invalid {key}: expected a usable unicast IP address"
             );
             ensure!(
                 !(c.boolean("ssh-ipv4-only") && dns.is_ipv6()),
-                "tun-dns-server must be IPv4 while SSH IPv4 compatibility is on"
+                "{key} must be IPv4 while SSH IPv4 compatibility is on"
             );
         }
+        ensure!(
+            ["on", "off"].contains(&c.get("ssh-legacy-algorithms", "on")),
+            "invalid ssh-legacy-algorithms: expected on or off"
+        );
+        ensure!(
+            ["sampled", "all", "off"].contains(&c.get("log-channel-events", "sampled")),
+            "invalid log-channel-events: expected sampled, all or off"
+        );
         if !c.get("proxy", "").is_empty() {
             parse_proxy(c.get("proxy", ""))?;
         }
@@ -202,8 +246,8 @@ impl Config {
             ensure!(
                 !c.get("H", "").is_empty()
                     && !c.get("u", "").is_empty()
-                    && !c.get("p", "").is_empty(),
-                "SSH requires -H, -P, -u and -p"
+                    && (!c.get("p", "").is_empty() || !c.get("ssh-key-file", "").is_empty()),
+                "SSH requires -H, -P, -u and a password (-p) or key file (-ssh-key-file)"
             );
             let p = c.number("P", 0)?;
             ensure!(p > 0 && p <= 65535, "invalid SSH port");
@@ -289,8 +333,33 @@ impl Config {
     pub fn ssh_pool_size(&self) -> usize {
         self.number("ssh-pool-size", 2).unwrap_or(2).clamp(1, 4) as usize
     }
+    pub fn ssh_legacy_algorithms(&self) -> bool {
+        self.get("ssh-legacy-algorithms", "on") != "off"
+    }
     pub fn tun_dns_server(&self) -> &str {
         self.get("tun-dns-server", "1.1.1.1")
+    }
+    /// Ordered in-tunnel resolvers: primary first, secondary when set and
+    /// distinct. Both are only ever reached through the tunnel.
+    pub fn tun_dns_servers(&self) -> Vec<String> {
+        let mut servers = vec![self.tun_dns_server().to_string()];
+        let secondary = self.get("tun-dns-server-2", "");
+        if !secondary.is_empty() && secondary != servers[0] {
+            servers.push(secondary.to_string());
+        }
+        servers
+    }
+    /// Total budget for one routine (post-connect) probe cycle. Connect-time
+    /// verification keeps using the longer `health-timeout`.
+    pub fn health_probe_budget(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.number("health-probe-budget", 5)
+                .unwrap_or(5)
+                .clamp(2, 30) as u64,
+        )
+    }
+    pub fn log_channel_events(&self) -> &str {
+        self.get("log-channel-events", "sampled")
     }
     pub fn xray_log_level(&self) -> &str {
         self.get("xray-log-level", "info")
@@ -339,3 +408,48 @@ pub fn parse_proxy(s: &str) -> Result<Url> {
 
 mod protocols;
 pub use protocols::{Protocol, decode64, unescape};
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    fn ssh(extra: &[&str]) -> Result<Config> {
+        let mut args: Vec<String> = ["-H", "example.com", "-P", "22", "-u", "u", "-p", "p"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        args.extend(extra.iter().map(|s| s.to_string()));
+        Config::parse(&args)
+    }
+    #[test]
+    fn new_settings_default_to_current_behaviour() {
+        let c = ssh(&[]).unwrap();
+        assert!(!c.boolean("block-doh"));
+        assert!(!c.boolean("pre-tun-kill-switch"));
+        assert!(!c.boolean("tun-mss-clamp"));
+        assert_eq!(c.health_probe_budget(), std::time::Duration::from_secs(5));
+        assert_eq!(c.tun_dns_servers(), vec!["1.1.1.1"]);
+        assert_eq!(c.log_channel_events(), "sampled");
+    }
+    #[test]
+    fn secondary_dns_and_probe_budget_are_validated() {
+        let c = ssh(&["-tun-dns-server-2", "9.9.9.9", "-health-probe-budget", "7"]).unwrap();
+        assert_eq!(c.tun_dns_servers(), vec!["1.1.1.1", "9.9.9.9"]);
+        // Duplicate secondary collapses to one resolver.
+        let c = ssh(&["-tun-dns-server-2", "1.1.1.1"]).unwrap();
+        assert_eq!(c.tun_dns_servers(), vec!["1.1.1.1"]);
+        assert!(ssh(&["-tun-dns-server-2", "not-an-ip"]).is_err());
+        assert!(ssh(&["-tun-dns-server-2", "127.0.0.1"]).is_err());
+        assert!(
+            ssh(&[
+                "-ssh-ipv4-only",
+                "-tun-dns-server-2",
+                "2606:4700:4700::1111"
+            ])
+            .is_err()
+        );
+        assert!(ssh(&["-health-probe-budget", "1"]).is_err());
+        assert!(ssh(&["-health-probe-budget", "31"]).is_err());
+        assert!(ssh(&["-log-channel-events", "verbose"]).is_err());
+        assert!(ssh(&["-block-doh", "-pre-tun-kill-switch"]).is_ok());
+    }
+}

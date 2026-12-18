@@ -17,6 +17,10 @@ pub(super) async fn pipe_log<S: AsyncRead + Unpin + Send + 'static>(
     let mut reader = BufReader::new(stream);
     let mut pending = vec![];
     let mut oversized = false;
+    // Per-connection INFO lines (sing-box inbound/outbound) are sampled:
+    // they flooded the live log (hundreds of lines, raw ANSI) and hid
+    // the lines that matter. Errors/warnings are never sampled.
+    let mut suppressed_connections: u64 = 0;
     loop {
         let chunk = match reader.fill_buf().await {
             Ok(chunk) => chunk,
@@ -44,30 +48,89 @@ pub(super) async fn pipe_log<S: AsyncRead + Unpin + Send + 'static>(
         }
         reader.consume(consumed);
         if complete {
-            core_line(&r, source, &pending, oversized);
+            if core_line(&r, source, &pending, oversized) {
+                suppressed_connections += 1;
+                if suppressed_connections.is_multiple_of(100) {
+                    r.event(
+                        "INFO",
+                        source,
+                        format!(
+                            "core connection lines sampled: {suppressed_connections} suppressed so far"
+                        ),
+                    );
+                }
+            }
             pending.clear();
             oversized = false;
         }
     }
 }
-pub(super) fn core_line(r: &Reporter, source: &str, data: &[u8], oversized: bool) {
+/// Strip ANSI CSI escape sequences (sing-box colourises stderr even
+/// when piped: `[36mINFO[0m`, `[38;5;99m...`). Raw escapes in the
+/// activity log are unreadable and break level detection.
+pub(super) fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            // CSI sequence: ESC [ params final-byte (0x40..=0x7e).
+            let mut peek = chars.clone();
+            if peek.next() == Some('[') {
+                chars = peek;
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn is_connection_spam(lower: &str) -> bool {
+    (lower.contains("inbound connection from")
+        || lower.contains("inbound connection to")
+        || lower.contains("outbound connection to"))
+        && !lower.contains("error")
+        && !lower.contains("warn")
+        && !lower.contains("fatal")
+}
+
+/// Returns true when the line was sampled/suppressed.
+pub(super) fn core_line(r: &Reporter, source: &str, data: &[u8], oversized: bool) -> bool {
     if oversized {
         r.event(
             "WARN",
             source,
             "Oversized core log line omitted (limit 16000 bytes)",
         );
-        return;
+        return false;
     }
-    let line = String::from_utf8_lossy(data);
+    let line = strip_ansi(&String::from_utf8_lossy(data));
+    let line = line.as_str();
     let lower = line.to_ascii_lowercase();
     let failure = if source.starts_with("CORE") {
-        crate::traffic::Failure::classify(&line)
+        crate::traffic::Failure::classify(line)
     } else {
         None
     };
     if let Some(kind) = failure {
-        r.traffic_failure(kind, &line);
+        r.traffic_failure(kind, line);
+    }
+    if source.starts_with("CORE") && crate::traffic::Failure::auth_rejection(line) {
+        let total = r.record_core_auth_signal();
+        if total == 1 || total.is_multiple_of(8) {
+            r.event(
+                "WARN",
+                source,
+                format!(
+                    "Core log suggests the server is rejecting the credentials ({total} signal(s));                      repeated signals stop retrying as an authentication failure"
+                ),
+            );
+        }
     }
     let severity = if lower.contains("[error]") || lower.contains("[fatal]") {
         "ERROR"
@@ -87,7 +150,47 @@ pub(super) fn core_line(r: &Reporter, source: &str, data: &[u8], oversized: bool
     } else {
         severity
     };
-    r.event(level, source, line.trim_end());
+    let trimmed = line.trim_end();
+    if !trimmed.is_empty() {
+        r.record_core_line(source, trimmed);
+    }
+    if level == "INFO" && is_connection_spam(&lower) {
+        return true;
+    }
+    r.event(level, source, trimmed);
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_connection_spam;
+    use super::strip_ansi;
+
+    #[test]
+    fn ansi_escapes_are_stripped_from_core_lines() {
+        let raw = "\u{1b}[36mINFO\u{1b}[0m [\u{1b}[38;5;99m1041436243\u{1b}[0m 0ms] inbound/tun[device]: inbound connection from [fdfe:dcba:9876::1]:50138";
+        let clean = strip_ansi(raw);
+        assert_eq!(
+            clean,
+            "INFO [1041436243 0ms] inbound/tun[device]: inbound connection from [fdfe:dcba:9876::1]:50138"
+        );
+        assert!(!clean.contains('\u{1b}'));
+        assert_eq!(strip_ansi("plain line"), "plain line");
+    }
+
+    #[test]
+    fn connection_lines_are_sampled_but_errors_are_not() {
+        assert!(is_connection_spam(
+            "info inbound/tun[device]: inbound connection from 172.30.111.1:49461"
+        ));
+        assert!(is_connection_spam(
+            "info outbound/socks[proxy]: outbound connection to 23.55.48.162:443"
+        ));
+        assert!(!is_connection_spam(
+            "error outbound connection to 1.2.3.4:443 failed"
+        ));
+        assert!(!is_connection_spam("info sing-box started (0.04s)"));
+    }
 }
 
 pub(super) fn capture(

@@ -26,7 +26,8 @@ async function runProfileDiagnostics(profile) {
   $("downloadProfileDiagnostics").disabled = true;
   $("profileDiagnosticsStatus").textContent = "Checking the saved profile…";
   if (!$("profileDiagnosticsDialog").open)
-    $("profileDiagnosticsDialog").showModal();
+    if (typeof openDialog === "function") openDialog($("profileDiagnosticsDialog"), "closeProfileDiagnostics");
+    else $("profileDiagnosticsDialog").showModal();
   try {
     const report = await api("profiles/diagnose", { id: profile.id });
     profileDiagnosticReport = report;

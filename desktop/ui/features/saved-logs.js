@@ -82,7 +82,10 @@ async function refreshSavedLogs() {
   }
 }
 $("logsNav").onclick = () => {
-  if (!$("logsDialog").open) $("logsDialog").showModal();
+  if (!$("logsDialog").open) {
+    if (typeof openDialog === "function") openDialog($("logsDialog"), "closeSavedLogs");
+    else $("logsDialog").showModal();
+  }
   refreshSavedLogs();
 };
 $("closeSavedLogs").onclick = () => $("logsDialog").close();

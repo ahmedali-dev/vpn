@@ -1,0 +1,999 @@
+/* console.css — TunnelNest "Console" design (approved design-lab concept).
+   Loaded last, after style.css, orbit.css and polish.css. Pro terminal /
+   network-ops character: monospace everywhere, green = healthy/connected,
+   amber = warning/active, rounded edges, exactly centred icons.
+   Light theme is the default (:root); dark via html[data-theme="dark"]. */
+
+:root {
+  color-scheme: light;
+  --bg: #f2f4ef;
+  --surface: #ffffff;
+  --soft: #eef2ea;
+  --ink: #17251b;
+  --muted: #4f6656;
+  --line: #c9d8c9;
+  --accent: #15803d;
+  --accentInk: #ffffff;
+  --amber: #b45309;
+  --danger: #b91c1c;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --console-shadow: 0 14px 34px #1c35241f;
+  --console-glow: radial-gradient(900px 480px at 12% -10%, #15803d14, transparent 60%),
+    radial-gradient(800px 460px at 96% 0%, #b4530912, transparent 60%);
+  --console-scan: repeating-linear-gradient(0deg, transparent 0 2px, #15803d09 2px 3px);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0a0f0d;
+  --surface: #101613;
+  --soft: #151d18;
+  --ink: #d7e8dc;
+  --muted: #93b09c;
+  --line: #2b3d31;
+  --accent: #22c55e;
+  --accentInk: #06130a;
+  --amber: #f59e0b;
+  --danger: #f87171;
+  --console-shadow: 0 16px 40px #00000080;
+  --console-glow: radial-gradient(900px 480px at 12% -10%, #22c55e17, transparent 60%),
+    radial-gradient(800px 460px at 96% 0%, #f59e0b10, transparent 60%);
+  --console-scan: repeating-linear-gradient(0deg, transparent 0 2px, #22c55e08 2px 3px);
+}
+
+/* ---------- base: mono everywhere, scanlines, smooth theme switch ---------- */
+html { background: var(--bg) !important; }
+body {
+  font-family: var(--mono);
+  background: var(--console-scan), var(--console-glow), var(--bg) !important;
+  color: var(--ink);
+  letter-spacing: 0;
+  padding-bottom: 46px; /* room for the fixed status bar */
+  transition: background-color .35s ease, color .35s ease;
+}
+body::before { display: none !important; } /* orbit glow blob */
+button, input, select, textarea, kbd { font-family: var(--mono); }
+h1, h2, h3 { font-family: var(--mono); letter-spacing: -.01em; }
+.panel, .profileCard, dialog, .appHeader, .profileActionsMenu, .selectMenu,
+input, select, textarea, button, .badge, .stateTag {
+  transition: background-color .3s ease, border-color .3s ease, color .3s ease,
+    box-shadow .3s ease, transform .18s ease;
+}
+::selection { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+
+/* ---------- app frame: icon rail back, console spacing ---------- */
+.appShell { display: grid; grid-template-columns: 64px minmax(0, 1fr); }
+.appShell.sidebarExpanded { grid-template-columns: 232px minmax(0, 1fr); }
+.appRail {
+  display: flex; width: 64px; padding: 18px 10px;
+  background: var(--surface); border-right: 1px solid var(--line);
+  color: var(--ink); z-index: 60;
+}
+.appRail.railExpanded { width: 232px; box-shadow: var(--console-shadow); }
+main#overview { padding: 20px 28px 30px; }
+.railBrand { background: var(--soft) !important; border: 1px solid var(--line); border-radius: 12px; }
+.railBrandName, .railWorkspace { color: var(--ink); }
+.railButton, .sidebarToggle { color: var(--muted); border-radius: 10px; }
+.railButton:hover, .sidebarToggle:hover { background: var(--soft); color: var(--ink); }
+.railButton.selected { color: var(--accent); background: var(--soft); box-shadow: inset 3px 0 0 var(--accent); }
+.railAvatar { background: var(--soft); border-color: var(--line); color: var(--accent); }
+@media (max-width: 600px) {
+  .appShell, .appShell.sidebarExpanded { display: block !important; }
+  .appRail { display: none !important; }
+  main#overview { padding: 16px 14px 26px; }
+  body { padding-bottom: 52px; }
+}
+
+/* ---------- header ---------- */
+.appHeader {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; box-shadow: var(--console-shadow);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+.brand { color: var(--ink); font-weight: 700; }
+.brandLogo { border-radius: 10px; box-shadow: none; }
+.brand .desktopWord { display: inline; color: var(--amber); letter-spacing: 1.6px; }
+.appVersion { background: var(--soft); border-color: var(--line); color: var(--accent); border-radius: 999px; }
+.badge {
+  background: var(--soft); border: 1px solid var(--line);
+  color: var(--muted); border-radius: 999px; font-family: var(--mono);
+}
+.badge::before { background: var(--muted); }
+.badge.active { color: var(--accent); border-color: var(--accent); }
+.badge.active::before { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+.intro h1 { font-weight: 700; letter-spacing: -.02em; color: var(--ink); }
+.intro .eyebrow { color: var(--amber); }
+.intro .muted, .muted { color: var(--muted); }
+
+/* ---------- icons: exactly centred in every icon button ---------- */
+.uiIcon { display: block; }
+.orbitIconButton, .iconButton, .railButton, .sidebarToggle, .powerButton,
+.actionSymbol, .profileSymbol, .railBrand, .shareFormats button,
+.profileActions button, .logClose {
+  display: grid; place-items: center;
+}
+.profileActions button, .shareFormats button { display: inline-flex; align-items: center; justify-content: center; }
+.orbitIconButton {
+  width: 40px; height: 40px; min-height: 40px; padding: 0;
+  border: 1px solid var(--line); border-radius: 10px;
+  background: var(--surface); color: var(--muted);
+  box-shadow: none; font-size: 0; line-height: 0;
+}
+.orbitIconButton:hover { color: var(--accent); border-color: var(--accent); transform: translateY(-1px); }
+.orbitIconButton .uiIcon { width: 18px; height: 18px; margin: 0; }
+#newProfileNav {
+  background: var(--accent); color: var(--accentInk);
+  border-color: transparent; box-shadow: none;
+}
+#newProfileNav:hover { color: var(--accentInk); filter: brightness(1.07); }
+.iconButton { border-radius: 10px; color: var(--muted); background: transparent; line-height: 0; }
+.iconButton:hover { color: var(--accent); }
+.actionSymbol, .profileSymbol {
+  background: var(--soft) !important; border: 1px solid var(--line) !important;
+  color: var(--accent) !important; border-radius: 10px; line-height: 0;
+}
+.actionChevron { display: grid; place-items: center; color: inherit; line-height: 0; }
+.profileSearch .uiIcon { display: block; }
+
+/* ---------- panels & cards: rounded, terminal surfaces ---------- */
+.panel, .dashboard > .profileLibrary, .dashboard > .connectionSummary, .networkPanel {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; box-shadow: var(--console-shadow);
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+.dashboard > .connectionSummary { background: var(--surface); }
+.panelHeading h2, .connectionSummary > .panelHeading h2 { color: var(--ink); }
+.eyebrow { color: var(--amber); letter-spacing: 1.2px; }
+html[data-theme="dark"] .eyebrow { color: var(--amber); }
+.stateTag {
+  border: 1px solid var(--line); border-radius: 999px; color: var(--muted);
+  background: var(--soft); padding: 5px 10px; text-transform: uppercase;
+}
+body.isConnected .stateTag { color: var(--accent); border-color: var(--accent); }
+.connectionSummary > h2 { color: var(--ink); font-weight: 700; }
+.selectedConnection { border-color: var(--line); }
+.selectedConnection strong { color: var(--ink); }
+.selectedConnection small { color: var(--muted); }
+.routingControl { color: var(--ink); }
+.routingControl small { color: var(--muted); }
+.toggle > span { background: color-mix(in srgb, var(--muted) 38%, transparent); }
+.toggle input:checked + span { background: var(--accent); }
+
+/* reactor: green/amber rings, centred power icon */
+.orbitOne { border-color: color-mix(in srgb, var(--accent) 45%, transparent); outline-color: var(--soft); box-shadow: none; }
+.orbitTwo { border-color: color-mix(in srgb, var(--amber) 55%, transparent); }
+.orbitDot { background: var(--amber); box-shadow: 0 0 12px var(--amber); }
+.powerButton {
+  border: 1px solid var(--line); background: var(--soft); color: var(--muted);
+  box-shadow: var(--console-shadow); line-height: 0;
+}
+.powerButton:hover { color: var(--accent); border-color: var(--accent); }
+.reactor.active .powerButton, body.isConnected .powerButton {
+  background: var(--accent); color: var(--accentInk); border-color: transparent;
+  box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.reactor.connecting .powerButton { color: var(--amber); border-color: var(--amber); }
+
+/* live prompt line + honest stage progression */
+.consolePrompt {
+  align-self: stretch; text-align: left; margin: 14px 0 0; padding: 10px 13px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--soft);
+  font-family: var(--mono); font-size: 12.5px; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.consolePrompt .promptSign { color: var(--accent); font-weight: 700; }
+.promptCursor {
+  display: inline-block; width: 8px; height: 15px; margin-left: 5px;
+  vertical-align: -2px; background: var(--accent);
+  animation: consoleBlink 1.06s steps(1) infinite;
+}
+@keyframes consoleBlink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0; } }
+.consoleStages {
+  align-self: stretch; display: flex; gap: 6px; list-style: none;
+  margin: 10px 0 0; padding: 0;
+}
+.consoleStages li {
+  flex: 1; text-align: center; font-size: 10px; font-weight: 700; letter-spacing: .08em;
+  padding: 7px 4px; border: 1px solid var(--line); border-radius: 999px;
+  color: var(--muted); background: var(--soft); transition: all .3s ease;
+}
+.consoleStages li[data-state="active"] { color: var(--amber); border-color: var(--amber); }
+.consoleStages li[data-state="done"] { color: var(--accent); border-color: var(--accent); }
+@media (max-width: 820px) { .consolePrompt, .consoleStages { grid-column: 1 / -1; } }
+
+/* buttons */
+button { border-radius: 10px; font-family: var(--mono); }
+.primary, .quickConnect { background: var(--accent); color: var(--accentInk); font-weight: 700; }
+.primary:hover:not(:disabled), .quickConnect:hover:not(:disabled) { filter: brightness(1.08); }
+.secondary { background: var(--surface); border: 1px solid var(--line); color: var(--ink); }
+.secondary:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.textbutton { color: var(--muted); border-radius: 8px; }
+.textbutton:hover { color: var(--accent); }
+.danger, .textbutton.danger { color: var(--danger); }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+
+/* metrics */
+.connectionMetrics { border-color: var(--line); }
+.connectionMetrics dt { color: var(--muted) !important; }
+.connectionMetrics dd { color: var(--ink); font-family: var(--mono); }
+.healthState { color: var(--muted); }
+.healthState::before { background: var(--muted); }
+.healthState.healthy { color: var(--accent); }
+.healthState.healthy::before { background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+
+/* ---------- profile library ---------- */
+.toolbar h2 { color: var(--ink); }
+.count { border-color: var(--line); color: var(--accent); background: var(--soft); border-radius: 999px; }
+.filters button { color: var(--muted); border-radius: 999px; font-family: var(--mono); }
+.filters button.selected { background: var(--soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.profileSearch { border-color: var(--line); border-radius: 10px; background: var(--soft); }
+.profileSearch:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+#searchProfiles { color: var(--ink); font-family: var(--mono); }
+.profileSearch kbd { border-color: var(--line); color: var(--amber); border-radius: 5px; background: var(--surface); }
+#profileCount { color: var(--muted); }
+.profileCard {
+  background: var(--soft); border: 1px solid var(--line) !important;
+  border-radius: 16px; box-shadow: none;
+}
+.profileCard:hover { transform: translateY(-2px); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.profileCard.picked { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent); }
+.profileCard.running { border-color: var(--amber); }
+.profileMode { color: var(--accent); }
+.cardStatus { color: var(--muted); }
+.profileCard.running .cardStatus { color: var(--amber); }
+.profilePick { color: var(--ink); font-family: var(--mono); font-weight: 700; }
+.profilePick[aria-pressed="true"] { color: var(--accent); }
+.profileCardTitle > p { color: var(--muted); font-family: var(--mono); }
+.cardMeta { border-color: var(--line); }
+.cardMeta > span { color: var(--muted); }
+.cardMeta strong { color: var(--ink); }
+.profileActions button {
+  border-radius: 10px; background: var(--surface); border: 1px solid var(--line);
+  color: var(--muted); font-family: var(--mono); line-height: 1;
+}
+.profileActions button:first-child { background: var(--accent); border-color: transparent; color: var(--accentInk); font-weight: 700; }
+.profileActions button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.profileActions button:first-child:hover:not(:disabled) { color: var(--accentInk); filter: brightness(1.08); }
+.profileActions .danger { background: var(--surface); border-color: var(--line); color: var(--danger); }
+.profileActions .danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); background: var(--surface); }
+.emptyProfiles { border-color: var(--line); border-radius: 16px; color: var(--muted); }
+.emptyProfiles strong { color: var(--ink); }
+.operationFeedback {
+  border: 1px solid var(--line); background: var(--soft); color: var(--ink);
+  border-radius: 10px; font-family: var(--mono);
+}
+.operationFeedback[data-kind="success"] { border-color: var(--accent); }
+.operationFeedback[data-kind="error"] { border-color: var(--danger); color: var(--danger); }
+
+/* ---------- dropdowns: mono font, rounded, inset items, in front ---------- */
+.profileActionsControl:has(#newProfileNav[aria-expanded="true"]) { z-index: 120; }
+#profileActionsMenu, .profileActionsMenu {
+  z-index: 200; padding: 8px; border: 1px solid var(--line);
+  border-radius: 16px; background: var(--surface);
+  box-shadow: var(--console-shadow); backdrop-filter: none; -webkit-backdrop-filter: none;
+  font-family: var(--mono);
+}
+.actionEyebrow { color: var(--amber); font-family: var(--mono); letter-spacing: 1.2px; }
+.profileActionItem {
+  border-radius: 10px; color: var(--ink); font-family: var(--mono); font-size: 12.5px;
+}
+.profileActionItem:hover, .profileActionItem:focus-visible { background: var(--soft); }
+.profileActionItem small { color: var(--muted); font-family: var(--mono); }
+.profileDropZone {
+  border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line));
+  border-radius: 12px; background: var(--soft); color: var(--ink); font-family: var(--mono);
+}
+.profileDropZone small { color: var(--muted); }
+.profileDropZone:hover, .profileDropZone:focus-visible,
+.isDragging .profileDropZone, .profileDropZone.isDragging {
+  background: var(--soft); border-color: var(--accent);
+}
+.customSelect { font-family: var(--mono); }
+.customSelect.menuOpen { z-index: 210; }
+.selectTrigger {
+  font-family: var(--mono); font-size: 13px; color: var(--ink);
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 11px 13px; line-height: 1.45;
+}
+.selectTrigger:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.selectTrigger[aria-expanded="true"] { border-color: var(--accent); background: var(--soft); }
+.selectValue { font-family: var(--mono); }
+.selectChevron {
+  display: grid; place-items: center; color: var(--accent);
+  font-family: var(--mono); line-height: 1; transition: transform .22s ease;
+}
+.selectTrigger[aria-expanded="true"] .selectChevron { transform: rotate(180deg); }
+.selectMenu {
+  z-index: 220; padding: 6px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--console-shadow); font-family: var(--mono);
+}
+.selectOption {
+  font-family: var(--mono); font-size: 12.5px; color: var(--ink);
+  border-radius: 8px; padding: 10px 12px; line-height: 1.5; background: transparent;
+}
+.selectOption:hover, .selectOption:focus-visible { background: var(--soft); color: var(--ink); }
+.selectOption[aria-selected="true"] { color: var(--accent); background: var(--soft); font-weight: 700; }
+.selectOption:disabled { color: var(--muted); }
+select {
+  font-family: var(--mono); color: var(--ink); background: var(--surface);
+  border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px;
+}
+
+/* ---------- forms & dialogs ---------- */
+dialog {
+  background: var(--surface); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: var(--console-shadow); font-family: var(--mono);
+}
+dialog::backdrop { background: #05080a99; backdrop-filter: blur(6px); }
+.editorBar {
+  background: var(--surface); border-bottom: 1px solid var(--line);
+  border-radius: 16px 16px 0 0; backdrop-filter: none;
+}
+.editorBar h2, .editorBody, .savedLogsBody { color: var(--ink); }
+form label, .editorBody > label { color: var(--muted); font-family: var(--mono); }
+input, textarea {
+  font-family: var(--mono); color: var(--ink);
+  background: var(--soft); border: 1px solid var(--line); border-radius: 10px;
+}
+input::placeholder, textarea::placeholder { color: var(--muted); }
+input:focus, textarea:focus {
+  border-color: var(--accent); outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+input[type="checkbox"] { accent-color: var(--accent); }
+.choice { background: var(--soft); border: 1px solid var(--line); border-radius: 12px; }
+.choice strong { color: var(--ink); }
+.choice span { color: var(--muted); }
+.sectiontitle { border-color: var(--line); }
+.notice { color: var(--muted); }
+.notice.error, #pageError, #error { color: var(--danger); }
+.notice.success { color: var(--accent); }
+.shareFormats button {
+  background: var(--soft); border: 1px solid var(--line); border-radius: 12px;
+  color: var(--ink); font-family: var(--mono);
+}
+.shareFormats button[aria-pressed="true"] {
+  background: var(--soft); border-color: var(--accent); color: var(--accent);
+}
+pre, .releaseNotes {
+  background: var(--soft) !important; color: var(--ink) !important;
+  border: 1px solid var(--line) !important; border-radius: 12px;
+  font-family: var(--mono) !important;
+}
+html[data-theme="dark"] pre, html[data-theme="dark"] .activityPanel pre { background: #0d130f; }
+.activityPanel pre { font-size: 11.5px; line-height: 1.8; }
+.liveTag { color: var(--accent); }
+.connectionLogState { color: var(--muted); font-family: var(--mono); }
+.connectionLogState[data-state="connected"] { color: var(--accent); }
+.connectionLogState[data-state="connecting"],
+.connectionLogState[data-state="verifying"],
+.connectionLogState[data-state="reconnecting"] { color: var(--amber); }
+.connectionLogState[data-state="error"] { color: var(--danger); }
+
+/* log level filter chips + copy */
+.logFilters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 0 0 10px; }
+.logFilters button {
+  border: 1px solid var(--line); background: var(--soft); color: var(--muted);
+  border-radius: 999px; padding: 6px 13px; font-size: 11px; font-weight: 700;
+  letter-spacing: .06em; font-family: var(--mono);
+}
+.logFilters button:hover { color: var(--ink); border-color: var(--accent); }
+.logFilters button.selected { color: var(--accentInk); background: var(--accent); border-color: transparent; }
+.logFilters button[data-log-level="WARN"].selected { background: var(--amber); color: #1a1206; }
+.logFilters button[data-log-level="ERROR"].selected { background: var(--danger); color: #fff; }
+.logFilters #copyLog { margin-left: auto; }
+
+/* ---------- tmux-style status bar ---------- */
+.consoleStatusBar {
+  position: fixed; left: 10px; right: 10px; bottom: 10px; z-index: 90;
+  display: flex; align-items: center; gap: 8px; overflow: hidden;
+  padding: 7px 12px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--surface); color: var(--muted); box-shadow: var(--console-shadow);
+  font-family: var(--mono); font-size: 11.5px; line-height: 1.4; white-space: nowrap;
+}
+.consoleStatusBar .sbSession {
+  background: var(--accent); color: var(--accentInk); font-weight: 800;
+  border-radius: 7px; padding: 2px 9px; flex: none;
+}
+.consoleStatusBar .sbSeg { flex: none; }
+.consoleStatusBar .sbSeg b { color: var(--ink); font-weight: 700; }
+.consoleStatusBar #sbState { color: var(--amber); font-weight: 800; letter-spacing: .05em; }
+.consoleStatusBar[data-state="connected"] #sbState { color: var(--accent); }
+.consoleStatusBar[data-state="error"] #sbState { color: var(--danger); }
+.consoleStatusBar .sbSpacer { flex: 1; }
+.consoleStatusBar .sbHint { color: var(--muted); flex: none; }
+.consoleStatusBar .sbHint b { color: var(--amber); }
+@media (max-width: 760px) {
+  .consoleStatusBar { font-size: 10.5px; gap: 6px; padding: 6px 9px; }
+  .consoleStatusBar .sbHint, .consoleStatusBar #sbClock { display: none; }
+  .consoleStatusBar .sbSeg.sbProxy { display: none; }
+}
+@media (max-width: 430px) {
+  .consoleStatusBar .sbSeg.sbProfile { max-width: 34vw; overflow: hidden; text-overflow: ellipsis; }
+}
+
+/* scrollbars + reduced motion */
+* { scrollbar-color: color-mix(in srgb, var(--muted) 55%, transparent) transparent; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .promptCursor { opacity: 1; }
+}
+
+/* ---------- orbit leftovers recoloured / restored for Console ---------- */
+.railButton, .sidebarToggle {
+  display: flex; align-items: center; justify-content: center; gap: 0;
+}
+.appRail.railExpanded .railButton, .appRail.railExpanded .sidebarToggle { justify-content: flex-start; }
+.intro h1 { font-size: clamp(28px, 4vw, 42px); }
+.profileLibrary .libraryTools { display: flex !important; flex-wrap: wrap; }
+.profileLibrary .toolbar { flex-wrap: wrap; }
+.profileSearch { background: var(--soft); }
+.count { color: var(--accent); background: var(--soft); border-color: var(--line); }
+.connectionSummary > .selectedConnection {
+  background: var(--soft); border: 1px solid var(--line);
+  border-radius: 14px; box-shadow: none;
+}
+.connectionSummary > .selectedConnection .eyebrow { color: var(--amber); }
+.connectionSummary > .selectedConnection strong { color: var(--ink) !important; }
+.connectionSummary > .selectedConnection small { color: var(--muted) !important; }
+.connectionSummary > .selectedConnection .profileSymbol {
+  background: var(--surface) !important; border-color: var(--line) !important; color: var(--accent) !important;
+}
+.connectionSummary > h2#status { color: var(--accent); }
+.connectionSummary > .muted#statusHint { color: var(--muted); }
+.consolePrompt { order: 4; margin-right: 92px; }
+.consoleStages { order: 4; }
+@media (max-width: 820px) { .consolePrompt { margin-right: 0; } }
+.connectionSummary > .quickConnect {
+  background: var(--accent); color: var(--accentInk);
+  border-radius: 10px; box-shadow: none; font-weight: 700;
+}
+.quickConnect .uiIcon { display: block; }
+.connectionMetrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.connectionMetrics > div {
+  background: var(--soft); border: 1px solid var(--line) !important;
+  border-radius: 12px; box-shadow: none;
+}
+.connectionMetrics > div:first-child { display: block; }
+@media (max-width: 700px) { .connectionMetrics { grid-template-columns: 1fr 1fr !important; } }
+.profileCardTitle > p {
+  background: var(--surface) !important; border: 1px solid var(--line) !important;
+  color: var(--muted) !important; border-radius: 999px;
+}
+html[data-theme="dark"] .profileCardTitle > p { background: var(--surface) !important; color: var(--muted) !important; }
+.profileCardActions { display: flex; gap: 6px; align-items: center; }
+.profileCardActions button {
+  display: grid; place-items: center; width: 36px; height: 36px; min-width: 36px;
+  padding: 0; border-radius: 10px; background: var(--surface);
+  border: 1px solid var(--line); color: var(--muted); line-height: 0;
+}
+.profileCardActions button:first-child { width: auto; min-width: 64px; padding: 0 14px; }
+.profileCardActions button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.profileCardActions .danger { color: var(--danger); }
+.profileCardActions .danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+.profileCardActions .uiIcon { display: block; width: 16px; height: 16px; margin: 0; }
+.dashboard > .profileLibrary .profileCard {
+  background: var(--soft); border: 1px solid var(--line) !important;
+  border-radius: 16px; box-shadow: none;
+  /* cards re-render on search/state changes; an entrance fade would flicker */
+  animation: none !important; opacity: 1 !important;
+}
+.dashboard > .profileLibrary .profileCard:hover { background: var(--soft); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.dashboard > .profileLibrary .profileCard.picked {
+  background: var(--soft); border-color: var(--accent) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.dashboard > .profileLibrary .profileCard.running { background: var(--soft); border-color: var(--amber) !important; }
+.profileDropZone, html[data-theme="dark"] .profileDropZone {
+  background: var(--soft); color: var(--ink) !important;
+  border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)) !important;
+}
+.connectionMetrics { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+@media (max-width: 700px) {
+  .connectionMetrics { grid-template-columns: 1fr 1fr !important; }
+  .appHeader { flex-wrap: wrap; }
+  .brand { flex: 1 1 auto; }
+}
+@media (max-width: 760px) { .consoleStatusBar #sbVersion { display: none; } }
+.filters { display: flex !important; }
+.profileCardActions button { background: var(--surface); }
+.profileCardActions button:first-child { background: var(--accent); color: var(--accentInk); }
+html[data-theme="dark"] .profileCardActions button:first-child { background: var(--accent); color: var(--accentInk); }
+.clarityEditor, html[data-theme="dark"] .clarityEditor {
+  --cl-bg: var(--surface); --cl-panel: var(--soft); --cl-field: var(--soft);
+  --cl-ink: var(--ink); --cl-muted: var(--muted); --cl-line: var(--line);
+  --cl-accent: var(--accent); --cl-accent-soft: var(--soft);
+  font-family: var(--mono);
+}
+.clarityEditor .clarityProtocol .choice { background: var(--soft); }
+.clarityStickyActions #saveProfile { background: var(--accent); color: var(--accentInk); }
+.clarityIntro .eyebrow { color: var(--amber); }
+
+/* ---------- Phase 8 UI/UX additions (Console design preserved) ---------- */
+.srOnly {
+  position: absolute !important; width: 1px; height: 1px; margin: -1px;
+  padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
+.stageMark { font-weight: 800; }
+.consoleStages li[data-state="done"] .stageMark { color: var(--accent); }
+.consoleStages li[data-state="active"] .stageMark { color: var(--amber); }
+.passwordField { display: flex; gap: 6px; align-items: stretch; min-width: 0; }
+.passwordField input { flex: 1 1 auto; min-width: 0; }
+.passwordToggle { flex: none; padding: 0 12px; border-radius: 10px; }
+.sessionOnlyPanel { margin: 14px 0 0; }
+.sessionOnlyChoice { align-items: flex-start; }
+.credentialWarning {
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px;
+  background: var(--soft); color: var(--ink);
+}
+.credentialWarning[data-kind="warning"] { border-color: var(--amber); }
+.trustWarning {
+  border: 1px solid var(--amber); border-radius: 10px; padding: 10px 12px;
+  background: var(--soft); color: var(--ink) !important;
+}
+.fieldError { color: var(--danger); font-size: 12px; margin: 4px 0 0; }
+input[aria-invalid="true"], textarea[aria-invalid="true"] {
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 18%, transparent);
+}
+.libraryTools { gap: 8px; align-items: center; }
+.librarySelect {
+  display: inline-flex; align-items: center; gap: 6px; color: var(--muted);
+  font-size: 11px; text-transform: uppercase; letter-spacing: .06em;
+}
+.librarySelect .customSelect { min-width: 128px; }
+#measureAllLatency { border-radius: 999px; padding: 8px 14px; font-size: 12px; }
+.clearSearch { font-size: 16px; line-height: 1; padding: 2px 6px; }
+.profileBadges {
+  color: var(--muted); font-size: 11.5px; margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.profileCardActions { flex-wrap: wrap; }
+.favoriteToggle { font-size: 16px !important; line-height: 1 !important; }
+.favoriteToggle[aria-pressed="true"] { color: var(--amber) !important; border-color: var(--amber) !important; }
+.measureLatency { font-size: 15px !important; line-height: 1 !important; }
+.qualityPanel { margin-top: 14px; }
+.qualityHead {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+}
+.qualityHead h3 { margin: 0; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; }
+.qualityScore { color: var(--accent); font-weight: 700; font-size: 12px; }
+.qualityMetrics { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+.qualityMetrics dd { overflow-wrap: anywhere; }
+.qualitySparkline {
+  width: 100%; height: 48px; margin-top: 10px; display: block;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--soft);
+}
+.settingsBody label { display: block; margin: 0 0 14px; }
+.settingsBody .customSelect { margin-top: 6px; }
+.shortcutList { list-style: none; padding: 0; margin: 8px 0 14px; display: grid; gap: 8px; }
+.shortcutList kbd {
+  display: inline-grid; place-items: center; min-width: 26px; height: 26px;
+  padding: 0 6px; margin-right: 8px; border: 1px solid var(--line);
+  border-bottom-width: 2px; border-radius: 6px; background: var(--soft);
+  color: var(--amber); font-family: var(--mono);
+}
+.bulkReport {
+  border: 1px solid var(--line); border-radius: 10px; background: var(--soft);
+  padding: 10px 12px; margin: 12px 0; overflow-wrap: anywhere;
+}
+.bulkReport p { margin: 4px 0; }
+dialog { max-width: calc(100vw - 24px); box-sizing: border-box; }
+@media (max-width: 700px) {
+  .qualityMetrics { grid-template-columns: 1fr 1fr !important; }
+  .librarySelect .customSelect { min-width: 108px; }
+  .libraryTools { width: 100%; }
+  .profileSearch { flex: 1 1 160px; min-width: 0; }
+  #searchProfiles { min-width: 0; width: 100%; }
+}
+@media (max-width: 430px) {
+  .filters { flex-wrap: wrap; }
+  .profileCardActions button:first-child { min-width: 52px; padding: 0 10px; }
+  .consoleStatusBar .sbSeg.sbProfile { max-width: 26vw; }
+}
+.profileBadges {
+  grid-column: 1 / -1; margin: 2px 0 0; padding: 7px 10px;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--surface);
+  width: fit-content; max-width: 100%;
+}
+.librarySelect .customSelect { min-width: 112px; }
+.profileSearch { flex: 1 1 180px; }
+
+/* ---------- v8.1: dialogs in front, centred, responsive; toasts ----------
+ * Layer scale: header 40 < rail 60 < connection log 70 < status bar 90
+ * < dropdown menus 200-220 < modal dialogs 1000 (top layer in engines
+ * that support it; z-index is belt-and-braces for WKWebView) < toasts
+ * 1100 (pointer-events only on the toast itself). No new important flags:
+ * console.css loads last and wins by order/specificity. */
+dialog {
+  position: fixed; inset: 0; margin: auto; z-index: 1000;
+  width: min(650px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  height: fit-content; max-height: calc(100dvh - 88px); /* clears status bar */
+  overflow: auto; overscroll-behavior: contain; padding: 0;
+}
+dialog#connectionView { width: min(780px, calc(100vw - 24px)); }
+dialog#logsDialog { width: min(1030px, calc(100vw - 24px)); }
+dialog#shareDialog { width: min(680px, calc(100vw - 24px)); }
+dialog#profileDeleteDialog, dialog#legacyDeleteDialog { width: min(500px, calc(100vw - 24px)); }
+dialog::backdrop { background: #05080ab3; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+dialog[open] { animation: consoleDialogIn .24s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes consoleDialogIn {
+  from { opacity: 0; transform: translateY(12px) scale(.985); }
+  to { opacity: 1; transform: none; }
+}
+/* The non-modal connection log always sits below modal dialogs and the
+ * status bar; its content keeps clear of the status bar at the bottom. */
+dialog#connectionLogDialog { z-index: 70; }
+dialog#connectionLogDialog.isFullScreen {
+  width: 100vw; height: 100dvh; max-width: 100vw; max-height: 100dvh;
+  inset: 0; margin: 0; border: 0; border-radius: 0;
+}
+dialog#connectionLogDialog.isFullScreen .activityPanel { padding-bottom: 72px; }
+.editorBar { position: sticky; top: 0; z-index: 5; }
+.editorStickyActions, .clarityStickyActions { position: sticky; bottom: 0; z-index: 5; }
+
+/* Console toasts */
+.consoleToasts {
+  position: fixed; left: 50%; bottom: 64px; transform: translateX(-50%);
+  z-index: 1100; display: flex; flex-direction: column; align-items: center;
+  gap: 8px; width: max-content; max-width: calc(100vw - 32px);
+  pointer-events: none;
+}
+.consoleToast {
+  pointer-events: auto; display: flex; align-items: center; gap: 10px;
+  max-width: calc(100vw - 32px); padding: 11px 12px 11px 14px;
+  border: 1px solid var(--line); border-radius: 14px;
+  background: var(--surface); color: var(--ink); box-shadow: var(--console-shadow);
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+  opacity: 0; transform: translateY(14px) scale(.97);
+  transition: opacity .28s ease, transform .28s cubic-bezier(.22, 1, .36, 1);
+}
+.consoleToast.toastShown { opacity: 1; transform: none; }
+.consoleToast.toastLeaving { opacity: 0; transform: translateY(8px) scale(.98); }
+.consoleToast .toastIcon {
+  flex: none; width: 22px; height: 22px; border-radius: 50%;
+  display: grid; place-items: center; font-weight: 800; font-size: 12px;
+  background: var(--soft); color: var(--amber); border: 1px solid var(--line);
+}
+.consoleToast.toast-success { border-color: var(--accent); }
+.consoleToast.toast-success .toastIcon { background: var(--accent); color: var(--accentInk); border-color: transparent; }
+.consoleToast.toast-error { border-color: var(--danger); }
+.consoleToast.toast-error .toastIcon { background: var(--danger); color: #fff; border-color: transparent; }
+.consoleToast .toastText { overflow-wrap: anywhere; }
+.consoleToast .toastClose {
+  flex: none; width: 28px; height: 28px; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); font-size: 16px; line-height: 1;
+  display: grid; place-items: center; padding: 0;
+}
+.consoleToast .toastClose:hover { color: var(--ink); background: var(--soft); }
+
+/* ---------- responsive: no overflow at any width ---------- */
+html, body { overflow-x: clip; }
+main#overview, .dashboard, .dashboard > *, .panel, .profileCard,
+.connectionSummary, .networkPanel, .profileLibrary { min-width: 0; }
+img, svg, canvas, pre { max-width: 100%; }
+.profileCardTitle > p, .selectedConnection strong, .brand { overflow-wrap: anywhere; }
+.consolePrompt { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+
+@media (max-width: 1100px) {
+  main#overview { padding: 18px 20px 28px; }
+  .dashboard { grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 14px; }
+}
+@media (max-width: 900px) {
+  .dashboard { grid-template-columns: minmax(0, 1fr); }
+  .dashboard > .connectionSummary { grid-column: auto; grid-row: auto; }
+  .connectionMetrics, .qualityMetrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .appHeader { flex-wrap: wrap; }
+  .brand { flex: 1 1 180px; min-width: 0; }
+  .toolbar, .libraryTools { flex-wrap: wrap; }
+  .profileSearch { flex: 1 1 200px; }
+}
+@media (max-width: 700px) {
+  main#overview { padding: 14px 12px 24px; }
+  .intro h1 { font-size: clamp(24px, 7vw, 32px); }
+  .profileCard { grid-template-columns: minmax(0, 1fr); }
+  .profileCardActions { justify-content: flex-start; flex-wrap: wrap; }
+  .profileCardActions button { width: 42px; height: 42px; min-width: 42px; }
+  .profileCardActions button:first-child { width: auto; min-width: 76px; }
+  .orbitIconButton { width: 42px; height: 42px; min-height: 42px; }
+  .filters button, .logFilters button { min-height: 40px; padding: 8px 14px; }
+  .row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .shareFormats { grid-template-columns: minmax(0, 1fr); }
+  .savedLogsToolbar { flex-direction: column; align-items: stretch; }
+  .savedLogsToolbar .customSelect, .savedLogsToolbar input[type="search"] { width: 100%; min-width: 0; }
+  .consoleStages li { font-size: 9px; padding: 7px 2px; }
+  .consoleToasts { bottom: 72px; }
+}
+/* Dialogs become a full-screen sheet on small screens, actions pinned. */
+@media (max-width: 640px) {
+  dialog, dialog#connectionView, dialog#logsDialog, dialog#shareDialog,
+  dialog#profileDeleteDialog, dialog#legacyDeleteDialog {
+    width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh;
+    inset: 0; margin: 0; border: 0; border-radius: 0;
+  }
+  .editorBody, .savedLogsBody, .importBody { padding: 6px 18px 22px; }
+  .editorBar { padding: 14px 18px; border-radius: 0; }
+  .editorStickyActions, .clarityStickyActions {
+    margin-left: -18px; margin-right: -18px; padding: 12px 18px calc(12px + env(safe-area-inset-bottom));
+    flex-wrap: wrap;
+  }
+  .actions { flex-wrap: wrap; }
+  .actions > button { flex: 1 1 140px; min-height: 46px; }
+  .consoleToasts { bottom: calc(64px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 430px) {
+  .connectionMetrics, .qualityMetrics { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .brand .desktopWord { display: none; }
+  .badge { order: 9; flex: 1 1 100%; text-align: center; }
+  .consoleStatusBar .sbSeg.sbTun { display: none; }
+  .profileCardActions button:first-child { min-width: 68px; }
+  .librarySelect { flex: 1 1 130px; }
+  .librarySelect .customSelect { flex: 1; min-width: 0; }
+}
+@media (max-width: 360px) {
+  .connectionMetrics, .qualityMetrics { grid-template-columns: minmax(0, 1fr); }
+  .consoleStages { flex-wrap: wrap; }
+  .consoleStages li { flex: 1 1 30%; }
+  .consoleStatusBar .sbSession { padding: 2px 6px; }
+}
+dialog.clarityEditor { max-height: calc(100dvh - 88px); }
+@media (max-width: 640px) {
+  dialog.clarityEditor { max-height: 100dvh; }
+}
+
+/* ---------- v8.2 UI/UX polish (audit-driven; Console identity kept) ----------
+ * Audit findings addressed: state word/tag/button shared one colour in
+ * every state; Disconnect looked like Connect; error looked green;
+ * intro dominated the viewport; cards were tall with an unlabelled Run
+ * and one joined badge pill; toolbar filters/search/measure inconsistent
+ * (navy leftover in dark); empty states had no action; TUN on/off was
+ * toggle-only; quality panel floated off-card; banner navy in dark;
+ * reactor/power button rendered behind the selected-profile box. */
+
+/* hierarchy: intro steps back, panels share one rhythm */
+.intro { margin: 6px 2px 14px; }
+.intro h1 { font-size: clamp(24px, 3vw, 34px); line-height: 1.15; margin: 4px 0 6px; }
+.intro .muted { font-size: 13px; }
+.workspaceLabel { font-size: 10.5px; line-height: 1.7; color: var(--muted); letter-spacing: .08em; }
+.dashboard { gap: 16px; align-items: start; }
+.dashboard > .profileLibrary, .dashboard > .connectionSummary,
+.networkPanel { padding: 20px; }
+.panelHeading { margin-bottom: 14px; }
+.panelHeading h2, .connectionSummary > .panelHeading h2,
+html[data-theme="dark"] .connectionSummary > .panelHeading h2,
+.toolbar .eyebrow, .intro .eyebrow { color: var(--amber); }
+.toolbar h2 { font-size: 19px; margin: 2px 0 0; }
+.count {
+  display: inline-grid; place-items: center; min-width: 30px; height: 24px;
+  padding: 0 8px; font-size: 12px; vertical-align: 2px;
+}
+
+/* connection state: readable in <1s, colour means the same everywhere */
+.connectionSummary > h2#status {
+  font-size: 21px; line-height: 1.3; margin: 14px 0 4px; color: var(--ink);
+}
+body[data-connection-state="connected"] .connectionSummary > h2#status { color: var(--accent); }
+body[data-connection-state="connecting"] .connectionSummary > h2#status,
+body[data-connection-state="verifying"] .connectionSummary > h2#status,
+body[data-connection-state="reconnecting"] .connectionSummary > h2#status,
+body[data-connection-state="degraded"] .connectionSummary > h2#status { color: var(--amber); }
+body[data-connection-state="error"] .connectionSummary > h2#status { color: var(--danger); }
+.connectionSummary > .muted#statusHint { font-size: 12.5px; line-height: 1.65; margin: 0; }
+.stateTag { font-size: 10.5px; font-weight: 800; letter-spacing: .08em; }
+.stateTag[data-state="connected"] { color: var(--accent); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
+.stateTag[data-state="connecting"], .stateTag[data-state="verifying"],
+.stateTag[data-state="reconnecting"], .stateTag[data-state="degraded"] {
+  color: var(--amber); border-color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 12%, var(--surface));
+}
+.stateTag[data-state="error"] {
+  color: var(--danger); border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+.badge.active { font-weight: 700; }
+
+/* primary action dominates; Disconnect / Retry cannot be misread */
+.connectionSummary > .quickConnect {
+  min-height: 52px; font-size: 14.5px; letter-spacing: .01em; margin-top: 14px;
+  display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%;
+}
+body.isConnected .connectionSummary > .quickConnect {
+  background: var(--surface); color: var(--danger);
+  border: 1.5px solid var(--danger);
+}
+body.isConnected .connectionSummary > .quickConnect:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface)); filter: none;
+}
+body[data-connection-state="error"] .connectionSummary > .quickConnect {
+  background: var(--danger); color: #fff;
+}
+.quickConnect[aria-busy="true"] { opacity: .75; cursor: progress; }
+.quickConnect[aria-busy="true"] .uiIcon { animation: consoleSpin 1s linear infinite; }
+@keyframes consoleSpin { to { transform: rotate(360deg); } }
+button:disabled { opacity: .52; cursor: not-allowed; }
+button:active:not(:disabled) { transform: translateY(1px); }
+
+/* stage pills: done is filled, active pulses */
+.consoleStages li[data-state="done"] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--accent); border-color: var(--accent);
+}
+.consoleStages li[data-state="active"] {
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+  color: var(--amber); border-color: var(--amber);
+}
+.consoleStages li[data-state="active"] .stageMark { animation: consolePulse 1.2s ease-in-out infinite; }
+@keyframes consolePulse { 50% { opacity: .35; } }
+
+/* reactor/power: visible, beside the selected profile, clickable */
+.connectionSummary { position: relative; }
+.connectionSummary .reactor {
+  position: absolute; top: 58px; right: 20px; width: 92px; height: 92px;
+  z-index: 2; pointer-events: none;
+}
+.connectionSummary .reactor .powerButton { pointer-events: auto; }
+.connectionSummary > .selectedConnection { margin-right: 108px; min-height: 92px; }
+.reactorLabel { display: none; }
+@media (max-width: 640px) {
+  .connectionSummary .reactor { width: 72px; height: 72px; top: 54px; right: 14px; }
+  .connectionSummary > .selectedConnection { margin-right: 86px; min-height: 72px; }
+}
+
+/* metrics + quality: tabular numbers, quality sits on its panel */
+.connectionMetrics dd, .qualityMetrics dd, .consoleStatusBar, .profileBadges {
+  font-variant-numeric: tabular-nums;
+}
+.connectionMetrics dt { font-size: 10px; letter-spacing: .1em; }
+.connectionMetrics dd { font-size: 13.5px; font-weight: 700; overflow-wrap: anywhere; }
+.networkPanel { margin-top: 16px; }
+.qualityPanel {
+  border: 1px solid var(--line); border-radius: 14px; background: var(--soft);
+  padding: 14px; margin-top: 14px;
+}
+.qualityPanel .connectionMetrics > div { background: var(--surface); }
+
+/* TUN: explicit ON/OFF chip next to the toggle */
+.routingControl { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+.routingControl > span:first-child { flex: 1; }
+.tunState {
+  flex: none; min-width: 44px; text-align: center; padding: 4px 0;
+  border: 1px solid var(--line); border-radius: 999px; background: var(--soft);
+  color: var(--muted); font-size: 10.5px; font-weight: 800; letter-spacing: .1em;
+}
+.tunState[data-on="true"] {
+  color: var(--accentInk); background: var(--accent); border-color: transparent;
+}
+.toggle input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* library toolbar: segmented filters, search grows, measure is secondary */
+.libraryTools { gap: 10px; margin-top: 12px; }
+.filters {
+  display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--line);
+  border-radius: 999px; background: var(--soft); flex-wrap: wrap;
+}
+.filters button {
+  border: 0; background: transparent; padding: 6px 11px; font-size: 11.5px;
+  color: var(--muted); border-radius: 999px; min-height: 34px;
+}
+.filters button:hover { color: var(--ink); }
+.filters button.selected {
+  background: var(--accent); color: var(--accentInk); font-weight: 700; box-shadow: none;
+}
+.profileSearch { flex: 1 1 170px; min-height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px; }
+#searchProfiles { flex: 1; min-width: 0; background: transparent; border: 0; }
+#searchProfiles:focus { box-shadow: none; }
+#measureAllLatency {
+  background: var(--surface); color: var(--ink); border: 1px solid var(--line);
+  min-height: 42px; padding: 0 16px; font-size: 12px;
+}
+#measureAllLatency:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.librarySelect .selectTrigger { min-height: 42px; display: flex; align-items: center; }
+#profileCount, #profileMatchCount { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; margin: 12px 0 0; }
+#profileMatchCount:empty { margin: 0; }
+
+/* profile cards: compact, labelled Run, danger separated, state chips */
+.profileCards { display: grid; gap: 12px; margin-top: 12px; }
+.dashboard > .profileLibrary .profileCard { padding: 15px 16px; }
+.profileCard.picked { box-shadow: inset 4px 0 0 var(--accent), 0 0 0 1px var(--accent); }
+.profileCard.running { box-shadow: inset 4px 0 0 var(--amber), 0 0 0 1px var(--amber); }
+.cardTop { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.profileMode { font-size: 10.5px; font-weight: 800; letter-spacing: .09em; }
+.cardStatus { font-size: 10.5px; font-weight: 800; letter-spacing: .09em; }
+.cardStatus[data-state="selected"] { color: var(--accent); }
+.cardStatus[data-state="connected"] { color: var(--accent); }
+.cardStatus[data-state="connecting"], .cardStatus[data-state="verifying"],
+.cardStatus[data-state="reconnecting"], .cardStatus[data-state="degraded"] { color: var(--amber); }
+.cardStatus[data-state="error"] { color: var(--danger); }
+.profilePick { font-size: 15.5px; line-height: 1.35; text-align: left; padding: 2px 0; }
+.profileCardTitle > p { font-size: 11.5px; padding: 3px 9px; margin: 5px 0 0; width: fit-content; }
+.profileBadges {
+  display: flex; flex-wrap: wrap; gap: 6px; border: 0; background: transparent;
+  padding: 0; margin: 10px 0 0; width: auto;
+}
+.badgeChip {
+  padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: 11px; line-height: 1.5;
+}
+.badgeChip[data-kind="favorite"] { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); }
+.badgeChip[data-kind="latency-good"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); font-weight: 700; }
+.badgeChip[data-kind="latency-ok"] { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); font-weight: 700; }
+.badgeChip[data-kind="latency-slow"], .badgeChip[data-kind="trust"] {
+  color: var(--danger); border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); font-weight: 700;
+}
+.profileCardActions { margin-top: 12px; gap: 7px; }
+.profileCardActions button { width: 38px; height: 38px; min-width: 38px; }
+.profileCardActions .runProfile {
+  width: auto; min-width: 92px; padding: 0 16px; gap: 8px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--accent); color: var(--accentInk); border-color: transparent;
+  font-weight: 800; font-size: 12.5px;
+}
+.profileCardActions .runProfile:hover:not(:disabled) { color: var(--accentInk); filter: brightness(1.08); }
+.profileCardActions button.runProfile.isRunning {
+  background: var(--surface); color: var(--danger); border: 1.5px solid var(--danger);
+}
+.profileCardActions .danger { margin-left: auto; }
+.connectionFailure {
+  margin: 10px 0 0; padding: 9px 11px; border-radius: 10px; font-size: 12px;
+  color: var(--danger); border: 1px solid color-mix(in srgb, var(--danger) 50%, var(--line));
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+
+/* empty / no-results: centred, dashed, with the next action */
+.emptyProfiles {
+  display: grid; justify-items: center; gap: 7px; text-align: center;
+  padding: 34px 20px; border: 1.5px dashed var(--line); background: var(--soft);
+}
+.emptyProfiles strong { font-size: 15px; }
+.emptyProfiles span { font-size: 12.5px; color: var(--muted); }
+.emptyActions { display: flex; flex-wrap: wrap; gap: 9px; justify-content: center; margin-top: 10px; }
+.emptyActions button { min-height: 44px; padding: 0 18px; font-weight: 700; }
+
+/* feedback banner matches toasts (no navy leftover in dark) */
+.operationFeedback {
+  display: flex; align-items: center; gap: 10px; margin-top: 12px;
+  padding: 10px 12px 10px 14px; font-size: 12.5px;
+  border-left: 4px solid var(--amber); background: var(--soft); color: var(--ink);
+}
+.operationFeedback[data-kind="success"] { border-left-color: var(--accent); color: var(--ink); }
+.operationFeedback[data-kind="error"] { border-left-color: var(--danger); color: var(--ink); }
+.operationFeedback #operationFeedbackText { flex: 1; overflow-wrap: anywhere; }
+
+/* editor: required marks, dirty dot, footer targets, label colours */
+.requiredMark { color: var(--danger); font-weight: 800; }
+.editorDirty { color: var(--amber); font-size: 12px; font-weight: 700; margin-right: auto; }
+.editorStickyActions, .clarityStickyActions { align-items: center; gap: 10px; }
+.editorStickyActions button, .clarityStickyActions button { min-height: 44px; padding: 0 20px; }
+.clarityStickyActions #saveProfile { min-width: 150px; font-weight: 800; }
+.clarityEditor form label, .clarityEditor .editorBody > label { color: var(--muted); }
+.clarityEditor .choice { align-items: center; }
+.passwordToggle { min-height: 42px; }
+.fieldError { display: block; }
+
+/* focus: unmissable in both themes, everywhere */
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible,
+textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible,
+.profilePick:focus-visible, .selectTrigger:focus-visible, .selectOption:focus-visible {
+  outline: 2.5px solid var(--accent); outline-offset: 2px;
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+@media (max-width: 700px) {
+  .dashboard > .profileLibrary, .dashboard > .connectionSummary,
+  .networkPanel { padding: 16px; }
+  .profileCardActions button { width: 42px; height: 42px; min-width: 42px; }
+  .profileCardActions .runProfile { min-width: 96px; }
+  .filters { width: 100%; }
+  .filters button { flex: 1 1 auto; min-height: 40px; }
+  .emptyActions button { flex: 1 1 100%; }
+}
+
+section.networkPanel.panel {
+  display: block;
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; box-shadow: var(--console-shadow);
+}

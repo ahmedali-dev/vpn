@@ -111,3 +111,31 @@ cargo fuzz run socks_parser -- -max_total_time=60
 
 Benchmark numbers are loopback-only and comparative (copy-buffer and
 session-pool changes), not WAN throughput claims.
+
+## Benchmark harness and netem profiles
+
+`scripts/benchmark.py` runs the loopback benchmark and appends a
+machine-readable row to `dist/benchmark.json`
+(`--dry-run` prints the command/shape without running cargo). The
+scheduled `benchmark.yml` workflow does the same in CI, non-blocking:
+hosted-runner numbers are noisy and comparative only.
+
+For WAN-shaped runs, combine the fault lab's netem scenarios with a real
+profile on a disposable VM and record detection/recovery from the app log:
+
+| Profile | fault_lab scenario | What it proves |
+|---|---|---|
+| Clean loopback | — (`scripts/benchmark.py`) | Copy-buffer / session-pool regressions |
+| Lossy link | `scenario loss` (10%) | Probe failure detection, suspect cadence |
+| High latency | `scenario delay` (300ms ±50ms) | Health-check timeouts are not hair-trigger |
+| Blackhole | `scenario blackhole` (100% loss) | Fail-closed TUN, slow-retry entry, no direct leak |
+| Recovery | `scenario clear` after blackhole | Time to Connected with exit-IP re-verification |
+
+### Results table template
+
+Copy one row per run into the release QA notes. Never fill a cell from
+expectation — only from the run's own log/artifact.
+
+| Date | Commit | OS/arch | Mode | Profile | Throughput | p50/p95 latency | Detect (s) | Recover (s) | Leak check | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|
+| YYYY-MM-DD | | | ssh/xray, proxy/tun | loopback/loss/delay/blackhole | | | | | pass/fail/not run | |

@@ -6,7 +6,21 @@ import pathlib
 import re
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\Z')
+# Stable X.Y.Z, or a beta/rc/alpha prerelease X.Y.Z-beta.N (docs/RELEASE.md).
+VERSION = re.compile(
+    r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+    r'(?:-(?:alpha|beta|rc)\.(?:0|[1-9][0-9]*))?\Z')
+
+
+def is_prerelease(version):
+    return '-' in version
+
+
+def channel_for_version(version):
+    """Release channel for a version: 'stable' or 'beta' (docs/RELEASE.md)."""
+    if not VERSION.fullmatch(version):
+        raise ValueError('Not a TunnelNest version: ' + version)
+    return 'beta' if is_prerelease(version) else 'stable'
 
 
 def package_version(text):
@@ -48,11 +62,11 @@ def metadata(version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('version', help='X.Y.Z release version')
+    parser.add_argument('version', help='X.Y.Z or X.Y.Z-beta.N release version')
     parser.add_argument('--check', action='store_true', help='Check only; never modify files')
     args = parser.parse_args()
     if not VERSION.fullmatch(args.version):
-        parser.error('Version must be X.Y.Z without leading zeroes or prerelease suffixes')
+        parser.error('Version must be X.Y.Z or X.Y.Z-(alpha|beta|rc).N without leading zeroes')
     # Prepare and validate every change before writing any version metadata.
     updates = metadata(args.version)
     if args.check:

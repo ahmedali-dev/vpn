@@ -72,6 +72,17 @@ pub const FLAGS: &[&str] = &[
     "-ssh-pool-size",
     "-tun-dns-server",
     "-xray-log-level",
+    // Append only (v5.0): indices above are the existing wire format.
+    "-tun-dns-server-2",
+    "-health-probe-budget",
+    "-log-channel-events",
+    "-block-doh",
+    "-block-doh=false",
+    "-pre-tun-kill-switch",
+    "-pre-tun-kill-switch=false",
+    "-tun-mss-clamp",
+    "-tun-mss-clamp=false",
+    "-ssh-legacy-algorithms",
 ];
 const MAX: usize = 65536;
 fn boolean(f: &str) -> bool {
@@ -117,6 +128,16 @@ pub fn validate(mut p: Profile) -> Result<Profile> {
         "shared mode mismatch"
     );
     p.mode = c.mode().into();
+    // Local selection metadata (favorite/group/latency/quality) is never
+    // portable: a decoded share starts with clean metadata, and only the
+    // trust-warning flags derived from the arguments themselves are set.
+    p.favorite = false;
+    p.group_name.clear();
+    p.last_latency_ms = None;
+    p.last_checked_at = None;
+    p.last_success_at = None;
+    p.consecutive_failures = 0;
+    p.refresh_derived();
     Ok(p)
 }
 fn portable(mut p: Profile) -> Result<Profile> {
@@ -194,6 +215,8 @@ fn field(c: &mut Cursor<&[u8]>, limit: usize) -> Result<Vec<u8>> {
     c.read_exact(&mut data)?;
     Ok(data)
 }
+/// Pack only mode, name and arguments. Local metadata (favorite, group,
+/// latency, quality, trust flags) is deliberately excluded from share codes.
 fn pack(p: &Profile) -> Result<Vec<u8>> {
     let mut out = vec![match p.mode.as_str() {
         "ssh" => 0,

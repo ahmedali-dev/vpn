@@ -150,6 +150,23 @@ impl Control {
             !self.helper_only || c.tun(),
             "privileged helper only accepts full-device connections"
         );
+        // F-2 fail-fast: in the elevated helper, profile-supplied core paths
+        // must resolve inside the bundled core locations. find_core enforces
+        // this again at spawn time; checking here gives the user the refusal
+        // before a session starts instead of mid-attempt.
+        if self.helper_only || is_admin() {
+            if c.tun() {
+                crate::core::find_core(c.get("tun-binary", ""), &["sing-box"])?;
+            }
+            if c.mode() != "ssh" {
+                let names: &[&str] = if c.mode() == "v2ray" {
+                    &["v2ray", "xray"]
+                } else {
+                    &["xray"]
+                };
+                crate::core::find_core(c.get("v2ray-binary", ""), names)?;
+            }
+        }
         if c.tun() && !is_admin() {
             let url = self
                 .helper_url()

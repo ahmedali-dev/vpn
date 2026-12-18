@@ -1,0 +1,843 @@
+/* nest.css — TunnelNest "Nest" design (approved stitch prototype, v8.3).
+   Loaded AFTER console.css. Console keeps the structure: layer scale
+   (log 70 < status bar 90 < dropdowns 200-220 < dialogs 1000 < toasts
+   1100), modal yield, responsive sheets, toast layout, focus rings.
+   Nest changes the skin: calm deep-space surfaces, electric mint accent,
+   amber warning, red error; clean SANS UI, mono ONLY for data (IP,
+   latency, logs, endpoints, prompt, status bar); large rounded glass
+   panels (20-24px), soft shadows, generous spacing.
+   Light theme is the default (:root); dark via html[data-theme="dark"].
+   !important is used only where console.css used it for the same
+   declaration; those console flags were removed in the same change so
+   the CSS !important budget shrinks instead of growing. */
+
+:root {
+  color-scheme: light;
+  --bg: #ecf4f1;
+  --surface: #ffffff;
+  --soft: #e3f0ea;
+  --ink: #0b1e21;
+  --muted: #42636a;
+  --line: #c9ded6;
+  --accent: #067a57;
+  --accentInk: #ffffff;
+  --teal: #0782a0;
+  --amber: #b45309;
+  --danger: #c81e1e;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter,
+    "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas,
+    "Liberation Mono", monospace;
+  --nest-glass: linear-gradient(155deg,
+      color-mix(in srgb, var(--surface) 92%, transparent),
+      color-mix(in srgb, var(--surface) 74%, transparent));
+  --nest-glass-soft: linear-gradient(155deg,
+      color-mix(in srgb, var(--soft) 88%, transparent),
+      color-mix(in srgb, var(--surface) 66%, transparent));
+  --nest-shadow: 0 18px 44px #0b3b2e1f, 0 2px 10px #0b3b2e14;
+  --nest-glow: 0 10px 30px color-mix(in srgb, var(--accent) 38%, transparent);
+  /* console.css paints body from these vars; Nest redefines them. */
+  --console-shadow: var(--nest-shadow);
+  --console-scan: radial-gradient(1100px 520px at 88% -12%,
+      color-mix(in srgb, var(--teal) 16%, transparent), transparent 62%);
+  --console-glow: radial-gradient(900px 500px at 6% -8%,
+        color-mix(in srgb, var(--accent) 15%, transparent), transparent 60%),
+    radial-gradient(760px 460px at 102% 108%,
+        color-mix(in srgb, var(--teal) 10%, transparent), transparent 62%);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #060a13;
+  --surface: #0d1626;
+  --soft: #12203a;
+  --ink: #e9f4f2;
+  --muted: #a3babd;
+  --line: #22354f;
+  --accent: #2ee6a8;
+  --accentInk: #03241a;
+  --teal: #38d6f5;
+  --amber: #fbbf24;
+  --danger: #fb7185;
+  --nest-glass: linear-gradient(155deg,
+      color-mix(in srgb, var(--surface) 88%, transparent),
+      color-mix(in srgb, #0a1220 72%, transparent));
+  --nest-glass-soft: linear-gradient(155deg,
+      color-mix(in srgb, var(--soft) 82%, transparent),
+      color-mix(in srgb, var(--surface) 62%, transparent));
+  --nest-shadow: 0 22px 52px #00000073, 0 2px 12px #00000059;
+  --nest-glow: 0 10px 34px color-mix(in srgb, var(--accent) 42%, transparent);
+  --console-scan: radial-gradient(1100px 540px at 88% -12%,
+      color-mix(in srgb, var(--teal) 14%, transparent), transparent 62%);
+  --console-glow: radial-gradient(920px 520px at 4% -10%,
+        color-mix(in srgb, var(--accent) 13%, transparent), transparent 60%),
+    radial-gradient(780px 480px at 104% 110%,
+        #7c5cff14, transparent 62%);
+}
+
+/* ---------- base: sans UI, mono only for data ---------- */
+body {
+  font-family: var(--sans);
+  letter-spacing: 0;
+  line-height: 1.5;
+}
+button, input, select, textarea { font-family: var(--sans); }
+h1, h2, h3 { font-family: var(--sans); letter-spacing: -.015em; }
+kbd, .consolePrompt, .consoleStatusBar, .connectionMetrics dd,
+.profileCardTitle > p, .cardMeta strong, pre, .releaseNotes,
+.qualityScore, .tunState, .count, .appVersion,
+.badgeChip[data-kind^="latency"], .badgeChip[data-kind="quality"] {
+  font-family: var(--mono);
+}
+::selection { background: color-mix(in srgb, var(--accent) 34%, transparent); }
+
+/* ---------- app frame: glass rail + header ---------- */
+.appRail {
+  background: var(--nest-glass);
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+}
+.railBrand { border-radius: 14px; }
+.railButton, .sidebarToggle { border-radius: 13px; font-family: var(--sans); }
+.railButton.selected {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.appHeader {
+  background: var(--nest-glass);
+  border-radius: 20px;
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  padding: 10px 14px;
+}
+.brand { font-size: 17px; font-weight: 800; letter-spacing: -.01em; }
+.brandLogo { border-radius: 11px; }
+.brand .desktopWord {
+  color: var(--teal); font-size: 10.5px; font-weight: 800;
+  letter-spacing: .22em; margin-left: 8px;
+}
+.appVersion { color: var(--teal); font-size: 11px; padding: 3px 9px; }
+.badge { font-family: var(--sans); font-weight: 700; font-size: 11.5px; }
+.intro { margin: 14px 2px 18px; }
+.intro h1 { font-size: clamp(28px, 3.4vw, 40px); font-weight: 800; }
+.intro .muted { font-size: 14px; }
+html:not([data-theme="dark"]) .eyebrow:not(.clarityIntro .eyebrow),
+html:not([data-theme="dark"]) .connectionMetrics dt,
+.eyebrow:not(.clarityIntro .eyebrow), .intro .eyebrow, .toolbar .eyebrow,
+.panelHeading h2.eyebrow, .connectionSummary > .panelHeading h2.eyebrow,
+html[data-theme="dark"] .connectionSummary > .panelHeading h2.eyebrow,
+.clarityIntro .eyebrow, .actionEyebrow,
+.connectionSummary > .selectedConnection .eyebrow {
+  color: var(--teal) !important;
+  font-family: var(--sans);
+  font-size: 11px; font-weight: 800; letter-spacing: .14em;
+  text-transform: uppercase;
+}
+.panelHeading h2.eyebrow, h2.eyebrow {
+  font-size: 12.5px !important; letter-spacing: .14em !important;
+}
+.workspaceLabel { font-family: var(--sans); letter-spacing: .12em; }
+
+/* ---------- icon buttons: centred exactly, glass ---------- */
+.orbitIconButton {
+  width: 42px; height: 42px; min-height: 42px;
+  border-radius: 14px !important;
+  background: var(--nest-glass-soft) !important;
+}
+.orbitIconButton:hover {
+  background: var(--nest-glass) !important;
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 60%, var(--line));
+  transform: translateY(-1px);
+}
+#newProfileNav {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal))) !important;
+  box-shadow: var(--nest-glow) !important;
+}
+.actionSymbol, .profileSymbol { border-radius: 13px; }
+.iconButton { border-radius: 12px; }
+
+/* ---------- panels & cards: large rounded glass ---------- */
+.panel, .dashboard > .profileLibrary, .dashboard > .connectionSummary,
+.networkPanel, section.networkPanel.panel {
+  background: var(--nest-glass);
+  border-radius: 22px;
+  box-shadow: var(--nest-shadow);
+  backdrop-filter: blur(18px) saturate(1.35);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+}
+.dashboard > .profileLibrary, .dashboard > .connectionSummary,
+.networkPanel { padding: 22px; }
+.dashboard { gap: 18px; }
+.toolbar h2 { font-size: 20px; font-weight: 800; }
+.count { color: var(--accent); }
+
+/* ---------- connection hero: orb glow, big state word ---------- */
+.dashboard > .connectionSummary {
+  background:
+    radial-gradient(420px 260px at 96% -6%,
+      color-mix(in srgb, var(--accent) 17%, transparent), transparent 65%),
+    var(--nest-glass);
+}
+.connectionSummary > h2#status {
+  font-size: clamp(27px, 3vw, 34px); font-weight: 800;
+  letter-spacing: -.02em; line-height: 1.15; margin: 16px 0 6px;
+}
+.connectionSummary > .muted#statusHint { font-size: 13.5px; line-height: 1.6; }
+.stateTag {
+  font-family: var(--sans); font-size: 11px; font-weight: 800;
+  letter-spacing: .1em; padding: 6px 12px;
+}
+.connectionSummary > .selectedConnection {
+  background: var(--nest-glass-soft);
+  border-radius: 18px;
+  padding: 14px 16px;
+}
+.selectedConnection strong { font-size: 17px; font-weight: 800; }
+.selectedConnection small { font-size: 12.5px; }
+
+/* orb: mint/teal rings with a soft breathing glow (reduced-motion safe
+   via the console.css global reduced-motion rule). */
+.connectionSummary .reactor::before {
+  content: ""; position: absolute; inset: -14px; border-radius: 50%;
+  background: radial-gradient(circle,
+    color-mix(in srgb, var(--accent) 30%, transparent), transparent 68%);
+  filter: blur(10px); pointer-events: none;
+  animation: nestOrbBreathe 4.5s ease-in-out infinite;
+}
+@keyframes nestOrbBreathe { 50% { opacity: .45; transform: scale(.92); } }
+.orbitOne {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-color: color-mix(in srgb, var(--teal) 22%, transparent);
+}
+.orbitTwo { border-color: color-mix(in srgb, var(--teal) 55%, transparent); }
+.orbitDot { background: var(--teal); box-shadow: 0 0 14px var(--teal); }
+.powerButton {
+  border-radius: 50%;
+  background: linear-gradient(150deg,
+    color-mix(in srgb, var(--accent) 22%, var(--surface)),
+    color-mix(in srgb, var(--teal) 14%, var(--surface)));
+  border: 1.5px solid color-mix(in srgb, var(--accent) 55%, var(--line));
+  color: var(--accent);
+  box-shadow: var(--nest-shadow),
+    0 0 0 7px color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.powerButton .uiIcon { width: 25px; height: 25px; }
+.powerButton:hover { color: var(--accent); border-color: var(--accent); }
+.reactor.active .powerButton, body.isConnected .powerButton {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 60%, var(--teal)));
+  color: var(--accentInk); border-color: transparent;
+  box-shadow: 0 0 0 9px color-mix(in srgb, var(--accent) 18%, transparent),
+    var(--nest-glow);
+}
+.reactor.connecting .powerButton { color: var(--amber); border-color: var(--amber); }
+
+/* prompt stays mono (data), softer shell */
+.consolePrompt {
+  border-radius: 14px; background: var(--nest-glass-soft);
+  font-size: 12.5px; padding: 11px 14px;
+}
+.consolePrompt .promptSign { color: var(--accent); }
+.promptCursor { background: var(--accent); border-radius: 2px; }
+.consoleStages li {
+  font-family: var(--sans); font-size: 10.5px; letter-spacing: .1em;
+  padding: 8px 4px; background: var(--nest-glass-soft);
+}
+
+/* ---------- buttons ---------- */
+button { border-radius: 13px; font-family: var(--sans); }
+.primary, .quickConnect {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+  color: var(--accentInk); font-weight: 800;
+}
+.connectionSummary > .quickConnect {
+  min-height: 56px; font-size: 15.5px; border-radius: 16px;
+  box-shadow: var(--nest-glow); margin-top: 16px;
+}
+body.isConnected .connectionSummary > .quickConnect {
+  background: var(--nest-glass-soft); color: var(--danger);
+  border: 1.5px solid var(--danger); box-shadow: none;
+}
+body[data-connection-state="error"] .connectionSummary > .quickConnect {
+  background: linear-gradient(140deg, var(--danger),
+    color-mix(in srgb, var(--danger) 65%, #7c2d12));
+  color: #fff;
+}
+.secondary {
+  background: var(--nest-glass-soft); border: 1px solid var(--line);
+  color: var(--ink); font-weight: 650;
+}
+.secondary:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.textbutton { font-family: var(--sans); border-radius: 10px; }
+
+/* ---------- metrics & quality: data mono, labels sans ---------- */
+.connectionMetrics { gap: 10px; }
+.connectionMetrics > div {
+  background: var(--nest-glass-soft);
+  border-radius: 16px;
+  padding: 12px 14px;
+}
+.connectionMetrics dt {
+  font-family: var(--sans); font-size: 10px; font-weight: 800;
+  letter-spacing: .12em;
+}
+.connectionMetrics dd { font-size: 14px; }
+.qualityPanel {
+  border-radius: 18px; background: var(--nest-glass-soft); padding: 16px;
+}
+.qualityHead h3 { font-size: 13px; font-weight: 800; letter-spacing: .08em; }
+.qualitySparkline { border-radius: 14px; background: var(--nest-glass); }
+.healthState { font-family: var(--sans); font-weight: 650; font-size: 12.5px; }
+.routingControl { font-weight: 700; font-size: 14.5px; }
+.routingControl small { font-weight: 500; font-size: 12.5px; }
+.tunState { font-size: 11px; padding: 5px 0; }
+.tunState[data-on="true"] {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+}
+
+/* ---------- profile library ---------- */
+/* Toolbar compressed to two rows at desktop: filters + search, then
+   group / sort / measure. */
+.libraryTools { gap: 9px; margin-top: 14px; align-items: center; }
+.filters { order: 1; padding: 3px; background: var(--nest-glass-soft); }
+.filters button {
+  font-family: var(--sans); font-size: 12px; font-weight: 650;
+  padding: 7px 10px; min-height: 36px; white-space: nowrap;
+}
+.filters button.selected {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+  color: var(--accentInk); font-weight: 800;
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.profileSearch {
+  order: 2; flex: 1 1 150px; min-height: 42px; border-radius: 14px;
+  background: var(--nest-glass-soft);
+}
+#searchProfiles { font-family: var(--sans); font-size: 13.5px; }
+.librarySelect {
+  order: 3; font-family: var(--sans); font-size: 10.5px; font-weight: 800;
+  letter-spacing: .1em;
+}
+.librarySelect .customSelect { min-width: 108px; }
+#measureAllLatency {
+  order: 4; margin-left: auto; min-height: 42px; padding: 0 15px;
+  font-size: 12.5px; font-weight: 700; border-radius: 999px;
+  background: var(--nest-glass-soft);
+}
+#profileCount, #profileMatchCount {
+  font-family: var(--sans); font-size: 11.5px; font-weight: 700;
+  letter-spacing: .06em;
+}
+
+.profileCards { gap: 13px; margin-top: 14px; }
+.profileCard, .dashboard > .profileLibrary .profileCard {
+  background: var(--nest-glass-soft);
+  border-radius: 20px;
+  box-shadow: 0 8px 24px #00000014;
+  padding: 16px 18px;
+}
+.dashboard > .profileLibrary .profileCard:hover {
+  background: var(--nest-glass);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  transform: translateY(-2px);
+}
+.dashboard > .profileLibrary .profileCard.picked {
+  background: var(--nest-glass);
+  box-shadow: inset 4px 0 0 var(--accent),
+    0 0 0 1px var(--accent), var(--nest-glow);
+}
+.dashboard > .profileLibrary .profileCard.running {
+  background: var(--nest-glass);
+  box-shadow: inset 4px 0 0 var(--amber), 0 0 0 1px var(--amber);
+}
+.profileMode, .cardStatus {
+  font-family: var(--sans); font-size: 10.5px; font-weight: 800;
+  letter-spacing: .12em;
+}
+.profileMode { color: var(--teal) !important; }
+.cardStatus { color: var(--muted) !important; }
+.cardStatus[data-state="selected"], .cardStatus[data-state="connected"] { color: var(--accent) !important; }
+.cardStatus[data-state="connecting"], .cardStatus[data-state="verifying"],
+.cardStatus[data-state="reconnecting"], .cardStatus[data-state="degraded"] { color: var(--amber) !important; }
+.cardStatus[data-state="error"] { color: var(--danger) !important; }
+.profilePick {
+  font-family: var(--sans); font-size: 16.5px; font-weight: 800;
+  letter-spacing: -.01em;
+}
+.profileCardTitle > p { font-size: 11.5px !important; padding: 4px 10px; }
+.badgeChip {
+  font-family: var(--sans); font-size: 11.5px; font-weight: 650;
+  padding: 4px 10px; background: var(--nest-glass);
+}
+.cardMeta { font-family: var(--sans); }
+.cardMeta > span { font-size: 10px; font-weight: 800; letter-spacing: .1em; }
+.cardMeta strong { font-size: 12px; letter-spacing: 0; }
+.profileCardActions { margin-top: 13px; gap: 7px; }
+.profileCardActions button {
+  width: 40px; height: 40px; min-width: 40px; border-radius: 13px;
+  background: var(--nest-glass);
+}
+.profileCardActions button.runProfile {
+  height: 42px; min-height: 42px;
+  min-width: 98px; padding: 0 18px; font-size: 13px; font-weight: 800;
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+  color: var(--accentInk);
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.profileCardActions button.runProfile.isRunning {
+  background: var(--nest-glass); color: var(--danger);
+  border: 1.5px solid var(--danger); box-shadow: none;
+}
+.emptyProfiles {
+  border-radius: 20px; background: var(--nest-glass-soft); padding: 38px 22px;
+}
+.emptyProfiles strong { font-size: 16px; font-weight: 800; }
+.emptyActions button { border-radius: 14px; font-weight: 800; }
+.operationFeedback {
+  font-family: var(--sans); border-radius: 14px; font-size: 13px;
+  background: var(--nest-glass-soft);
+}
+
+/* ---------- dropdowns: sans UI, rounded, glass, in front ---------- */
+#profileActionsMenu, .profileActionsMenu {
+  background: var(--nest-glass);
+  border-radius: 18px;
+  box-shadow: var(--nest-shadow);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  font-family: var(--sans); padding: 9px;
+}
+.profileActionItem {
+  font-family: var(--sans); font-size: 13.5px; font-weight: 650;
+  border-radius: 12px; padding: 10px 12px;
+}
+.profileActionItem small { font-family: var(--sans); font-size: 11.5px; }
+.profileDropZone {
+  font-family: var(--sans); border-radius: 14px;
+  background: var(--nest-glass-soft) !important;
+}
+.customSelect { font-family: var(--sans); }
+.selectTrigger {
+  font-family: var(--sans); font-size: 13px; font-weight: 600;
+  background: var(--nest-glass-soft); border-radius: 13px; padding: 10px 13px;
+}
+.selectValue { font-family: var(--sans); }
+.selectChevron { font-family: var(--sans); color: var(--accent); }
+.selectMenu {
+  background: var(--nest-glass); border-radius: 16px; padding: 6px;
+  box-shadow: var(--nest-shadow); font-family: var(--sans);
+  backdrop-filter: blur(20px) saturate(1.4);
+  -webkit-backdrop-filter: blur(20px) saturate(1.4);
+}
+.selectOption {
+  font-family: var(--sans); font-size: 13px; font-weight: 550;
+  border-radius: 10px; padding: 10px 12px;
+}
+select {
+  font-family: var(--sans); font-size: 13px;
+  background: var(--nest-glass-soft); border-radius: 13px; padding: 10px 13px;
+}
+
+/* ---------- forms & dialogs: glass sheets, sans labels ---------- */
+dialog {
+  background: var(--nest-glass);
+  box-shadow: var(--nest-shadow);
+  font-family: var(--sans);
+  backdrop-filter: blur(22px) saturate(1.45);
+  -webkit-backdrop-filter: blur(22px) saturate(1.45);
+}
+@media (min-width: 641px) {
+  dialog:not(#connectionLogDialog) { border-radius: 24px; }
+  dialog#connectionLogDialog { border-radius: 24px; }
+  dialog#connectionLogDialog.isFullScreen { border-radius: 0; }
+  .editorBar { border-radius: 24px 24px 0 0; }
+}
+dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 55%, #02060cd9);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.editorBar { background: var(--nest-glass); padding: 16px 22px; }
+.editorBar h2 { font-size: 19px; font-weight: 800; }
+form label, .editorBody > label, .clarityEditor form label,
+.clarityEditor .editorBody > label {
+  font-family: var(--sans); font-size: 12.5px; font-weight: 700;
+  color: var(--muted);
+}
+input, textarea {
+  font-family: var(--sans); font-size: 13.5px;
+  background: var(--nest-glass-soft); border-radius: 13px; padding: 11px 13px;
+}
+input:focus, textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+/* Data fields stay mono: share codes/links and log text. */
+#shareCode, #sharedInput, .shareCodePanel textarea,
+.savedLogsBody pre, .activityPanel pre {
+  font-family: var(--mono);
+}
+.choice { background: var(--nest-glass-soft); border-radius: 16px; padding: 14px 16px; }
+.choice strong { font-size: 13.5px; font-weight: 750; }
+.choice span { font-size: 12px; line-height: 1.55; }
+/* Editor Favorite: compact toggle row, not a tall box. */
+label.choice:has(#profileFavorite) {
+  display: flex; align-items: center; gap: 10px;
+  min-height: 46px; padding: 10px 16px; align-self: end;
+  margin-top: 0; cursor: pointer; font-weight: 750; color: var(--ink);
+}
+label.choice:has(#profileFavorite) input {
+  width: 19px; height: 19px; margin: 0; flex: none; accent-color: var(--amber);
+}
+label.choice:has(#profileFavorite):has(input:checked) {
+  border-color: color-mix(in srgb, var(--amber) 65%, var(--line));
+  color: var(--amber);
+}
+.clarityEditor, html[data-theme="dark"] .clarityEditor {
+  --cl-bg: var(--surface); --cl-panel: var(--soft); --cl-field: var(--soft);
+  --cl-ink: var(--ink); --cl-muted: var(--muted); --cl-line: var(--line);
+  --cl-accent: var(--accent); --cl-accent-soft: var(--soft);
+  font-family: var(--sans);
+}
+.clarityIntro h2, .clarityEditor h2 { font-weight: 800; letter-spacing: -.015em; }
+.sectiontitle h2 { font-size: 15px; font-weight: 800; }
+.editorStickyActions, .clarityStickyActions {
+  background: var(--nest-glass);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+}
+.editorStickyActions button, .clarityStickyActions button { border-radius: 14px; }
+.clarityEditor .clarityStickyActions #saveProfile, #saveProfile {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+  color: var(--accentInk); font-weight: 800; box-shadow: var(--nest-glow);
+}
+.shareFormats button {
+  font-family: var(--sans); font-weight: 700; border-radius: 16px;
+  background: var(--nest-glass-soft);
+}
+pre, .releaseNotes { border-radius: 16px; }
+.notice { font-size: 13px; line-height: 1.6; }
+.credentialWarning, .trustWarning { border-radius: 14px; background: var(--nest-glass-soft); }
+.passwordToggle { border-radius: 13px; font-weight: 700; }
+.shortcutList { font-size: 13.5px; }
+.shortcutList kbd { color: var(--teal); border-radius: 7px; }
+.bulkReport { border-radius: 14px; background: var(--nest-glass-soft); }
+.settingsBody label { font-size: 13px; }
+.clarityProtocol label, .clarityForm > label { font-size: 12.5px !important; }
+
+/* ---------- activity log ---------- */
+.activityPanel { font-family: var(--sans); }
+.activityPanel pre {
+  font-size: 11.5px; line-height: 1.75; border-radius: 16px;
+}
+html[data-theme="dark"] pre, html[data-theme="dark"] .activityPanel pre {
+  background: #050b14;
+}
+.logFilters button {
+  font-family: var(--sans); font-size: 11px; font-weight: 800;
+  letter-spacing: .07em; padding: 7px 14px; background: var(--nest-glass-soft);
+}
+.logFilters button.selected {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+  color: var(--accentInk);
+}
+.liveTag { color: var(--accent); font-weight: 800; }
+.connectionLogState { font-family: var(--mono); font-weight: 700; }
+
+/* ---------- status bar: mono data, glass pill ---------- */
+.consoleStatusBar {
+  background: var(--nest-glass); border-radius: 14px; padding: 8px 14px;
+  box-shadow: var(--nest-shadow);
+  backdrop-filter: blur(18px) saturate(1.4);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4);
+  font-size: 11.5px;
+}
+.consoleStatusBar .sbSession {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+  border-radius: 8px; padding: 3px 10px;
+}
+.consoleStatusBar .sbHint b { color: var(--teal); }
+
+/* ---------- toasts: sans, glass, mint/red/amber ---------- */
+.consoleToast {
+  font-family: var(--sans); font-size: 13px; font-weight: 600;
+  border-radius: 16px; background: var(--nest-glass);
+  box-shadow: var(--nest-shadow); padding: 12px 13px 12px 15px;
+  backdrop-filter: blur(20px) saturate(1.45);
+  -webkit-backdrop-filter: blur(20px) saturate(1.45);
+}
+.consoleToast .toastIcon { width: 24px; height: 24px; font-size: 12.5px; }
+.consoleToast.toast-success {
+  border-color: color-mix(in srgb, var(--accent) 70%, var(--line));
+}
+.consoleToast.toast-success .toastIcon {
+  background: linear-gradient(140deg, var(--accent),
+    color-mix(in srgb, var(--accent) 62%, var(--teal)));
+}
+.consoleToast.toast-error {
+  border-color: color-mix(in srgb, var(--danger) 70%, var(--line));
+}
+
+/* ---------- large screens: centred measure, 2-col library ---------- */
+@media (min-width: 1600px) {
+  main#overview { max-width: 1560px; margin: 0 auto; width: 100%; }
+  .profileCards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ---------- responsive refinements (console breakpoints kept) ---------- */
+@media (max-width: 1100px) {
+  .dashboard > .profileLibrary, .dashboard > .connectionSummary,
+  .networkPanel { padding: 19px; }
+}
+@media (max-width: 1100px) {
+  .consoleStatusBar .sbHint { display: none; }
+}
+@media (max-width: 900px) {
+  /* Tablet stacks: hero, activity, then library (orbit's #dashboard
+     two-column grid otherwise wins over console's breakpoint). */
+  #dashboard { grid-template-columns: minmax(0, 1fr); }
+  .dashboard > .connectionSummary, .dashboard > .profileLibrary,
+  .dashboard > .networkPanel { grid-column: auto; grid-row: auto; }
+  .profileSearch { flex: 1 1 200px; }
+  #measureAllLatency { margin-left: 0; }
+  .consoleStatusBar #sbClock { display: none; }
+}
+@media (max-width: 700px) {
+  .dashboard > .profileLibrary, .dashboard > .connectionSummary,
+  .networkPanel { padding: 17px; border-radius: 20px; }
+  .profileCardActions button { width: 42px; height: 42px; min-width: 42px; }
+  .profileCardActions button.runProfile { min-width: 104px; }
+  .filters { width: 100%; }
+  .filters button { flex: 1 1 auto; min-height: 42px; }
+  .librarySelect { flex: 1 1 130px; }
+  .librarySelect .customSelect { flex: 1; min-width: 0; }
+  #measureAllLatency { flex: 1 1 100%; min-height: 44px; }
+  .connectionSummary > h2#status { font-size: 27px; }
+}
+@media (max-width: 640px) {
+  /* Bottom-sheet dialogs stay square-cornered full-screen sheets. */
+  dialog, dialog#connectionView, dialog#logsDialog, dialog#shareDialog,
+  dialog#profileDeleteDialog, dialog#legacyDeleteDialog,
+  dialog.clarityEditor {
+    border-radius: 0;
+  }
+  .editorBar { border-radius: 0; padding: 14px 18px; }
+  .consoleToasts { left: 16px; right: 16px; transform: none; width: auto; }
+  .consoleToast { width: 100%; }
+}
+@media (max-width: 430px) {
+  .consoleStatusBar { left: 8px; right: 8px; bottom: 8px; padding: 7px 10px; }
+  .profileCardActions button.runProfile { min-width: 92px; }
+  .intro h1 { font-size: 27px; }
+}
+@media (max-height: 620px) and (min-width: 641px) {
+  dialog { max-height: calc(100dvh - 64px); }
+  .consoleStatusBar { padding: 6px 12px; }
+  body { padding-bottom: 42px; }
+}
+
+/* ---------- v8.3.1: centred connection log + footer clear of rail ----------
+   Root cause of the offset log: #connectionLogDialog lived inside the
+   glass .networkPanel; backdrop-filter makes an ancestor the containing
+   block for position:fixed descendants, so inset:0/100vw resolved
+   against the panel, not the viewport. The dialog now sits at body
+   level in index.html like every other dialog. Layer scale becomes:
+   status bar 90 < dropdowns 200-220 < log 950 < modal dialogs 1000
+   < toasts 1100 (log above the status bar, below real modals; modal
+   yield in state.js is unchanged). */
+dialog#connectionLogDialog {
+  z-index: 950;
+  position: fixed; inset: 0; margin: auto;
+  width: min(1080px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  height: min(720px, calc(100dvh - 128px));
+  max-height: calc(100dvh - 128px);
+  border-radius: 24px; overflow: hidden; padding: 0;
+}
+dialog#connectionLogDialog.isFullScreen {
+  width: min(1080px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  height: min(720px, calc(100dvh - 128px));
+  max-height: calc(100dvh - 128px);
+  inset: 0; margin: auto; border-radius: 24px;
+}
+dialog#connectionLogDialog[open] { display: flex; flex-direction: column; }
+dialog#connectionLogDialog .activityPanel {
+  display: flex; flex-direction: column; gap: 12px;
+  width: 100%; height: 100%; min-height: 0;
+  padding: 22px 24px 18px; box-sizing: border-box;
+}
+dialog#connectionLogDialog .activityHead {
+  position: sticky; top: 0; flex: none;
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap; margin: 0;
+}
+dialog#connectionLogDialog .activityHead h2 { font-size: 19px; font-weight: 800; }
+dialog#connectionLogDialog #activityActions {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+dialog#connectionLogDialog .logFilters { flex: none; margin: 0; }
+dialog#connectionLogDialog .activityPanel pre {
+  flex: 1; min-height: 0; overflow: auto; margin: 0;
+}
+dialog#connectionLogDialog .follow { flex: none; margin: 0; }
+/* Compact (minimized / connecting): anchored bottom-right, above the
+   status bar, clear of the rail. */
+dialog#connectionLogDialog:not(.isFullScreen) {
+  inset: auto 16px 64px auto; margin: 0;
+  width: min(560px, calc(100vw - 32px));
+  height: min(480px, calc(100dvh - 96px));
+  max-height: calc(100dvh - 96px);
+}
+/* Status bar: inset within the content area, never over the rail. */
+.consoleStatusBar { left: 74px; right: 10px; }
+body:has(.appShell.sidebarExpanded) .consoleStatusBar { left: 242px; }
+@media (max-width: 600px) {
+  .consoleStatusBar,
+  body:has(.appShell.sidebarExpanded) .consoleStatusBar { left: 10px; right: 10px; }
+}
+.consoleToasts { bottom: 68px; }
+/* Card actions: one row at desktop card width. */
+.profileCardActions { flex-wrap: nowrap; gap: 6px; }
+.profileCardActions button { width: 38px; height: 40px; min-width: 38px; flex: none; }
+.profileCardActions button.runProfile {
+  flex: 1 1 auto; width: auto; min-width: 84px; padding: 0 12px;
+}
+.profileCardActions .danger { margin-left: 0; }
+@media (max-width: 700px) {
+  .profileCardActions { flex-wrap: wrap; }
+  .profileCardActions button { width: 42px; min-width: 42px; }
+}
+/* Trust badge: clean wrap, no mid-word split. */
+.badgeChip[data-kind="trust"] {
+  white-space: normal; overflow-wrap: break-word; word-break: normal;
+  line-height: 1.45; text-align: left; border-radius: 14px;
+}
+/* Orb/power button stays inside the panel edge. */
+.connectionSummary .reactor { right: 24px; }
+.connectionSummary .reactor::before { inset: -8px; }
+/* Stray admin notice -> proper notice chip. */
+#pageError:not(:empty) {
+  display: block; margin: 12px 0 4px; padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--amber) 55%, var(--line));
+  border-radius: 14px; line-height: 1.55;
+  background: color-mix(in srgb, var(--amber) 10%, var(--surface));
+  color: var(--amber);
+}
+@media (max-width: 640px) {
+  dialog#connectionLogDialog,
+  dialog#connectionLogDialog.isFullScreen,
+  dialog#connectionLogDialog:not(.isFullScreen) {
+    inset: 0 0 56px 0; margin: 0;
+    width: 100vw; max-width: 100vw;
+    height: calc(100dvh - 56px); max-height: calc(100dvh - 56px);
+    border-radius: 0 0 20px 20px;
+  }
+  dialog#connectionLogDialog .activityPanel {
+    padding: 16px 14px calc(14px + env(safe-area-inset-bottom));
+  }
+}
+
+/* ---------- v8.3.2: server/profile card layout ----------
+   Root cause of the squeezed card: legacy orbit/style CSS made
+   .profileCard a grid (minmax(0,1fr) auto / three columns) whose
+   children are title, badges, meta, actions. The badge column sized
+   to its widest chip and the actions column to seven buttons, so the
+   title column collapsed and the profile name broke character per
+   line (overflow-wrap:anywhere). Cards are now a single flex column:
+   every section gets the full card width, and the library grid never
+   creates a card narrower than a readable 320px. */
+.profileCards {
+  grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr));
+  align-items: stretch;
+}
+.dashboard > .profileLibrary .profileCard,
+.profileCard {
+  display: flex; flex-direction: column; align-items: stretch;
+  height: 100%; min-width: 0; box-sizing: border-box;
+  container-type: inline-size;
+}
+.profileCard > * { min-width: 0; max-width: 100%; }
+.profileCardTitle { min-width: 0; }
+.cardTop {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; flex-wrap: nowrap; min-width: 0;
+}
+.profileMode {
+  display: inline-flex; align-items: center; gap: 6px;
+  white-space: nowrap; flex: none; min-width: 0;
+}
+.profileMode span { white-space: nowrap; }
+.cardStatus { white-space: nowrap; flex: none; }
+.profileCardTitle h3 { margin: 6px 0 0; min-width: 0; }
+.profilePick {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  width: 100%; max-width: 100%; min-width: 0; overflow: hidden;
+  overflow-wrap: normal; word-break: normal; text-overflow: ellipsis;
+  background: transparent; border: 0; cursor: pointer;
+}
+.profileCardTitle > p {
+  display: block; width: fit-content; max-width: 100%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  overflow-wrap: normal; word-break: normal; box-sizing: border-box;
+}
+.profileBadges {
+  display: flex; flex-wrap: wrap; gap: 6px; min-width: 0;
+}
+.badgeChip {
+  max-width: 100%; box-sizing: border-box;
+  overflow-wrap: break-word; word-break: normal;
+}
+.badgeChip[data-kind="trust"] { flex: 1 1 100%; }
+.cardMeta { min-width: 0; }
+.cardMeta > span { min-width: 0; }
+.cardMeta strong {
+  display: block; max-width: 100%; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal;
+}
+.profileCardActions {
+  display: flex; flex-wrap: nowrap; align-items: center; gap: 6px;
+  margin-top: auto; padding-top: 13px; min-width: 0;
+}
+.profileCardActions button { flex: none; }
+.profileCardActions button.runProfile {
+  flex: 1 1 auto; min-width: 64px; white-space: nowrap;
+}
+.connectionFailure { overflow-wrap: break-word; word-break: normal; }
+/* Narrow cards: shrink icon buttons so Run + icons stay one row;
+   only truly tiny cards wrap. */
+@container (max-width: 350px) {
+  .profileCardActions button { width: 34px; min-width: 34px; height: 38px; }
+  .profileCardActions button.runProfile { width: auto; min-width: 60px; padding: 0 10px; }
+}
+@container (max-width: 305px) {
+  .profileCardActions { flex-wrap: wrap; }
+  .profileCardActions button.runProfile { flex: 1 1 100%; }
+}
+@media (max-width: 700px) {
+  .profileCardActions { flex-wrap: nowrap; }
+  .profileCardActions button { width: 38px; min-width: 38px; height: 42px; }
+}
+@media (max-width: 380px) {
+  .profileCardActions { flex-wrap: wrap; }
+  .profileCardActions button { width: 38px; min-width: 38px; height: 42px; }
+  .profileCardActions button.runProfile { flex: 1 1 100%; width: auto; }
+}
+/* Same char-per-line audit: selected profile, metrics, share formats. */
+.selectedConnection > div, .selectedConnection { min-width: 0; }
+.selectedConnection strong, .selectedConnection small {
+  display: block; max-width: 100%; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; overflow-wrap: normal;
+}
+.connectionMetrics dd, .qualityMetrics dd {
+  overflow-wrap: normal; word-break: normal; min-width: 0;
+}
+.shareFormats button { min-width: 0; overflow-wrap: break-word; word-break: normal; }

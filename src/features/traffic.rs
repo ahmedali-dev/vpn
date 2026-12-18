@@ -33,6 +33,27 @@ impl Failure {
             None
         }
     }
+    /// Heuristic: does this core log line indicate the server rejected the
+    /// credentials (wrong UUID/password)? Xray has no explicit client-side
+    /// auth error — a wrong UUID surfaces as repeated outbound failures —
+    /// so only specific rejection phrases count, and the caller requires
+    /// several signals before treating it as permanent. Generic EOF/reset
+    /// lines deliberately do not match: they also occur on network loss.
+    pub fn auth_rejection(line: &str) -> bool {
+        let lower = line.to_ascii_lowercase();
+        [
+            "invalid user",
+            "user id not found",
+            "invalid uuid",
+            "authentication failed",
+            "failed to authenticate",
+            "invalid password",
+            "password authentication failed",
+            "unknown user",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    }
     pub fn upstream(self) -> bool {
         matches!(self, Self::WebSocket | Self::Reset | Self::Timeout)
     }
@@ -122,5 +143,22 @@ mod tests {
             Some(Failure::WebSocket)
         );
         assert_eq!(Failure::classify("websocket: creating connection"), None);
+    }
+}
+
+#[cfg(test)]
+mod auth_heuristic_tests {
+    use super::Failure;
+    #[test]
+    fn auth_rejection_matches_only_specific_phrases() {
+        assert!(Failure::auth_rejection(
+            "proxy/vless/inbound: invalid request user id: invalid user"
+        ));
+        assert!(Failure::auth_rejection("Authentication failed for user"));
+        assert!(!Failure::auth_rejection(
+            "connection ends > proxy/vless/outbound: failed to process outbound traffic > EOF"
+        ));
+        assert!(!Failure::auth_rejection("connection reset by peer"));
+        assert!(!Failure::auth_rejection("websocket: close 1006"));
     }
 }

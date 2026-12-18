@@ -31,18 +31,21 @@ async function poll() {
       "reconnecting",
       "stopping",
     ].includes(s.state);
-    $("badge").textContent = s.state[0].toUpperCase() + s.state.slice(1);
+    $("badge").textContent =
+      s.state === "connected" && s.connection?.server
+        ? "Connected · " + s.connection.server
+        : s.state[0].toUpperCase() + s.state.slice(1);
     $("badge").classList.toggle("active", s.state === "connected");
     $("indicator").classList.toggle("active", s.state === "connected");
     $("status").textContent = {
-      degraded: "Internet connectivity needs attention.",
-      connected: "Connection verified.",
-      connecting: "Establishing your connection…",
-      verifying: "Verifying internet and VPN routing…",
-      reconnecting: "Reconnecting to the server…",
-      stopping: "Closing your connection…",
-      error: "Connection needs attention.",
-      disconnected: "Ready when you are.",
+      degraded: "Needs Attention",
+      connected: "Tunnel Active",
+      connecting: "Connecting",
+      verifying: "Verifying",
+      reconnecting: "Reconnecting",
+      stopping: "Disconnecting",
+      error: "Connection Failed",
+      disconnected: "Disconnected",
     }[s.state];
     $("statusHint").textContent =
       s.health?.state === "degraded"
@@ -55,8 +58,10 @@ async function poll() {
               s.connection.sni +
               ". Disconnect and reconnect to apply profile changes."
             : "Check the activity log for upstream connectivity."
-          : "Import a profile or configure SSH to begin.";
-    $("summaryState").textContent = $("badge").textContent;
+          : savedProfiles.length
+            ? "Select a profile, then connect. Full-device VPN is optional."
+            : "Import a profile or configure SSH to begin.";
+    $("summaryState").textContent = s.state === "disconnected" ? "READY" : s.state.toUpperCase();
     $("summaryDisconnect").hidden = !active;
     $("runProfileDiagnostics").hidden = active;
     const selected = savedProfiles.find((p) => p.id === activeProfileId);
@@ -98,15 +103,72 @@ async function poll() {
     if (s.logs !== lastLogs) {
       if (s.logs.length < lastLogs.length) clearOffset = 0;
       lastLogs = s.logs;
-      $("logs").textContent =
-        s.logs.slice(clearOffset) || "Waiting for core output…";
+      if (typeof renderLogs === "function") renderLogs();
+      else
+        $("logs").textContent =
+          s.logs.slice(clearOffset) || "Waiting for core output…";
       if ($("followLogs").checked) $("logs").scrollTop = $("logs").scrollHeight;
     }
     updateDashboard();
+    trackConnectionOutcome(s);
   } catch (e) {
     $("badge").textContent = "Control service unavailable";
     $("error").textContent = e.message;
     $("quickConnect").disabled = true;
     $("quickPower").disabled = true;
+  }
+}
+
+/* ---------- Phase 6/9: outcome recording + opt-in group failover ---------- */
+let lastOutcomeState = "";
+let failoverCooldownUntil = 0;
+let failoverInFlight = false;
+function trackConnectionOutcome(s) {
+  const prev = lastOutcomeState;
+  lastOutcomeState = s.state;
+  if (!activeProfileId) return;
+  if (s.state === "connected" && prev !== "connected" && prev !== "") {
+    api("profiles/record-result", { id: activeProfileId, success: true }).catch(() => {});
+  }
+  if (s.state === "error" && prev !== "error") {
+    api("profiles/record-result", { id: activeProfileId, success: false }).catch(() => {});
+  }
+  maybeFailover(s);
+}
+async function maybeFailover(s) {
+  // Opt-in only. Advance within the active profile's group after repeated
+  // retryable failures; NEVER hop on authentication/identity/configuration
+  // permanent failures. TUN stays held fail-closed by the backend during
+  // stop/start; cooldown prevents flapping.
+  try {
+    if (typeof uiPrefs === "undefined" || uiPrefs.failoverEnabled !== true) return;
+    if (failoverInFlight || Date.now() < failoverCooldownUntil) return;
+    if (!["reconnecting", "error"].includes(s.state)) return;
+    const category = s.recovery?.lastFailure?.category || "";
+    if (["authentication", "identity", "configuration"].includes(category)) return;
+    const attempts = Number(s.recovery?.attempt || 0);
+    if (s.state === "reconnecting" && attempts < 3) return;
+    const active = savedProfiles.find((p) => p.id === activeProfileId);
+    if (!active?.group) return;
+    const members = savedProfiles
+      .filter((p) => p.group === active.group && !p.locked && !p.needsCredentials)
+      .sort((a, b) => (a.lastLatencyMs ?? 1e9) - (b.lastLatencyMs ?? 1e9));
+    if (members.length < 2) return;
+    const idx = members.findIndex((p) => p.id === active.id);
+    const next = members[(idx + 1) % members.length];
+    if (!next || next.id === active.id) return;
+    failoverInFlight = true;
+    failoverCooldownUntil = Date.now() + 120000;
+    showOperationMessage(
+      `Failover: “${active.name}” keeps failing — switching to “${next.name}” in group “${active.group}”.`,
+      "error",
+    );
+    api("profiles/record-result", { id: active.id, success: false }).catch(() => {});
+    await stopConnection();
+    await runProfile(next);
+  } catch {
+    // Failover is best-effort; the backend slow-retry remains the backstop.
+  } finally {
+    failoverInFlight = false;
   }
 }

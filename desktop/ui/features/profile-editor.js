@@ -12,6 +12,7 @@ function setMode() {
     const selected = tab.dataset.editorMode === (ssh ? "ssh" : "xray");
     tab.classList.toggle("selected", selected);
     tab.setAttribute("aria-selected", String(selected));
+    tab.tabIndex = selected ? 0 : -1;
   }
   $("editorModeBadge").textContent = ssh ? "SSH / TLS" : "V2Ray";
   $("editorTitle").textContent = `${currentProfileId ? "Edit" : "Add"} ${ssh ? "SSH / TLS" : "V2Ray"} profile`;
@@ -22,6 +23,19 @@ for (const tab of document.querySelectorAll("[data-editor-mode]")) {
   tab.addEventListener("click", () => {
     $("mode").value = tab.dataset.editorMode;
     $("mode").dispatchEvent(new Event("change"));
+  });
+  tab.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const tabs = [...document.querySelectorAll("[data-editor-mode]")];
+    const index = tabs.indexOf(tab);
+    const next = event.key === "Home" ? tabs[0]
+      : event.key === "End" ? tabs[tabs.length - 1]
+      : tabs[(index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+    if (!next) return;
+    $("mode").value = next.dataset.editorMode;
+    $("mode").dispatchEvent(new Event("change"));
+    next.focus();
   });
 }
 $("pinMode").onchange = () => {
@@ -65,6 +79,12 @@ async function readProfile() {
           " (" +
           p.SNISource +
           ")");
+    showTrustWarnings("editorTrustWarning", p);
+    const fragmentName = linkFragmentName(link);
+    if (fragmentName && !$("profileName").value.trim()) {
+      $("profileName").value = fragmentName;
+      $("profile").textContent += " · Name from link: " + fragmentName;
+    }
     if (!sniOverride) $("sni").value = imported;
     importedSni = imported;
     $("sni").placeholder = imported
@@ -94,6 +114,10 @@ async function readProfile() {
     $("xhttpMode").value = p.XHTTPMode || "auto";
     $("xhttpExtra").value = p.XHTTPExtra ? JSON.stringify(p.XHTTPExtra) : "";
     $("realitySpiderX").value = p.RealitySpiderX || "/";
+    if ($("realityPublicKey"))
+      $("realityPublicKey").value = p.RealityPublicKey || "";
+    if ($("realityShortId")) $("realityShortId").value = p.RealityShortId || "";
+    if ($("realityFlow")) $("realityFlow").value = p.Flow || "";
     refreshTransportFields(p.Network, p.Security);
     refreshDropdowns();
     $("error").textContent = "";
@@ -211,15 +235,31 @@ function showEditor() {
   $("profilesNav").classList.remove("selected");
   $("newProfileNav").classList.add("selected");
   refreshDropdowns();
-  if (!$("connectionView").open) $("connectionView").showModal();
+  updateCredentialWarning();
+  const wasOpen = $("connectionView").open;
+  if (!wasOpen) {
+    openDialog($("connectionView"),
+      isSshProfile ? ($("host").value ? "profileName" : "host") : ($("link").value ? "profileName" : "link"));
+  }
+  captureEditorBaseline();
 }
 function newProfile(mode = "xray") {
+  if ($("connectionView").open && !confirmDiscardEditor()) return;
   $("tunAddress4").value = "172.30.111.1/30";
   $("tunAddress6").value = "fdfe:dcba:9876::1/126";
   $("tunStack").value = "auto";
   $("tunMTU").value = "1500";
   $("sshPoolSize").value = "2";
   $("tunDnsServer").value = "1.1.1.1";
+  if ($("tunDnsServer2")) $("tunDnsServer2").value = "";
+  if ($("blockDoh")) $("blockDoh").checked = false;
+  if ($("preTunKillSwitch")) $("preTunKillSwitch").checked = false;
+  if ($("healthProbeBudget")) $("healthProbeBudget").value = "5";
+  if ($("profileGroup")) $("profileGroup").value = "";
+  if ($("profileFavorite")) $("profileFavorite").checked = false;
+  if ($("sshKeyFile")) $("sshKeyFile").value = "";
+  if ($("sshKeyPassphrase")) $("sshKeyPassphrase").value = "";
+  if ($("sshLegacyAlgorithms")) $("sshLegacyAlgorithms").checked = true;
   $("xrayLogLevel").value = "info";
   $("verifiedObservedKey").checked = false;
   importGeneration++;
@@ -233,6 +273,11 @@ function newProfile(mode = "xray") {
   clearTimeout(importTimer);
   currentProfileId = 0;
   $("connection").reset();
+  // Trust promise: a new profile always starts with verified TLS.
+  // form.reset() restores the HTML default; set it explicitly so a
+  // previous profile's Compatibility choice can never leak across.
+  $("pinMode").value = "auto";
+  $("sshPinMode").value = "auto";
   $("mode").value = mode;
   $("blockQuic").checked = false;
   $("healthTimeout").value = "20";
@@ -247,8 +292,176 @@ function newProfile(mode = "xray") {
   vmessDirty = false;
   $("vmessFields").hidden = true;
   $("error").textContent = "";
+  if ($("sessionOnly")) $("sessionOnly").checked = false;
+  showTrustWarnings("editorTrustWarning", null);
+  clearEditorValidation();
   setMode();
   $("pinMode").dispatchEvent(new Event("change"));
   $("sshPinMode").dispatchEvent(new Event("change"));
   showEditor();
 }
+
+/* ---------- editor validation, dirty guard, session-only copy ---------- */
+function linkFragmentName(link) {
+  const text = String(link || "").trim();
+  const hash = text.indexOf("#");
+  if (hash < 0 || hash === text.length - 1) return "";
+  try { return decodeURIComponent(text.slice(hash + 1)).trim().slice(0, 80); }
+  catch { return text.slice(hash + 1).trim().slice(0, 80); }
+}
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function validateEditorValues(values) {
+  const errors = {};
+  const port = (value) => {
+    const n = Number(value);
+    return Number.isInteger(n) && n >= 1 && n <= 65535;
+  };
+  if (String(values.profileName || "").trim().length > 80)
+    errors.profileName = "Profile name must be 80 characters or fewer.";
+  if (values.mode === "ssh") {
+    if (!String(values.host || "").trim())
+      errors.host = "Server host is required.";
+    if (!port(values.sshPort))
+      errors.sshPort = "SSH port must be a whole number between 1 and 65535.";
+    if (values.username !== undefined && !String(values.username || "").trim())
+      errors.username = "SSH username is required.";
+    // Key-only SSH is valid: a password is required only without a key file.
+    if (values.password !== undefined &&
+        !String(values.password || "") &&
+        !String(values.sshKeyFile || "").trim())
+      errors.password = "Enter a password or an SSH key file.";
+  } else {
+    const link = String(values.link || "").trim();
+    if (!link) errors.link = "Paste a vmess://, vless://, trojan:// or ss:// link.";
+    else if (!/^(vmess|vless|trojan|ss):\/\//i.test(link))
+      errors.link = "Link must start with vmess://, vless://, trojan:// or ss://.";
+    if (values.vmessVisible) {
+      if (!String(values.vmessAddress || "").trim())
+        errors.vmessAddress = "VMess address is required.";
+      if (!port(values.vmessPort))
+        errors.vmessPort = "VMess port must be a whole number between 1 and 65535.";
+      if (!UUID_PATTERN.test(String(values.vmessUUID || "").trim()))
+        errors.vmessUUID = "User ID must be a UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).";
+    }
+  }
+  if (values.socks !== undefined && values.socks !== "" && !port(values.socks))
+    errors.socks = "SOCKS port must be between 1 and 65535.";
+  const pac = Number(values.pac);
+  if (values.pac !== undefined && values.pac !== "" &&
+      !(Number.isInteger(pac) && pac >= 0 && pac <= 65535))
+    errors.pac = "PAC port must be between 0 and 65535.";
+  return errors;
+}
+function fieldErrorElement(id) {
+  let el = document.getElementById?.("error-" + id);
+  if (!el && document.createElement) {
+    el = document.createElement("p");
+    el.id = "error-" + id;
+    el.className = "fieldError";
+    const input = $(id);
+    input?.parentElement?.append?.(el);
+    if (input?.setAttribute) input.setAttribute("aria-describedby", el.id);
+  }
+  return el;
+}
+function clearEditorValidation() {
+  for (const id of ["profileName", "host", "sshPort", "username", "password", "link", "vmessAddress",
+                    "vmessPort", "vmessUUID", "socks", "pac"]) {
+    const input = document.getElementById?.(id);
+    input?.removeAttribute?.("aria-invalid");
+    const el = document.getElementById?.("error-" + id);
+    if (el) { el.textContent = ""; el.hidden = true; }
+  }
+}
+function validateEditor() {
+  const errors = validateEditorValues({
+    mode: $("mode").value,
+    profileName: $("profileName").value,
+    host: $("host").value, sshPort: $("sshPort").value,
+    username: $("username")?.value, password: $("password")?.value,
+    sshKeyFile: $("sshKeyFile")?.value,
+    link: $("link").value,
+    vmessVisible: !$("vmessFields").hidden,
+    vmessAddress: $("vmessAddress").value, vmessPort: $("vmessPort").value,
+    vmessUUID: $("vmessUUID").value,
+    socks: $("socks").value, pac: $("pac").value,
+  });
+  clearEditorValidation();
+  const ids = Object.keys(errors);
+  for (const id of ids) {
+    $(id)?.setAttribute?.("aria-invalid", "true");
+    const el = fieldErrorElement(id);
+    if (el) { el.textContent = errors[id]; el.hidden = false; }
+  }
+  if (ids.length) {
+    $("error").textContent = "Fix the highlighted fields: " + errors[ids[0]];
+    $(ids[0])?.focus?.({ preventScroll: true });
+  }
+  return errors;
+}
+let editorBaseline = null;
+let editorUserEdited = false;
+function editorSnapshot() {
+  const form = document.getElementById?.("connection");
+  const fields = form?.querySelectorAll?.("input, textarea, select") || [];
+  const values = {};
+  fields.forEach?.((field) => {
+    if (!field.id) return;
+    values[field.id] = field.type === "checkbox" ? !!field.checked : field.value;
+  });
+  // Fallback for fixtures without a real form tree.
+  if (!Object.keys(values).length)
+    for (const id of ["profileName", "mode", "host", "sshPort", "username",
+                      "password", "link", "sessionOnly"])
+      if (document.getElementById?.(id))
+        values[id] = $(id).type === "checkbox" ? !!$(id).checked : $(id).value;
+  return JSON.stringify(values);
+}
+function updateEditorDirtyIndicator() {
+  const dot = document.getElementById?.("editorDirty");
+  if (dot) dot.hidden = !isEditorDirty();
+}
+function captureEditorBaseline() {
+  editorBaseline = editorSnapshot();
+  editorUserEdited = false;
+  updateEditorDirtyIndicator();
+}
+function isEditorDirty() {
+  // Programmatic import fills (readProfile) must not count as edits:
+  // only real input/change events arm the guard.
+  return editorUserEdited && editorBaseline !== null &&
+    editorSnapshot() !== editorBaseline;
+}
+function confirmDiscardEditor() {
+  if (!isEditorDirty()) return true;
+  const ask = typeof confirm === "function" ? confirm : () => true;
+  return !!ask("Discard unsaved changes to this profile?");
+}
+function requestCloseEditor() {
+  if (!confirmDiscardEditor()) return false;
+  editorBaseline = null;
+  closeDialog($("connectionView"));
+  showProfiles();
+  return true;
+}
+function updateCredentialWarning() {
+  const box = document.getElementById?.("credentialSaveWarning");
+  if (!box) return;
+  const sessionOnly = !!document.getElementById?.("sessionOnly")?.checked;
+  box.textContent = sessionOnly
+    ? "Session only: credentials stay in memory and are not written to disk. You will re-enter them after restarting TunnelNest."
+    : "⚠ Credentials will be saved on this device with the profile so it can reconnect after restart. Anyone with access to this device account could read them — tick “Session only” to avoid saving them.";
+  box.dataset.kind = sessionOnly ? "info" : "warning";
+}
+try {
+  for (const eventName of ["input", "change"])
+    document.getElementById?.("connection")?.addEventListener?.(eventName, () => {
+      editorUserEdited = true;
+      updateEditorDirtyIndicator();
+    });
+  document.getElementById?.("sessionOnly")?.addEventListener?.("change", updateCredentialWarning);
+  document.getElementById?.("connectionView")?.addEventListener?.("cancel", (event) => {
+    if (!confirmDiscardEditor()) event.preventDefault();
+    else editorBaseline = null;
+  });
+} catch {}

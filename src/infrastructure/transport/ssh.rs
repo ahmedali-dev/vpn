@@ -286,6 +286,37 @@ impl client::Handler for HostVerifier {
             self.record_trust(&fingerprint, "verified_fingerprint");
             return Ok(true);
         }
+        // Precedence: trusted fingerprint (above) -> known_hosts -> TOFU.
+        // A configured known_hosts entry must never be bypassed by
+        // first-use trust: a changed key is refused even with TOFU on,
+        // and a matching entry verifies without session trust.
+        let path = std::path::Path::new(&self.known_hosts);
+        match russh::keys::check_known_hosts_path(&self.host, self.port, &public_key, path) {
+            Ok(true) => {
+                if let Some(r) = &self.report {
+                    r.event("INFO", "SSH", "SSH host key verified against known_hosts");
+                }
+                self.record_trust(&fingerprint, "verified_known_hosts");
+                return Ok(true);
+            }
+            Ok(false) => {
+                // No matching known_hosts entry: TOFU may still apply.
+            }
+            Err(error) => {
+                if let Some(r) = &self.report {
+                    r.event(
+                        "ERROR",
+                        "SSH",
+                        "SSH host key does not match known_hosts; refusing connection",
+                    );
+                }
+                self.record_untrusted(&fingerprint);
+                return Err(anyhow::anyhow!(
+                    "SSH host key mismatch: the server presented {fingerprint}, which does not match the key recorded in known_hosts ({error}). If you did not change the server, do not connect"
+                )
+                .context(PermanentFailure::Identity));
+            }
+        }
         if self.tofu {
             let mut first = self.first.lock().unwrap();
             if let Some(first) = first.as_ref() {
@@ -311,55 +342,78 @@ impl client::Handler for HostVerifier {
             *first = Some(fingerprint);
             return Ok(true);
         }
-        let path = std::path::Path::new(&self.known_hosts);
-        let trusted = russh::keys::check_known_hosts_path(&self.host, self.port, &public_key, path)
-            .context("SSH known_hosts verification failed (unknown or changed key)")
-            .context(PermanentFailure::Identity)?;
         if let Some(r) = &self.report {
-            r.event(if trusted{"INFO"}else{"ERROR"},"SSH",if trusted{"SSH host key verified against known_hosts"}else{"SSH host key not found in known_hosts; add a trusted fingerprint or known_hosts entry"});
+            r.event("ERROR", "SSH", "SSH host key not found in known_hosts; add a trusted fingerprint or known_hosts entry");
         }
-        if !trusted {
-            self.record_untrusted(&fingerprint);
-            return Err(anyhow::anyhow!(
-                "SSH host key is not trusted: the server presented {fingerprint}. Verify it with the server operator, then save it as the profile's Trusted SSH fingerprint (or enable first-use session trust)"
-            )
-            .context(PermanentFailure::Identity));
-        }
-        self.record_trust(&fingerprint, "verified_known_hosts");
-        Ok(true)
+        self.record_untrusted(&fingerprint);
+        Err(anyhow::anyhow!(
+            "SSH host key is not trusted: the server presented {fingerprint}. Verify it with the server operator, then save it as the profile's Trusted SSH fingerprint (or enable first-use session trust)"
+        )
+        .context(PermanentFailure::Identity))
     }
 }
 /// Algorithms offered during SSH negotiation. Modern choices stay first; AES-CTR/CBC,
 /// SHA-1 MACs and group14-sha1 are appended as fallbacks so older OpenSSH, Dropbear
 /// and embedded servers can still connect.
 pub fn ssh_preferred() -> russh::Preferred {
+    ssh_preferred_with_legacy(true)
+}
+
+/// Algorithms offered during SSH negotiation. With `legacy` on (default),
+/// AES-CBC, SHA-1 MACs and group14-sha1 are appended as fallbacks so older
+/// OpenSSH, Dropbear and embedded servers can still connect. With legacy
+/// off (`-ssh-legacy-algorithms off`) only modern AEAD/CTR ciphers,
+/// SHA-2 MACs and the default (modern) key exchanges are offered.
+pub fn ssh_preferred_with_legacy(legacy: bool) -> russh::Preferred {
     use russh::{cipher, kex, mac};
     use std::borrow::Cow;
     let mut p = russh::Preferred::default();
-    p.cipher = Cow::Borrowed(&[
-        cipher::CHACHA20_POLY1305,
-        cipher::AES_256_GCM,
-        cipher::AES_128_GCM,
-        cipher::AES_256_CTR,
-        cipher::AES_192_CTR,
-        cipher::AES_128_CTR,
-        cipher::AES_256_CBC,
-        cipher::AES_192_CBC,
-        cipher::AES_128_CBC,
-    ]);
-    p.mac = Cow::Borrowed(&[
-        mac::HMAC_SHA512_ETM,
-        mac::HMAC_SHA256_ETM,
-        mac::HMAC_SHA512,
-        mac::HMAC_SHA256,
-        mac::HMAC_SHA1_ETM,
-        mac::HMAC_SHA1,
-    ]);
-    let mut k = p.kex.to_vec();
-    if !k.contains(&kex::DH_G14_SHA1) {
-        k.push(kex::DH_G14_SHA1);
+    p.cipher = if legacy {
+        Cow::Borrowed(&[
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_128_GCM,
+            cipher::AES_256_CTR,
+            cipher::AES_192_CTR,
+            cipher::AES_128_CTR,
+            cipher::AES_256_CBC,
+            cipher::AES_192_CBC,
+            cipher::AES_128_CBC,
+        ])
+    } else {
+        Cow::Borrowed(&[
+            cipher::CHACHA20_POLY1305,
+            cipher::AES_256_GCM,
+            cipher::AES_128_GCM,
+            cipher::AES_256_CTR,
+            cipher::AES_192_CTR,
+            cipher::AES_128_CTR,
+        ])
+    };
+    p.mac = if legacy {
+        Cow::Borrowed(&[
+            mac::HMAC_SHA512_ETM,
+            mac::HMAC_SHA256_ETM,
+            mac::HMAC_SHA512,
+            mac::HMAC_SHA256,
+            mac::HMAC_SHA1_ETM,
+            mac::HMAC_SHA1,
+        ])
+    } else {
+        Cow::Borrowed(&[
+            mac::HMAC_SHA512_ETM,
+            mac::HMAC_SHA256_ETM,
+            mac::HMAC_SHA512,
+            mac::HMAC_SHA256,
+        ])
+    };
+    if legacy {
+        let mut k = p.kex.to_vec();
+        if !k.contains(&kex::DH_G14_SHA1) {
+            k.push(kex::DH_G14_SHA1);
+        }
+        p.kex = Cow::Owned(k);
     }
-    p.kex = Cow::Owned(k);
     p
 }
 
@@ -416,6 +470,57 @@ pub async fn authenticate(
     }
     Ok(false)
 }
+/// Authenticates using the profile configuration: public-key auth when
+/// `-ssh-key-file` is set (key material never logged; passphrase only used
+/// to decrypt the key locally), falling back to password auth when a
+/// password is also present and the key is rejected. Host-key verification
+/// has already happened in the handshake and is unaffected.
+pub async fn authenticate_config(
+    session: &mut client::Handle<HostVerifier>,
+    c: &Config,
+    r: &Reporter,
+) -> Result<bool> {
+    let user = c.get("u", "");
+    let key_file = c.get("ssh-key-file", "");
+    if !key_file.is_empty() {
+        let text = tokio::fs::read_to_string(key_file)
+            .await
+            .with_context(|| format!("could not read SSH key file {key_file}"))?;
+        let passphrase = c.get("ssh-key-passphrase", "");
+        let key = russh::keys::decode_secret_key(
+            &text,
+            (!passphrase.is_empty()).then_some(passphrase),
+        )
+        .context("could not decode SSH private key (wrong passphrase or unsupported format)")?;
+        let hash_alg = session
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        let result = session
+            .authenticate_publickey(
+                user,
+                russh::keys::PrivateKeyWithHashAlg::new(std::sync::Arc::new(key), hash_alg),
+            )
+            .await?;
+        if matches!(result, russh::client::AuthResult::Success) {
+            r.event("INFO", "SSH", "Public-key authentication succeeded");
+            return Ok(true);
+        }
+        r.event(
+            "WARN",
+            "SSH",
+            "Public-key authentication was rejected by the server",
+        );
+        if c.get("p", "").is_empty() {
+            return Ok(false);
+        }
+        r.event("INFO", "SSH", "Falling back to password authentication");
+    }
+    authenticate(session, user, c.get("p", ""), r).await
+}
+
 pub async fn connect_ssh(
     c: &Config,
     pin: Option<&str>,
@@ -461,13 +566,22 @@ pub async fn connect_ssh_logged(
             0 => None,
             n => Some(Duration::from_secs(n as u64)),
         },
-        keepalive_max: c.number("ssh-keepalive-max", 3)? as usize,
+        // russh counts a missed keepalive only when *no data at all*
+        // was received during the interval: any received bytes reset
+        // the missed count, so a flowing download is itself proof of
+        // life and cannot be killed by keepalive starvation. The
+        // default tolerates 5 missed intervals (~75s of delayed
+        // replies on a saturated/asymmetric link, e.g. bulk upload
+        // queueing the small replies) before closing; a truly stalled
+        // tunnel is caught sooner by the load-aware health gate and
+        // the 90s inactivity timeout.
+        keepalive_max: c.number("ssh-keepalive-max", 5)? as usize,
         // 8 MiB channel window (russh default 2 MiB) so a single stream is
         // not window-limited on high-latency TLS paths; channel buffer holds
         // more in-flight packets before backpressure reaches the socket.
         window_size: 8 * 1024 * 1024,
         channel_buffer_size: 200,
-        preferred: ssh_preferred(),
+        preferred: ssh_preferred_with_legacy(c.ssh_legacy_algorithms()),
         ..Default::default()
     };
     r.event(
@@ -495,7 +609,7 @@ pub async fn connect_ssh_logged(
         .stage("SSH authentication", async {
             tokio::time::timeout(
                 Duration::from_secs(c.number("ssh-handshake-timeout", 30)? as u64),
-                authenticate(&mut session, c.get("u", ""), c.get("p", ""), &r),
+                authenticate_config(&mut session, c, &r),
             )
             .await
             .context("SSH authentication exceeded configured handshake timeout")?
@@ -524,42 +638,144 @@ pub async fn connect_ssh_logged(
 }
 
 /// A small pool of authenticated SSH sessions carrying SOCKS channels
-/// round-robin, so one slow download cannot head-of-line block every other
-/// stream on a single TCP-in-TCP session, and a dead session fails over to a
-/// surviving one. Pool size is the validated `ssh-pool-size` setting (1..=4,
-/// default 2).
+/// on the least-loaded live session (fewest active channels, ties
+/// broken round-robin), so one large download cannot head-of-line
+/// block every other stream — including the health probe, which
+/// arrives through the same SOCKS path and therefore lands on the
+/// emptier session — and a dead session fails over to a surviving
+/// one. Pool size is the validated `ssh-pool-size` setting (1..=4,
+/// default 2; raise it in the profile if the server allows more
+/// concurrent sessions).
 pub struct SshPool {
-    sessions: Vec<Arc<client::Handle<HostVerifier>>>,
+    inner: std::sync::RwLock<PoolInner>,
+    target: usize,
     next: std::sync::atomic::AtomicUsize,
+}
+struct PoolInner {
+    sessions: Vec<Arc<client::Handle<HostVerifier>>>,
+    /// Active channel count per session slot, parallel to `sessions`.
+    loads: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+}
+/// RAII active-channel count for one acquired session. Hold it for the
+/// channel's lifetime; dropping it marks the session one channel
+/// emptier for least-loaded assignment.
+pub struct ChannelLoadGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ChannelLoadGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 impl SshPool {
     pub fn from_sessions(sessions: Vec<Arc<client::Handle<HostVerifier>>>) -> Self {
+        let target = sessions.len();
+        Self::with_target(sessions, target)
+    }
+    /// Pool that should maintain `target` sessions even if fewer could
+    /// be opened at connect time (server session limit, transient
+    /// failure): background replenishment then keeps trying to reach
+    /// the configured size instead of silently accepting a degraded
+    /// pool for the whole session.
+    pub fn with_target(sessions: Vec<Arc<client::Handle<HostVerifier>>>, target: usize) -> Self {
+        let loads = sessions
+            .iter()
+            .map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+            .collect();
         Self {
-            sessions,
+            inner: std::sync::RwLock::new(PoolInner { sessions, loads }),
+            target: target.max(1),
             next: std::sync::atomic::AtomicUsize::new(0),
         }
     }
+    /// Configured pool size this pool should maintain.
+    pub fn target(&self) -> usize {
+        self.target
+    }
+    /// True when a session died and the pool is below its target size.
+    pub fn needs_replenishment(&self) -> bool {
+        self.live_count() < self.target
+    }
+    /// Replace one closed slot with a freshly authenticated session.
+    /// Returns false when no closed slot exists (session is dropped).
+    pub fn replace_closed(&self, session: Arc<client::Handle<HostVerifier>>) -> bool {
+        let mut inner = self.inner.write().unwrap();
+        match inner.sessions.iter().position(|s| s.is_closed()) {
+            Some(index) => {
+                inner.sessions[index] = session;
+                // Fresh load counter: guards still held by channels of
+                // the dead session decrement the old counter, not this.
+                inner.loads[index] = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                true
+            }
+            None if inner.sessions.len() < self.target => {
+                inner.sessions.push(session);
+                inner
+                    .loads
+                    .push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+                true
+            }
+            None => false,
+        }
+    }
     pub fn len(&self) -> usize {
-        self.sessions.len()
+        self.inner.read().unwrap().sessions.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.sessions.is_empty()
+        self.inner.read().unwrap().sessions.is_empty()
     }
-    /// True only when every pooled session is closed.
+    /// True only when every pooled session is closed. One dead session
+    /// in a multi-session pool is degradation, not disconnection: new
+    /// channels use the survivors and replenishment replaces the dead
+    /// session in the background.
     pub fn is_closed(&self) -> bool {
-        self.sessions.iter().all(|s| s.is_closed())
+        self.inner
+            .read()
+            .unwrap()
+            .sessions
+            .iter()
+            .all(|s| s.is_closed())
     }
     pub fn live_count(&self) -> usize {
-        self.sessions.iter().filter(|s| !s.is_closed()).count()
+        self.inner
+            .read()
+            .unwrap()
+            .sessions
+            .iter()
+            .filter(|s| !s.is_closed())
+            .count()
     }
-    /// Next live session in round-robin order, skipping closed sessions.
-    pub fn next_session(&self) -> Option<Arc<client::Handle<HostVerifier>>> {
-        let closed: Vec<bool> = self.sessions.iter().map(|s| s.is_closed()).collect();
+    /// Active channels per session slot, for diagnostics.
+    pub fn load_snapshot(&self) -> Vec<usize> {
+        self.inner
+            .read()
+            .unwrap()
+            .loads
+            .iter()
+            .map(|load| load.load(std::sync::atomic::Ordering::Relaxed))
+            .collect()
+    }
+    /// Least-loaded live session (fewest active channels; ties broken
+    /// round-robin), skipping closed sessions. The returned guard
+    /// counts the channel until dropped.
+    pub fn acquire_session(&self) -> Option<(Arc<client::Handle<HostVerifier>>, ChannelLoadGuard)> {
+        let inner = self.inner.read().unwrap();
+        let closed: Vec<bool> = inner.sessions.iter().map(|s| s.is_closed()).collect();
+        let loads: Vec<usize> = inner
+            .loads
+            .iter()
+            .map(|load| load.load(std::sync::atomic::Ordering::Relaxed))
+            .collect();
         let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        pick_round_robin(start, &closed).map(|index| self.sessions[index].clone())
+        pick_least_loaded(start, &closed, &loads).map(|index| {
+            inner.loads[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (
+                inner.sessions[index].clone(),
+                ChannelLoadGuard(inner.loads[index].clone()),
+            )
+        })
     }
     pub async fn disconnect_all(&self) {
-        for session in &self.sessions {
+        let sessions = self.inner.read().unwrap().sessions.clone();
+        for session in &sessions {
             let _ = session
                 .disconnect(russh::Disconnect::ByApplication, "disconnect", "")
                 .await;
@@ -567,16 +783,23 @@ impl SshPool {
     }
 }
 
-/// Pure round-robin picker: first non-closed slot at or after `start`
-/// (wrapping), or None when every slot is closed. Kept separate so the
-/// assignment/failover logic is unit-testable without live sessions.
-pub fn pick_round_robin(start: usize, closed: &[bool]) -> Option<usize> {
-    if closed.is_empty() {
+/// Pure least-loaded picker: the non-closed slot with the fewest
+/// active channels; ties are broken by round-robin distance from
+/// `start` so equal sessions still spread. None when every slot is
+/// closed. Kept separate so assignment/failover logic is
+/// unit-testable without live sessions.
+pub fn pick_least_loaded(start: usize, closed: &[bool], loads: &[usize]) -> Option<usize> {
+    if closed.is_empty() || closed.len() != loads.len() {
         return None;
     }
     (0..closed.len())
-        .map(|offset| (start.wrapping_add(offset)) % closed.len())
-        .find(|&index| !closed[index])
+        .filter(|&index| !closed[index])
+        .min_by_key(|&index| {
+            (
+                loads[index],
+                (index + closed.len() - (start % closed.len())) % closed.len(),
+            )
+        })
 }
 
 /// Connects the pool sequentially (parallel auth bursts can trip server
@@ -628,31 +851,52 @@ pub async fn connect_ssh_pool_logged(
         "INFO",
         "SSH",
         format!(
-            "SSH session pool ready: {} of {} session(s); channels are assigned round-robin",
+            "SSH session pool ready: {} of {} session(s); channels are assigned to the least-loaded session",
             sessions.len(),
             size
         ),
     );
-    Ok(SshPool::from_sessions(sessions))
+    Ok(SshPool::with_target(sessions, size))
 }
 
 #[cfg(test)]
 mod pool_tests {
-    use super::pick_round_robin;
+    use super::{SshPool, pick_least_loaded};
     #[test]
-    fn round_robin_cycles_and_skips_closed_sessions() {
+    fn least_loaded_picks_emptier_session_and_spreads_ties() {
         let open = [false, false, false];
-        assert_eq!(pick_round_robin(0, &open), Some(0));
-        assert_eq!(pick_round_robin(1, &open), Some(1));
-        assert_eq!(pick_round_robin(2, &open), Some(2));
-        assert_eq!(pick_round_robin(3, &open), Some(0));
-        // Failover: closed sessions are skipped, wrapping around.
-        assert_eq!(pick_round_robin(0, &[true, false, false]), Some(1));
-        assert_eq!(pick_round_robin(2, &[false, false, true]), Some(0));
-        assert_eq!(pick_round_robin(1, &[false, true, true]), Some(0));
-        assert_eq!(pick_round_robin(0, &[true, true]), None);
-        assert_eq!(pick_round_robin(0, &[]), None);
-        assert_eq!(pick_round_robin(usize::MAX, &open), Some(usize::MAX % 3));
+        // Equal loads: round-robin spread from the start offset.
+        assert_eq!(pick_least_loaded(0, &open, &[0, 0, 0]), Some(0));
+        assert_eq!(pick_least_loaded(1, &open, &[0, 0, 0]), Some(1));
+        assert_eq!(pick_least_loaded(2, &open, &[0, 0, 0]), Some(2));
+        assert_eq!(pick_least_loaded(3, &open, &[0, 0, 0]), Some(0));
+        // A session carrying a large download (many channels, or the
+        // one bulk channel) is avoided in favour of the emptier one,
+        // wherever round-robin would have landed.
+        assert_eq!(pick_least_loaded(0, &open, &[5, 0, 2]), Some(1));
+        assert_eq!(pick_least_loaded(0, &open, &[1, 0, 0]), Some(1));
+        assert_eq!(pick_least_loaded(2, &open, &[0, 3, 1]), Some(0));
+    }
+    #[test]
+    fn single_session_death_fails_over_not_full_reconnect() {
+        // One dead session: survivors keep being picked; only when
+        // every session is closed is there nothing to pick (the
+        // attempt-level is_closed check then reconnects).
+        assert_eq!(pick_least_loaded(0, &[true, false], &[0, 9]), Some(1));
+        assert_eq!(pick_least_loaded(1, &[false, true], &[9, 0]), Some(0));
+        assert_eq!(pick_least_loaded(0, &[true, true], &[0, 0]), None);
+        assert_eq!(pick_least_loaded(0, &[], &[]), None);
+        assert_eq!(pick_least_loaded(0, &[false], &[0, 0]), None);
+    }
+    #[test]
+    fn degraded_pool_keeps_configured_target_for_replenishment() {
+        // Only 1 of 2 sessions opened at connect: target stays 2 so
+        // background replenishment keeps trying, instead of accepting
+        // a single-session pool for the whole connection.
+        let pool = SshPool::with_target(Vec::new(), 2);
+        assert_eq!(pool.target(), 2);
+        assert!(pool.needs_replenishment());
+        assert_eq!(pool.load_snapshot(), Vec::<usize>::new());
     }
 }
 

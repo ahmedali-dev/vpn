@@ -50,7 +50,7 @@ impl Session {
                 if !s.recovery.is_object() {
                     s.recovery = json!({});
                 }
-                s.recovery["lastFailure"] = json!({"reason":message,"terminal":permanent(&e),"category":crate::recovery::category(&e),"at":chrono::Utc::now().to_rfc3339()});
+                s.recovery["lastFailure"] = json!({"reason":message,"terminal":permanent(&e),"category":crate::recovery::category(&e),"troubleshooting":crate::recovery::troubleshooting(crate::recovery::category(&e)),"at":chrono::Utc::now().to_rfc3339()});
                 s.error = message;
                 s.state = "error".into();
             } else {

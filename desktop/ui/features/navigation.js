@@ -21,9 +21,19 @@ $("quickTun").onchange = () => {
   quickRoutingOverride = $("quickTun").checked;
   updateDashboard();
 };
+function markRailCurrent(section) {
+  document.querySelectorAll("[data-section]").forEach((button) => {
+    const current = button.dataset.section === section;
+    button.classList.toggle("selected", current);
+    if (current) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
+}
 document.querySelectorAll("[data-section]").forEach(
   (button) =>
     (button.onclick = () => {
+      if (["overview", "profiles"].includes(button.dataset.section))
+        markRailCurrent(button.dataset.section);
       if (button.dataset.section === "logs") $("logsNav").click();
       else if (button.dataset.section === "add") {
         toggleProfileActions(true);
@@ -52,28 +62,78 @@ function setupWorkspaceControls() {
   const actions = $("profileActions"),
     menu = $("profileActionsMenu"),
     trigger = $("newProfileNav");
-  // Apply the selected Orbit dashboard hierarchy to the live application.
-  $("connectionTitle").textContent = "Selected connection";
-  $("networkTitle").textContent = "Connection activity";
-  $("profilesView").querySelector(".toolbar h2").firstChild.textContent = "Recent connections ";
-  $("profilesView").querySelector(".toolbar .eyebrow").textContent = "LOCAL · LAST USED FIRST";
-  $("profileCount").textContent = "Your recent routes are saved on this device.";
+  // Apply the Stitch dashboard hierarchy to the live application.
+  $("connectionTitle").textContent = "Active Tunnel";
+  $("networkTitle").textContent = "Connection Quality";
+  $("profilesView").querySelector(".toolbar h2").firstChild.textContent = "Profile Library ";
+  $("profilesView").querySelector(".toolbar .eyebrow").textContent = "PROFILES · LAST USED FIRST";
+  $("profileCount").textContent = "";
   $("dashboard").append($("profilesView"));
   $("connectionSummary").append(document.querySelector(".connectionMetrics"));
   const metricLabels = document.querySelectorAll(".connectionMetrics dt");
-  metricLabels[1].textContent = "ROUTE MODE";
-  metricLabels[2].textContent = "TLS SETTING";
+  metricLabels[0].textContent = "Local Proxy";
+  metricLabels[1].textContent = "Route Mode";
+  metricLabels[2].textContent = "TLS Setting";
   $("activityActions").append($("summaryDisconnect"));
   $("summaryDisconnect").classList.add("logAction");
   $("notificationsNav").className = "secondary orbitIconButton";
+  $("overview").querySelector(".intro .eyebrow").textContent = "TUNNELNEST";
   $("overview").querySelector(".intro h1").textContent = "Your route. Fully in view.";
   $("overview").querySelector(".intro .muted").textContent = "Connect to open the full-screen verification log.";
   $("appHeader").append($("checkUpdates"), $("reopenConnectionLog"), $("logsNav"), $("notificationsNav"));
-  const setTheme = (dark) => { document.documentElement.dataset.theme = dark ? "dark" : "light"; const button = $("themeToggle"); button.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme"); button.title = button.getAttribute("aria-label"); button.innerHTML = dark ? '<svg class="uiIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 15.2A8.5 8.5 0 0 1 8.8 3.5 8.5 8.5 0 1 0 20.5 15.2Z"/></svg>' : '<svg class="uiIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'; try { localStorage.setItem("tunnelnest.theme", dark ? "dark" : "light"); } catch {} };
-  try { setTheme(localStorage.getItem("tunnelnest.theme") === "dark"); } catch { setTheme(false); }
-  $("themeToggle").onclick = () => setTheme(document.documentElement.dataset.theme !== "dark");
-  $("closeConnectionLog").onclick = () => { connectionLogDismissed = true; $("connectionLogDialog").close(); updateDashboard(); };
-  $("reopenConnectionLog").onclick = () => { connectionLogDismissed = false; connectionLogCompact = false; updateDashboard(); };
+  applyThemePref();
+  syncPrefControls();
+  loadPrefs().then(() => { applyThemePref(); syncPrefControls(); }).catch(() => {});
+  $("themeToggle").onclick = () => {
+    const order = ["system", "light", "dark"];
+    const next = order[(order.indexOf(uiPrefs.theme) + 1) % order.length];
+    setPref("theme", next);
+  };
+  const settingsNav = $("settingsNav");
+  if (settingsNav) settingsNav.onclick = () => {
+    syncPrefControls();
+    openDialog($("settingsDialog"), "themePref");
+  };
+  const closeSettings = $("closeSettings");
+  if (closeSettings) closeSettings.onclick = () => closeDialog($("settingsDialog"));
+  const themePref = $("themePref");
+  if (themePref) themePref.onchange = () => setPref("theme", themePref.value);
+  const closePolicyPref = $("closePolicyPref");
+  if (closePolicyPref) closePolicyPref.onchange = () => {
+    setPref("closePolicy", closePolicyPref.value);
+    const status = $("settingsStatus");
+    if (status) status.textContent = closePolicyPref.value === "minimize"
+      ? "Closing the window will minimize / hide to tray and keep the connection running."
+      : "Closing the window will disconnect and quit (default).";
+  };
+  const failoverPref = $("failoverEnabledPref");
+  if (failoverPref) failoverPref.onchange = () =>
+    setPref("failoverEnabled", !!failoverPref.checked);
+  const autostartPref = $("autostartEnabledPref");
+  if (autostartPref) autostartPref.onchange = () =>
+    setPref("autostartEnabled", !!autostartPref.checked);
+  const shortcutsPref = $("shortcutsEnabledPref");
+  if (shortcutsPref) shortcutsPref.onchange = () =>
+    setPref("shortcutsEnabled", !!shortcutsPref.checked);
+  $("closeConnectionLog").onclick = () => {
+    connectionLogDismissed = true;
+    $("connectionLogDialog").close();
+    updateDashboard();
+    $("reopenConnectionLog").focus?.({ preventScroll: true });
+  };
+  $("reopenConnectionLog").onclick = () => {
+    connectionLogDismissed = false;
+    connectionLogCompact = false;
+    focusLogOnOpen = true;
+    updateDashboard();
+  };
+  $("connectionLogDialog").addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !$("connectionLogDialog").matches?.(":modal")) {
+      connectionLogDismissed = true;
+      $("connectionLogDialog").close();
+      updateDashboard();
+    }
+  });
   $("connectionLogDialog").addEventListener("cancel", () => { connectionLogDismissed = true; updateDashboard(); });
   $("reconnectConnection").onclick = async () => { const args = [...lastStartedArgs]; if (!args.length || busy) return; await stopConnection(); await startConnection(args); };
   $("expandLog").onclick = () => { connectionLogCompact = !connectionLogCompact; $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize"; $("expandLog").setAttribute("aria-expanded", String(!connectionLogCompact)); updateDashboard(); };
@@ -88,11 +148,8 @@ function setupWorkspaceControls() {
   });
   $("newSshProfileAction").onclick = () => newProfile("ssh");
   $("newV2rayProfileAction").onclick = () => newProfile("xray");
-  $("importProfileAction").onclick = () => {
-    openImportDialog();
-    $("sharedInput").focus();
-  };
-  $("closeImport").onclick = () => $("importDialog").close();
+  $("importProfileAction").onclick = () => openImportDialog();
+  $("closeImport").onclick = () => closeDialog($("importDialog"));
   const chooseFile = () => {
     openImportDialog();
     $("sharedFile").click();
@@ -175,12 +232,13 @@ function setupWorkspaceControls() {
   const rail = $("appRail"),
     shell = document.querySelector(".appShell"),
     toggle = $("sidebarToggle");
-  let pinned = false,
+  let pinned = uiPrefs.sidebar === "expanded",
     hovered = false,
     keyboardFocus = false;
-  try {
-    pinned = localStorage.getItem("tunnelnest-sidebar") === "expanded";
-  } catch {}
+  applySidebarPref = () => {
+    pinned = uiPrefs.sidebar === "expanded";
+    render();
+  };
   const render = () => {
     const expanded = pinned || hovered || keyboardFocus;
     shell.classList.toggle("sidebarExpanded", pinned);
@@ -197,12 +255,7 @@ function setupWorkspaceControls() {
   };
   toggle.onclick = () => {
     pinned = !pinned;
-    try {
-      localStorage.setItem(
-        "tunnelnest-sidebar",
-        pinned ? "expanded" : "collapsed",
-      );
-    } catch {}
+    setPref("sidebar", pinned ? "expanded" : "collapsed");
     render();
   };
   rail.addEventListener("pointerenter", () => {

@@ -3,13 +3,17 @@
 //! Handles local profiles, sharing, diagnostics, logs and connection commands.
 
 use super::Control;
-use super::diagnostics::diagnostics;
+use super::diagnostics::bundle;
 use super::http::Args;
 use super::http::Attach;
+use super::http::BulkImport;
+use super::http::Favorite;
 use super::http::Id;
 use super::http::Import;
 use super::http::Link;
 use super::http::LogFile;
+use super::http::Pref;
+use super::http::RecordResult;
 use super::http::Share;
 use super::http::read;
 use crate::config::Config;
@@ -65,7 +69,7 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
         }
         "/api/helper/attach" => c.attach(&read::<Attach>(req).await?.url).await?,
         "/api/import" => {
-            return Ok(serde_json::to_value(Protocol::parse(
+            return Ok(serde_json::to_value(Protocol::parse_import(
                 &read::<Link>(req).await?.link,
             )?)?);
         }
@@ -107,7 +111,152 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
         }
         "/api/diagnostics" => {
             let s = c.status().await?;
-            return Ok(diagnostics(&s));
+            let profiles = c
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|store| store.list().ok())
+                .unwrap_or_default();
+            return Ok(bundle(&s, &profiles));
+        }
+        "/api/prefs" => {
+            // GET returns the full preferences object; POST {key,value}
+            // sets one allowlisted key and returns the full object.
+            if req.method() == axum::http::Method::GET {
+                return c
+                    .store
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .context("profiles unavailable")?
+                    .prefs();
+            }
+            let pref = read::<Pref>(req).await?;
+            return c
+                .store
+                .lock()
+                .unwrap()
+                .as_mut()
+                .context("profiles unavailable")?
+                .set_pref(&pref.key, &pref.value);
+        }
+        "/api/profiles/latency" => {
+            // Credential-free TCP (+verified TLS where applicable) probe.
+            // Returns {id, latencyMs, method, checkedAt, note?}; on probe
+            // failure latencyMs/method are null and `error` explains why.
+            let request = read::<Id>(req).await?;
+            let _guard = c
+                .diagnosing
+                .try_lock()
+                .context("A profile diagnostic is already running")?;
+            let profile = c
+                .store
+                .lock()
+                .unwrap()
+                .as_ref()
+                .context("profiles unavailable")?
+                .list()?
+                .into_iter()
+                .find(|p| p.id == request.id)
+                .context("profile not found")?;
+            ensure!(
+                !profile.locked && !profile.needs_credentials,
+                "profile credentials unavailable"
+            );
+            let config = Config::parse(&profile.args).map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid profile options; edit and save the profile before measuring latency"
+                )
+            })?;
+            let checked_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            match crate::diagnostics::latency(&config).await {
+                Ok(probe) => {
+                    if let Some(store) = c.store.lock().unwrap().as_mut() {
+                        let _ =
+                            store.record_latency(request.id, Some(probe.latency_ms), &checked_at);
+                    }
+                    let mut out = json!({
+                        "id": request.id,
+                        "latencyMs": probe.latency_ms,
+                        "method": probe.method,
+                        "checkedAt": checked_at,
+                    });
+                    if let Some(note) = probe.note {
+                        out["note"] = json!(note);
+                    }
+                    return Ok(out);
+                }
+                Err(error) => {
+                    if let Some(store) = c.store.lock().unwrap().as_mut() {
+                        let _ = store.record_latency(request.id, None, &checked_at);
+                    }
+                    return Ok(json!({
+                        "id": request.id,
+                        "latencyMs": null,
+                        "method": null,
+                        "checkedAt": checked_at,
+                        "error": error.to_string(),
+                    }));
+                }
+            }
+        }
+        "/api/profiles/bulk-import" => {
+            // Paste-only bulk import (subscription URLs are never fetched;
+            // see profiles::service). Returns the per-link report
+            // {imported:[names], invalid:[{line,error}], duplicates:n}.
+            let request = read::<BulkImport>(req).await?;
+            let lines = crate::features::profiles::service::parse_bulk_import(&request.text)?;
+            let mut store_guard = c.store.lock().unwrap();
+            let store = store_guard.as_mut().context("profiles unavailable")?;
+            let mut seen: std::collections::HashSet<_> = store
+                .list()?
+                .iter()
+                .map(crate::features::profiles::service::dedupe_key)
+                .collect();
+            let mut imported = Vec::new();
+            let mut invalid = Vec::new();
+            let mut duplicates = 0usize;
+            for line in lines {
+                match line.result {
+                    Err(error) => invalid.push(json!({
+                        "line": line.line,
+                        "error": error.to_string(),
+                    })),
+                    Ok(mut draft) => {
+                        draft.session_only = request.session_only;
+                        let key = crate::features::profiles::service::dedupe_key(&draft);
+                        if !seen.insert(key) {
+                            duplicates += 1;
+                            continue;
+                        }
+                        match store.import(draft) {
+                            Ok(saved) => imported.push(saved.name),
+                            Err(error) => invalid.push(json!({
+                                "line": line.line,
+                                "error": error.to_string(),
+                            })),
+                        }
+                    }
+                }
+            }
+            return Ok(json!({
+                "imported": imported,
+                "invalid": invalid,
+                "duplicates": duplicates,
+            }));
+        }
+        "/api/profiles/record-result" => {
+            // UI reports connect outcomes for the active profile so the
+            // quality score's reliability penalty uses real history.
+            let request = read::<RecordResult>(req).await?;
+            let mut store_guard = c.store.lock().unwrap();
+            let store = store_guard.as_mut().context("profiles unavailable")?;
+            if request.success {
+                store.record_connection_success(request.id)?;
+            } else {
+                store.record_connection_failure(request.id)?;
+            }
         }
         "/api/profiles/legacy" => {
             let store_guard = c.store.lock().unwrap();
@@ -165,6 +314,17 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
                 .context("profiles unavailable")?
                 .set_last_profile_id(p.id)?;
         }
+        "/api/profiles/favorite" => {
+            let p = read::<Favorite>(req).await?;
+            return Ok(serde_json::to_value(
+                c.store
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .context("profiles unavailable")?
+                    .set_favorite(p.id, p.favorite)?,
+            )?);
+        }
         "/api/profiles/delete" => {
             let p = read::<Id>(req).await?;
             c.store
@@ -187,7 +347,8 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
         }
         "/api/profiles/import-shared" => {
             let p = read::<Import>(req).await?;
-            let profile = sharing::decode(&p.code, &p.password)?;
+            let mut profile = sharing::decode(&p.code, &p.password)?;
+            profile.session_only = p.session_only;
             return Ok(serde_json::to_value(
                 c.store
                     .lock()

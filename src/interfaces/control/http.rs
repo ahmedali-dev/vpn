@@ -58,11 +58,44 @@ pub(super) struct Import {
     pub(super) code: String,
     #[serde(default)]
     pub(super) password: String,
+    /// Exact field the import UI sends (`{code, password, sessionOnly}`);
+    /// honoured before save so imported credentials stay in memory only.
+    #[serde(default, rename = "sessionOnly")]
+    pub(super) session_only: bool,
+}
+
+/// Favorite toggle: updates only the favorite column, never profile args,
+/// so a session-only profile's credentials cannot be persisted or lost
+/// by favouriting it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Favorite {
+    pub(super) id: i64,
+    pub(super) favorite: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct LogFile {
     pub(super) name: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Pref {
+    pub(super) key: String,
+    pub(super) value: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BulkImport {
+    pub(super) text: String,
+    #[serde(default, rename = "sessionOnly")]
+    pub(super) session_only: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecordResult {
+    pub(super) id: i64,
+    pub(super) success: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +171,9 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
     {
         return error("helper endpoint is restricted", StatusCode::FORBIDDEN);
     }
+    // GET endpoints; everything else is POST. `/api/prefs` is the one
+    // dual-method endpoint: GET reads the preferences object, POST sets
+    // one allowlisted key.
     let get = [
         "/api/status",
         "/api/profiles",
@@ -147,7 +183,12 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
         "/api/logs",
     ]
     .contains(&path.as_str());
-    if req.method() != if get { Method::GET } else { Method::POST } {
+    let method_ok = if path == "/api/prefs" {
+        req.method() == Method::GET || req.method() == Method::POST
+    } else {
+        req.method() == if get { Method::GET } else { Method::POST }
+    };
+    if !method_ok {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     match api(c, &path, req).await {

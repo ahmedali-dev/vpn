@@ -1,0 +1,1375 @@
+/* stitch.css — TunnelNest design from the user's Stitch exports.
+   v8.6 "design system enhancement": emerald #34D399/#5AF0B3, dark
+   green-black surfaces #0E1511/#161D19/#1A211D, light mint-white
+   #F4FBF4/#EEF6EE, orange tertiary #FFA668, amber warning, Material
+   error containers. Fonts in Stitch: Red Hat Text (display),
+   Instrument Sans (UI), Red Hat Mono (data) — named here with system
+   fallbacks; no external fonts are fetched (offline / strict CSP).
+   Radius: panels 16, cards 12, controls 8, chips pill. Layout: top
+   header (no sidebar), Active Tunnel rail left (4 cols), Profile
+   Library + Connection Quality right (8 cols), thin status bar.
+   Structure keeps every console/nest fix: dialog layers + modal
+   yield, centred log dialog, server-card single column, toasts. */
+
+:root {
+  color-scheme: light;
+  --bg: #F4FBF4;
+  --surface: #FFFFFF;
+  --soft: #EEF6EE;
+  --ink: #161D19;
+  --muted: #3C4A42;
+  --line: #BBCAC0;
+  --accent: #006C4B;
+  --accentInk: #FFFFFF;
+  --mint: #34D399;
+  --on-mint: #003825;
+  --teal: #356851;
+  --amber: #B45309;
+  --danger: #BA1A1A;
+  --stitch-panel: #EEF6EE;
+  --stitch-inner: #E8F0E9;
+  --stitch-card: #E8F0E9;
+  --stitch-chip: #E2EAE3;
+  --stitch-outline: #BBCAC0;
+  --surface-lowest: #FFFFFF;
+  --secondary-container: #B8EFD1;
+  --on-secondary-container: #3C6E57;
+  --error-container: #FFDAD6;
+  --on-error-container: #93000A;
+  --warning-container: #3B2809;
+  --on-warning-container: #FDE68A;
+  --tertiary-container: #FFA668;
+  --sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    Roboto, "Helvetica Neue", Arial, sans-serif;
+  --display: "Red Hat Text", "Instrument Sans", -apple-system,
+    BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+  --mono: "Red Hat Mono", ui-monospace, "SF Mono", Menlo, Consolas,
+    "Liberation Mono", monospace;
+  --nest-glass: var(--stitch-panel);
+  --nest-glass-soft: var(--stitch-inner);
+  --nest-shadow: 0 1px 2px #161D190d, 0 10px 28px #161D190a;
+  --nest-glow: none;
+  --console-shadow: var(--nest-shadow);
+  --console-scan: none;
+  --console-glow: none;
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0E1511;
+  --surface: #161D19;
+  --soft: #1A211D;
+  --ink: #DDE4DD;
+  --muted: #BBCAC0;
+  --line: #3C4A42;
+  --accent: #5AF0B3;
+  --accentInk: #003825;
+  --mint: #34D399;
+  --on-mint: #003825;
+  --teal: #9DD2B6;
+  --amber: #F59E0B;
+  --danger: #FFB4AB;
+  --stitch-panel: #161D19;
+  --stitch-inner: #1A211D;
+  --stitch-card: #1A211D;
+  --stitch-chip: #242C27;
+  --stitch-outline: #3C4A42;
+  --surface-lowest: #09100C;
+  --secondary-container: #1C503A;
+  --on-secondary-container: #8CC1A5;
+  --error-container: #93000A;
+  --on-error-container: #FFDAD6;
+  --warning-container: #3B2809;
+  --on-warning-container: #FDE68A;
+  --tertiary-container: #FFA668;
+  --nest-glass: var(--stitch-panel);
+  --nest-glass-soft: var(--stitch-inner);
+  --nest-shadow: 0 1px 2px #00000040, 0 14px 34px #00000030;
+}
+html body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  padding-bottom: 44px;
+}
+html body h1, html body h2, html body h3 { font-family: var(--display); }
+
+/* ---------- frame: Stitch top header, no sidebar ---------- */
+html body .appShell,
+html body .appShell.sidebarExpanded {
+  display: block;
+  grid-template-columns: minmax(0, 1fr);
+}
+html body .appRail { display: none; }
+html body main#overview {
+  max-width: 1440px;
+  margin: 0 auto;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0 24px 28px;
+}
+html body .appHeader {
+  position: sticky;
+  top: 0;
+  z-index: 120;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -24px 20px;
+  padding: 12px 24px;
+  background: var(--bg);
+  border: 0;
+  border-bottom: 1px solid var(--stitch-outline);
+  border-radius: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html body .brand {
+  font-family: var(--display);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -.01em;
+  margin-right: 2px;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 4px 2px;
+}
+html body .brandLogo {
+  width: 38px; height: 38px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--mint) 45%, var(--line));
+  background: color-mix(in srgb, var(--mint) 12%, var(--surface));
+  padding: 5px;
+  box-sizing: border-box;
+}
+html body .brand .desktopWord { display: none; }
+html body .appVersion {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--stitch-chip);
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 9px;
+  margin-right: auto;
+}
+html body .badge {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--mint) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--mint) 55%, var(--line));
+  border-radius: 999px;
+  padding: 6px 12px;
+}
+html body .orbitIconButton {
+  width: 42px; height: 42px; min-height: 42px;
+  border: 1px solid var(--stitch-outline);
+  border-radius: 12px;
+  background: var(--stitch-panel);
+  color: var(--muted);
+  box-shadow: none;
+}
+html body .orbitIconButton:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--mint) 60%, var(--line));
+  transform: none;
+}
+/* Add / Import is the mint pill in Stitch, not an icon square. */
+html body #profileActions { order: 20; }
+html body #newProfileNav {
+  width: auto;
+  min-width: 0;
+  padding: 0 18px;
+  gap: 7px;
+  font-family: var(--sans);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  background: var(--mint);
+  color: var(--on-mint);
+  border: 1px solid transparent;
+  border-radius: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+html body #newProfileNav:hover { color: var(--on-mint); filter: brightness(1.05); }
+html body #newProfileNav::after { content: "Add / Import"; }
+html body #newProfileNav .actionChevron { display: none; }
+html body .intro { display: none; }
+
+/* ---------- dashboard grid: hero left, library right ---------- */
+html body #dashboard.dashboard {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 16px;
+  align-items: start;
+}
+html body .dashboard > .connectionSummary {
+  grid-column: 1; grid-row: 1;
+  display: flex; flex-direction: column; gap: 0;
+}
+html body .dashboard > .profileLibrary {
+  grid-column: 2; grid-row: 1;
+}
+html body .dashboard > .networkPanel {
+  grid-column: 1 / -1; grid-row: 2;
+  display: block;
+}
+html body .panel,
+html body .dashboard > .profileLibrary,
+html body .dashboard > .connectionSummary,
+html body .networkPanel,
+html body section.networkPanel.panel {
+  background: var(--stitch-panel);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 24px;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  padding: 24px;
+}
+html body .eyebrow,
+html body .panelHeading h2.eyebrow,
+html body h2.eyebrow,
+html body .toolbar .eyebrow {
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+/* ---------- connection hero (Stitch order via flex) ---------- */
+html body .connectionSummary .panelHeading { order: 1; }
+html body .connectionSummary .selectedConnection { order: 2; }
+html body .connectionSummary > h2#status { order: 3; }
+html body .connectionSummary > .muted#statusHint { order: 4; }
+html body .connectionSummary .consoleStages { order: 5; }
+html body .connectionSummary > .quickConnect { order: 6; }
+html body .connectionSummary .routingControl { order: 7; }
+html body .connectionSummary .connectionMetrics { order: 8; }
+html body .connectionSummary .consolePrompt,
+html body .connectionSummary .reactor { display: none; }
+html body .connectionSummary .panelHeading {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; margin: 0 0 4px;
+}
+html body .stateTag {
+  font-family: var(--sans);
+  font-size: 11px; font-weight: 700; letter-spacing: .12em;
+  padding: 5px 11px; border-radius: 999px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--mint) 14%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--mint) 50%, var(--line));
+}
+html body[data-connection-state="connecting"] .stateTag,
+html body[data-connection-state="verifying"] .stateTag,
+html body[data-connection-state="reconnecting"] .stateTag,
+html body[data-connection-state="degraded"] .stateTag {
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--amber) 55%, var(--line));
+}
+html body[data-connection-state="error"] .stateTag {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+}
+html body .connectionSummary > .selectedConnection {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 0 0 18px;
+  display: flex; align-items: center; gap: 12px;
+}
+html body .selectedConnection .profileSymbol { display: none; }
+html body .selectedConnection .eyebrow { display: none; }
+html body .selectedConnection strong {
+  font-family: var(--display);
+  font-size: 28px; font-weight: 700; line-height: 1.15;
+  letter-spacing: -.01em;
+}
+html body .selectedConnection small {
+  font-family: var(--mono);
+  font-size: 12.5px; color: var(--muted); margin-top: 3px;
+}
+/* Big state word inside a dark inner panel, as in Stitch. The status,
+   hint and stages share the inner surface via matching backgrounds. */
+html body .connectionSummary > h2#status {
+  font-family: var(--display);
+  font-size: clamp(38px, 4.2vw, 56px);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -.02em;
+  text-transform: uppercase;
+  margin: 0;
+  padding: 22px 22px 4px;
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+  border-bottom: 0;
+  border-radius: 20px 20px 0 0;
+  color: var(--accent);
+}
+html body[data-connection-state="connecting"] .connectionSummary > h2#status,
+html body[data-connection-state="verifying"] .connectionSummary > h2#status,
+html body[data-connection-state="reconnecting"] .connectionSummary > h2#status,
+html body[data-connection-state="degraded"] .connectionSummary > h2#status {
+  color: var(--amber);
+}
+html body[data-connection-state="error"] .connectionSummary > h2#status {
+  color: var(--danger);
+}
+html body .connectionSummary > .muted#statusHint {
+  margin: 0;
+  padding: 6px 22px 0;
+  background: var(--stitch-inner);
+  border-left: 1px solid var(--stitch-outline);
+  border-right: 1px solid var(--stitch-outline);
+  font-size: 13.5px; line-height: 1.55; color: var(--muted);
+}
+html body .consoleStages {
+  display: flex; gap: 8px; flex-wrap: wrap;
+  list-style: none;
+  margin: 0;
+  padding: 14px 22px 20px;
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+  border-top: 0;
+  border-radius: 0 0 20px 20px;
+}
+html body .consoleStages li {
+  flex: none;
+  font-family: var(--sans);
+  font-size: 12px; font-weight: 700; letter-spacing: .02em;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: var(--stitch-chip);
+  color: var(--muted);
+  border: 1px solid var(--stitch-outline);
+}
+html body .consoleStages li[data-state="done"],
+html body .consoleStages li[data-state="active"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--mint) 16%, var(--surface));
+  border-color: color-mix(in srgb, var(--mint) 55%, var(--line));
+}
+html body .connectionSummary > .quickConnect {
+  min-height: 54px;
+  margin-top: 16px;
+  font-family: var(--sans);
+  font-size: 15px; font-weight: 700;
+  border-radius: 14px;
+  background: var(--mint);
+  color: var(--on-mint);
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+html body .connectionSummary > .quickConnect:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+html body.isConnected .connectionSummary > .quickConnect {
+  background: transparent;
+  color: #EF4444;
+  border: 1.5px solid #EF4444;
+  box-shadow: none;
+}
+html body[data-connection-state="error"] .connectionSummary > .quickConnect {
+  background: #EF4444;
+  color: #FFFFFF;
+  border-color: transparent;
+}
+/* TUN row + metrics as Stitch cards */
+html body .routingControl {
+  margin-top: 14px;
+  padding: 14px 16px;
+  background: var(--stitch-card);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 16px;
+  font-weight: 700; font-size: 15px;
+  display: flex; align-items: center; gap: 10px;
+}
+html body .routingControl small { font-weight: 500; color: var(--muted); }
+html body .tunState {
+  font-family: var(--sans);
+  font-size: 11px; font-weight: 700;
+  padding: 3px 9px; border-radius: 999px;
+  background: var(--stitch-chip); color: var(--muted);
+}
+html body .tunState[data-on="true"] {
+  background: color-mix(in srgb, var(--mint) 18%, var(--surface));
+  color: var(--accent);
+}
+html body .toggle span {
+  background: var(--stitch-chip);
+  border: 1px solid var(--stitch-outline);
+}
+html body .toggle input:checked + span { background: var(--mint); }
+html body .connectionMetrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+html body .connectionMetrics > div,
+html body .qualityMetrics > div {
+  background: var(--stitch-card);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 16px;
+  padding: 12px 14px;
+  min-width: 0;
+}
+html body .connectionMetrics dt,
+html body .qualityMetrics dt {
+  font-family: var(--sans);
+  font-size: 11px; font-weight: 600; letter-spacing: .04em;
+  text-transform: none;
+  color: var(--muted);
+}
+html body .connectionMetrics dd,
+html body .qualityMetrics dd {
+  font-family: var(--mono);
+  font-size: 13.5px; font-weight: 500;
+  margin-top: 5px;
+}
+html body .qualityPanel {
+  background: var(--stitch-card);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 16px;
+  padding: 16px;
+  margin-top: 12px;
+}
+html body .qualitySparkline {
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 12px;
+}
+html body .healthState { font-family: var(--sans); font-weight: 600; color: var(--muted); }
+
+/* ---------- profile library ---------- */
+html body .toolbar h2 {
+  font-family: var(--display);
+  font-size: 22px; font-weight: 700;
+}
+html body .toolbar .eyebrow { display: none; }
+html body .count {
+  font-family: var(--mono);
+  font-size: 12px; font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  padding: 0 0 0 6px;
+}
+html body .libraryTools { gap: 10px; margin-top: 16px; }
+html body .profileSearch {
+  order: 1; flex: 1 1 220px;
+  min-height: 44px;
+  border-radius: 12px;
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+}
+html body #searchProfiles { font-family: var(--sans); font-size: 14px; }
+html body .librarySelect {
+  order: 2;
+  font-size: 0;
+  letter-spacing: 0;
+}
+html body .librarySelect .customSelect { min-width: 132px; }
+html body .selectTrigger {
+  font-family: var(--sans);
+  font-size: 13.5px; font-weight: 600;
+  min-height: 44px;
+  border-radius: 12px;
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+  color: var(--ink);
+}
+html body .selectMenu {
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--stitch-outline);
+  box-shadow: var(--nest-shadow);
+  font-family: var(--sans);
+}
+html body .selectOption { font-family: var(--sans); border-radius: 10px; }
+html body .filters {
+  order: 3; flex: 1 1 100%;
+  display: flex; gap: 8px; flex-wrap: wrap;
+  padding: 0; background: transparent; border: 0;
+}
+html body .filters button {
+  font-family: var(--sans);
+  font-size: 13px; font-weight: 600;
+  min-height: 38px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: var(--stitch-chip);
+  border: 1px solid var(--stitch-outline);
+  color: var(--muted);
+}
+html body .filters button.selected {
+  background: color-mix(in srgb, var(--mint) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--mint) 60%, var(--line));
+  color: var(--accent);
+  font-weight: 700;
+  box-shadow: none;
+}
+html body #measureAllLatency {
+  order: 0;
+  margin-left: auto;
+  min-height: 42px;
+  padding: 0 16px;
+  border-radius: 12px;
+  font-family: var(--sans);
+  font-size: 13.5px; font-weight: 700;
+  background: var(--stitch-chip);
+  border: 1px solid var(--stitch-outline);
+  color: var(--ink);
+}
+html body #profileCount, html body #profileMatchCount {
+  font-family: var(--sans);
+  font-size: 12px; font-weight: 500;
+  letter-spacing: 0; color: var(--muted);
+}
+
+/* server cards: Stitch flat card, mint Run pill bottom-right */
+html body .profileCards {
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+html body .dashboard > .profileLibrary .profileCard,
+html body .profileCard {
+  background: var(--stitch-card);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 16px;
+  box-shadow: none;
+  padding: 16px;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html body .dashboard > .profileLibrary .profileCard:hover {
+  border-color: color-mix(in srgb, var(--mint) 45%, var(--line));
+  transform: none;
+}
+html body .dashboard > .profileLibrary .profileCard.picked {
+  border-color: color-mix(in srgb, var(--mint) 65%, var(--line));
+  box-shadow: none;
+}
+html body .dashboard > .profileLibrary .profileCard.running {
+  border-color: var(--mint);
+  box-shadow: 0 0 0 1px var(--mint);
+}
+html body .profilePick {
+  font-family: var(--sans);
+  font-size: 16px; font-weight: 700;
+  color: var(--ink);
+  text-align: left;
+  padding: 0;
+}
+html body .profileCardTitle > p {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  margin-top: 6px;
+  border-radius: 0;
+}
+html body .profileMode {
+  font-family: var(--sans);
+  font-size: 11px; font-weight: 700; letter-spacing: .06em;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--mint) 14%, var(--surface));
+  border: 0; border-radius: 999px;
+  padding: 3px 9px;
+}
+html body .cardStatus {
+  font-family: var(--sans);
+  font-size: 11px; font-weight: 700; letter-spacing: .1em;
+  color: var(--muted);
+}
+html body .badgeChip {
+  font-family: var(--sans);
+  font-size: 11.5px; font-weight: 600;
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: var(--stitch-chip);
+  border: 0;
+  color: var(--muted);
+}
+html body .badgeChip[data-kind^="latency"],
+html body .badgeChip[data-kind="quality"] {
+  font-family: var(--mono);
+  font-weight: 600;
+}
+html body .profileCardActions {
+  border-top: 1px solid var(--stitch-outline);
+  padding-top: 12px;
+  margin-top: auto;
+}
+html body .profileCardActions button {
+  width: 38px; height: 38px; min-width: 38px;
+  border-radius: 10px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-family: var(--sans);
+}
+html body .profileCardActions button:hover:not(:disabled) {
+  background: var(--stitch-chip);
+  color: var(--accent);
+}
+html body .profileCardActions button.runProfile {
+  flex: none;
+  margin-left: auto;
+  width: auto; min-width: 92px; height: 40px;
+  padding: 0 18px;
+  border-radius: 12px;
+  background: var(--mint);
+  color: var(--on-mint);
+  border: 1px solid transparent;
+  font-family: var(--sans);
+  font-size: 14px; font-weight: 700;
+}
+html body .profileCardActions button.runProfile.isRunning {
+  background: transparent;
+  color: #EF4444;
+  border: 1.5px solid #EF4444;
+}
+html body .profileCardActions .danger { color: var(--muted); }
+html body .profileCardActions .danger:hover:not(:disabled) {
+  color: #EF4444;
+  background: color-mix(in srgb, #EF4444 12%, var(--surface));
+}
+html body .emptyProfiles {
+  border: 1px dashed var(--stitch-outline);
+  border-radius: 16px;
+  background: var(--stitch-card);
+  color: var(--muted);
+}
+html body .operationFeedback {
+  border-radius: 14px;
+  background: var(--stitch-card);
+  border: 1px solid var(--stitch-outline);
+  font-family: var(--sans);
+}
+
+/* ---------- buttons, inputs, dialogs, menus, toasts ---------- */
+html body button { font-family: var(--sans); border-radius: 12px; }
+html body .primary {
+  background: var(--mint);
+  color: var(--on-mint);
+  border: 1px solid transparent;
+  font-weight: 700;
+  box-shadow: none;
+}
+html body .secondary {
+  background: var(--stitch-chip);
+  border: 1px solid var(--stitch-outline);
+  color: var(--ink);
+  font-weight: 600;
+}
+html body .secondary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--mint) 60%, var(--line));
+  color: var(--accent);
+}
+html body input, html body textarea, html body select {
+  font-family: var(--sans);
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 12px;
+  color: var(--ink);
+}
+html body input:focus, html body textarea:focus, html body select:focus {
+  border-color: var(--mint);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mint) 25%, transparent);
+  outline: none;
+}
+html body dialog {
+  background: var(--stitch-panel);
+  color: var(--ink);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 24px;
+  box-shadow: 0 24px 64px #00000045;
+  font-family: var(--sans);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html body dialog::backdrop {
+  background: rgba(9, 14, 28, 0.68);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+html body .editorBar {
+  background: var(--stitch-panel);
+  border-bottom: 1px solid var(--stitch-outline);
+  border-radius: 24px 24px 0 0;
+}
+html body .editorBar h2 { font-family: var(--display); font-weight: 700; }
+html body .choice, html body .shareFormats button {
+  background: var(--stitch-card);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 16px;
+  font-family: var(--sans);
+}
+html body pre, html body .releaseNotes {
+  background: var(--stitch-inner);
+  border: 1px solid var(--stitch-outline);
+  border-radius: 16px;
+  font-family: var(--mono);
+  color: var(--ink);
+}
+html body #profileActionsMenu,
+html body .profileActionsMenu {
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--stitch-outline);
+  box-shadow: var(--nest-shadow);
+  font-family: var(--sans);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html body .profileActionItem { font-family: var(--sans); border-radius: 12px; }
+html body .profileActionItem:hover,
+html body .profileActionItem:focus-visible { background: var(--stitch-inner); }
+html body .consoleToast {
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--stitch-outline);
+  color: var(--ink);
+  font-family: var(--sans);
+  box-shadow: 0 16px 40px #00000038;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html body .logFilters button {
+  font-family: var(--sans);
+  border-radius: 999px;
+  background: var(--stitch-chip);
+  border: 1px solid var(--stitch-outline);
+  color: var(--muted);
+  font-weight: 700;
+}
+html body .logFilters button.selected {
+  background: color-mix(in srgb, var(--mint) 18%, var(--surface));
+  border-color: color-mix(in srgb, var(--mint) 60%, var(--line));
+  color: var(--accent);
+}
+html body dialog#connectionLogDialog .activityPanel pre {
+  background: var(--stitch-inner);
+  border-radius: 16px;
+}
+
+/* ---------- status bar: thin full-width Stitch footer ---------- */
+html body .consoleStatusBar,
+html body:has(.appShell.sidebarExpanded) .consoleStatusBar {
+  left: 0; right: 0; bottom: 0;
+  border: 0;
+  border-top: 1px solid var(--stitch-outline);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--muted);
+  box-shadow: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 8px 18px;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html body .consoleStatusBar .sbSession {
+  background: transparent;
+  color: var(--accent);
+  padding: 0;
+  font-weight: 700;
+}
+html body .consoleToasts { bottom: 56px; }
+
+/* ---------- responsive: Stitch mobile ---------- */
+@media (max-width: 1100px) {
+  html body #dashboard.dashboard {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+@media (max-width: 900px) {
+  html body #dashboard.dashboard { grid-template-columns: minmax(0, 1fr); }
+  html body .dashboard > .connectionSummary,
+  html body .dashboard > .profileLibrary,
+  html body .dashboard > .networkPanel {
+    grid-column: 1; grid-row: auto;
+  }
+  html body .connectionSummary { order: 1; }
+  html body .profileLibrary { order: 2; }
+  html body .networkPanel { order: 3; }
+}
+@media (max-width: 640px) {
+  html body main#overview { padding: 0 14px 22px; }
+  html body .appHeader {
+    margin: 0 -14px 14px;
+    padding: 10px 14px;
+    flex-wrap: nowrap;
+  }
+  html body .badge, html body .appVersion { display: none; }
+  html body #newProfileNav { padding: 0 12px; }
+  html body #newProfileNav::after { content: ""; }
+  html body .panel,
+  html body .dashboard > .profileLibrary,
+  html body .dashboard > .connectionSummary,
+  html body .networkPanel { padding: 18px; border-radius: 24px; }
+  html body .connectionSummary > h2#status {
+    font-size: 36px;
+    padding: 18px 18px 2px;
+  }
+  html body .connectionSummary > .muted#statusHint { padding: 6px 18px 0; }
+  html body .consoleStages { padding: 12px 18px 16px; }
+  html body .selectedConnection strong { font-size: 24px; }
+  html body .connectionMetrics { grid-template-columns: 1fr 1fr; }
+  html body .qualityMetrics { grid-template-columns: 1fr 1fr; }
+  html body .profileSearch { flex: 1 1 100%; }
+  html body #measureAllLatency { margin-left: 0; }
+  html body dialog,
+  html body dialog#connectionView,
+  html body dialog.clarityEditor {
+    border-radius: 24px 24px 0 0;
+  }
+  html body .editorBar { border-radius: 24px 24px 0 0; }
+  html body .consoleStatusBar { padding: 8px 12px; }
+  html body .consoleToasts { bottom: calc(52px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 430px) {
+  html body .orbitIconButton { width: 40px; height: 40px; min-height: 40px; }
+  html body .brand { font-size: 18px; }
+  html body .connectionSummary > h2#status { font-size: 32px; }
+  html body .profileCardActions button.runProfile { min-width: 84px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html body *, html body *::before, html body *::after {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* ---------- v8.4 refinements from rendered comparison ---------- */
+html body .appHeader > * { flex: none; }
+html body .brand { order: 0; }
+html body .appVersion { order: 1; margin-right: 0; }
+html body .badge { order: 2; margin-left: auto; }
+html body #themeToggle { order: 3; }
+html body #logsNav { order: 4; }
+html body #checkUpdates { order: 5; }
+html body #settingsNav { order: 6; }
+html body #notificationsNav { order: 7; }
+html body #reopenConnectionLog { order: 8; }
+html body #profileActions { order: 9; }
+html body .badge[hidden], html body .appVersion[hidden],
+html body #reopenConnectionLog[hidden] { display: none; }
+html body #newProfileNav {
+  white-space: nowrap;
+  width: auto;
+  min-width: 148px;
+}
+html body .dashboard > .connectionSummary > .selectedConnection {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+html body .profileCardActions button.runProfile {
+  order: 99;
+  margin-left: auto;
+}
+html body .toolbar { position: relative; }
+html body #measureAllLatency {
+  position: absolute;
+  top: 0; right: 0;
+  margin-left: 0;
+}
+html body .libraryTools { padding-right: 0; }
+@media (max-width: 900px) {
+  html body #measureAllLatency { position: static; }
+}
+@media (max-width: 640px) {
+  html body .appHeader { flex-wrap: wrap; }
+  html body .badge { margin-left: 0; }
+  html body #newProfileNav { min-width: 42px; width: 42px; padding: 0; }
+  html body #measureAllLatency { flex: 1 1 100%; }
+}
+html body .appVersion { display: inline-block; margin-right: auto; }
+html body .appVersion[hidden] { display: none; }
+html body .badge { margin-left: 0; }
+html body #newProfileNav::after {
+  content: "Add / Import";
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--on-mint);
+  line-height: 1;
+}
+html body #connectionSummary > .selectedConnection {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0 0 18px;
+}
+@media (max-width: 640px) {
+  html body .appHeader { flex-wrap: nowrap; }
+  html body #checkUpdates, html body #logsNav { display: none; }
+  html body .appVersion { display: none; }
+  html body #newProfileNav::after { content: ""; }
+}
+html body .appHeader #newProfileNav {
+  display: inline-flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+}
+html body .appHeader #newProfileNav .uiIcon { flex: none; margin: 0; }
+
+/* ---------- v8.6 Stitch design-system enhancement ---------- */
+/* Frame: 1360px workspace, 24px page margin, 4/8 column grid. */
+html body main#overview { max-width: 1360px; padding: 0 24px 24px; }
+html body .appHeader {
+  margin: 0 -24px 24px; padding: 12px 24px;
+  background: color-mix(in srgb, var(--stitch-panel) 95%, transparent);
+}
+html body .brand { font-size: 18px; font-weight: 700; gap: 12px; }
+html body .brandLogo {
+  width: 36px; height: 36px; border-radius: 12px; padding: 6px;
+  background: var(--secondary-container);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+html body .appVersion {
+  background: var(--stitch-chip); border: 1px solid var(--stitch-outline);
+  color: var(--muted); font-size: 12px; padding: 2px 8px;
+}
+html body .badge {
+  background: var(--secondary-container); color: var(--on-secondary-container);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+  font-size: 12px; font-weight: 600; padding: 5px 12px;
+}
+html body .orbitIconButton {
+  width: 36px; height: 36px; min-height: 36px; border-radius: 8px;
+  background: var(--stitch-chip); color: var(--muted);
+}
+html body .orbitIconButton:hover { color: var(--ink); background: var(--stitch-inner); }
+html body #newProfileNav {
+  min-width: 0; height: 36px; padding: 0 16px; border-radius: 8px;
+  background: var(--accent); color: var(--accentInk);
+  font-size: 13px; font-weight: 600;
+}
+html body #newProfileNav:hover { color: var(--accentInk); }
+html body #newProfileNav::after { color: var(--accentInk); font-size: 13px; font-weight: 600; }
+
+html body #dashboard.dashboard {
+  grid-template-columns: minmax(0, 4fr) minmax(0, 8fr);
+  gap: 24px;
+}
+html body .dashboard > .networkPanel {
+  grid-column: 2; grid-row: 2;
+}
+/* Quality panel only exists with real samples; no empty strip. */
+html body .dashboard > .networkPanel:has(#qualityPanel[hidden]) { display: none; }
+html body .panel,
+html body .dashboard > .profileLibrary,
+html body .dashboard > .connectionSummary,
+html body .networkPanel,
+html body section.networkPanel.panel {
+  border-radius: 16px; padding: 24px;
+}
+
+/* Hero: Active Tunnel rail. */
+html body .connectionSummary .panelHeading { margin: 0 0 8px; }
+html body .eyebrow,
+html body .panelHeading h2.eyebrow,
+html body h2.eyebrow,
+html body .toolbar .eyebrow {
+  font-size: 12px; letter-spacing: .08em; color: var(--muted);
+}
+html body .stateTag {
+  background: var(--stitch-chip); color: var(--muted);
+  border: 1px solid var(--stitch-outline);
+  font-size: 12px; letter-spacing: 0; text-transform: none; padding: 4px 10px;
+}
+html body .selectedConnection strong { font-size: 24px; font-weight: 600; }
+html body .selectedConnection small { font-size: 12px; }
+html body .dashboard > .connectionSummary > .selectedConnection,
+html body #connectionSummary > .selectedConnection { padding: 0 0 16px; }
+/* State inner panel: dot + title, hint, 3 stage chips. */
+html body .connectionSummary > h2#status {
+  font-family: var(--sans); font-size: 15px; font-weight: 600;
+  letter-spacing: 0; text-transform: none; line-height: 1.4;
+  padding: 16px 16px 0; border-radius: 12px 12px 0 0;
+  display: flex; align-items: center; gap: 8px;
+}
+html body .connectionSummary > h2#status::before {
+  content: ""; width: 10px; height: 10px; border-radius: 999px;
+  background: var(--muted); flex: none;
+}
+html body[data-connection-state="connected"] .connectionSummary > h2#status::before { background: var(--mint); }
+html body[data-connection-state="connecting"] .connectionSummary > h2#status::before,
+html body[data-connection-state="verifying"] .connectionSummary > h2#status::before,
+html body[data-connection-state="reconnecting"] .connectionSummary > h2#status::before,
+html body[data-connection-state="degraded"] .connectionSummary > h2#status::before { background: var(--amber); }
+html body[data-connection-state="error"] .connectionSummary > h2#status::before { background: var(--danger); }
+html body .connectionSummary > .muted#statusHint {
+  padding: 8px 16px 0; font-size: 13px; line-height: 1.55;
+}
+html body .consoleStages {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px; padding: 12px 16px 16px; border-radius: 0 0 12px 12px;
+}
+html body .consoleStages li {
+  border-radius: 8px; padding: 5px 8px; font-size: 12px; font-weight: 600;
+  background: var(--stitch-chip); text-align: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+html body .consoleStages li[data-state="done"],
+html body .consoleStages li[data-state="active"] {
+  background: var(--secondary-container); color: var(--on-secondary-container);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+html body .connectionSummary > .quickConnect {
+  min-height: 44px; margin-top: 16px; border-radius: 8px;
+  background: var(--accent); color: var(--accentInk);
+  font-size: 13px; font-weight: 600;
+}
+html body.isConnected .connectionSummary > .quickConnect {
+  background: var(--error-container); color: var(--on-error-container);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+}
+html body[data-connection-state="error"] .connectionSummary > .quickConnect {
+  background: var(--danger); color: #FFFFFF;
+}
+html body .routingControl {
+  border-radius: 12px; background: var(--stitch-inner);
+  padding: 12px 16px; font-size: 14px; font-weight: 600;
+}
+html body .toggle input:checked + span { background: var(--accent); }
+html body .connectionMetrics { gap: 8px; margin-top: 16px; }
+html body .connectionMetrics > div,
+html body .qualityMetrics > div {
+  border-radius: 8px; background: var(--stitch-inner); padding: 10px 12px;
+}
+html body .connectionMetrics dt,
+html body .qualityMetrics dt { font-size: 12px; font-weight: 600; color: var(--ink); }
+html body .connectionMetrics dd,
+html body .qualityMetrics dd { font-size: 12px; color: var(--muted); margin-top: 4px; }
+html body .qualityPanel {
+  background: transparent; border: 0; border-radius: 0; padding: 0; margin-top: 0;
+}
+html body .qualityHead h3 { font-family: var(--display); font-size: 18px; font-weight: 600; }
+html body .qualityScore {
+  background: var(--secondary-container); color: var(--on-secondary-container);
+  border-radius: 999px; padding: 3px 10px; font-size: 12px; font-weight: 600;
+}
+html body .qualityMetrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+html body .qualitySparkline {
+  background: var(--surface-lowest); border-radius: 12px; height: 96px; width: 100%;
+}
+html body .networkPanel .panelHeading { display: none; }
+
+/* Library + cards. */
+html body .toolbar h2 { font-size: 18px; font-weight: 600; }
+html body .count {
+  background: var(--stitch-chip); border: 1px solid var(--stitch-outline);
+  border-radius: 999px; padding: 2px 8px; color: var(--muted);
+}
+html body #measureAllLatency {
+  min-height: 36px; border-radius: 8px; background: var(--stitch-chip);
+  font-size: 13px; font-weight: 600; color: var(--ink);
+}
+html body .profileSearch {
+  min-height: 40px; border-radius: 8px; background: var(--surface-lowest);
+}
+html body .selectTrigger {
+  min-height: 40px; border-radius: 8px; background: var(--stitch-inner);
+  font-size: 13px;
+}
+html body .selectMenu { border-radius: 12px; }
+html body .selectOption { border-radius: 8px; }
+html body .filters button {
+  min-height: 32px; padding: 5px 12px; font-size: 12px; font-weight: 600;
+  background: var(--stitch-inner); color: var(--muted);
+}
+html body .filters button.selected {
+  background: var(--secondary-container); color: var(--on-secondary-container);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+html body .profileCards { gap: 16px; }
+html body .dashboard > .profileLibrary .profileCard,
+html body .profileCard {
+  border-radius: 12px; background: var(--stitch-card); padding: 16px;
+}
+html body .dashboard > .profileLibrary .profileCard.running {
+  border-color: var(--accent); box-shadow: none;
+}
+html body .profileMode {
+  background: var(--stitch-chip); color: var(--muted);
+  font-size: 11px; letter-spacing: .04em; padding: 3px 8px;
+}
+html body .profilePick { font-size: 15px; font-weight: 600; }
+html body .cardStatus { letter-spacing: 0; text-transform: none; font-size: 12px; }
+html body .cardStatus[data-state="connected"] {
+  background: var(--secondary-container); color: var(--on-secondary-container);
+  border-radius: 999px; padding: 3px 9px;
+}
+/* Stitch cards carry no meta grid; endpoint + badges carry the data. */
+html body .profileCard .cardMeta { display: none; }
+html body .badgeChip {
+  background: transparent; border: 0; padding: 2px 0;
+  font-size: 12px; color: var(--muted);
+}
+html body .badgeChip[data-kind="favorite"] { color: var(--amber); }
+html body .badgeChip[data-kind="trust"] {
+  display: flex; width: 100%; box-sizing: border-box;
+  background: color-mix(in srgb, var(--warning-container) 65%, transparent);
+  color: var(--on-warning-container);
+  border: 1px solid color-mix(in srgb, var(--amber) 30%, transparent);
+  border-radius: 8px; padding: 6px 8px; font-size: 12px; font-weight: 500;
+}
+html body .profileCardActions { padding-top: 12px; gap: 4px; }
+html body .profileCardActions button {
+  width: 32px; height: 32px; min-width: 32px; border-radius: 8px;
+}
+html body .profileCardActions button:hover:not(:disabled) {
+  background: var(--stitch-chip); color: var(--ink);
+}
+html body .profileCardActions .danger { color: var(--danger); }
+html body .profileCardActions button.runProfile {
+  min-width: 0; height: 34px; padding: 0 14px; border-radius: 8px;
+  background: var(--accent); color: var(--accentInk);
+  font-size: 13px; font-weight: 600;
+}
+html body .profileCardActions button.runProfile.isRunning {
+  background: var(--error-container); color: var(--on-error-container);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+}
+html body .emptyProfiles { border-radius: 12px; }
+html body .operationFeedback { border-radius: 12px; }
+html body #pageError {
+  background: var(--warning-container); color: var(--on-warning-container);
+  border: 1px solid color-mix(in srgb, var(--amber) 30%, transparent);
+  border-radius: 12px;
+}
+html body #pageError:empty { display: none; }
+
+/* Controls, dialogs, menus, toasts, log. */
+html body button { border-radius: 8px; }
+html body .primary { background: var(--accent); color: var(--accentInk); }
+html body .secondary { background: var(--stitch-chip); }
+html body input, html body textarea, html body select { border-radius: 8px; }
+html body input:focus, html body textarea:focus, html body select:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+html body dialog { border-radius: 16px; }
+html body .editorBar { border-radius: 16px 16px 0 0; }
+html body .choice, html body .shareFormats button { border-radius: 12px; }
+html body pre, html body .releaseNotes { border-radius: 12px; }
+html body #profileActionsMenu, html body .profileActionsMenu { border-radius: 12px; }
+html body .profileActionItem { border-radius: 8px; }
+html body .consoleToast { border-radius: 12px; }
+html body dialog#connectionLogDialog .activityPanel pre { border-radius: 12px; }
+html body .consoleStatusBar {
+  background: var(--surface-lowest); font-size: 12px; padding: 7px 24px;
+}
+html body .consoleStatusBar .sbSession { color: var(--muted); font-weight: 500; }
+
+/* Responsive: stack hero -> library -> quality, Stitch mobile. */
+@media (max-width: 1100px) {
+  html body #dashboard.dashboard {
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 16px;
+  }
+}
+@media (max-width: 900px) {
+  html body #dashboard.dashboard { grid-template-columns: minmax(0, 1fr); }
+  html body .dashboard > .connectionSummary { grid-column: 1; grid-row: 1; }
+  html body .dashboard > .profileLibrary { grid-column: 1; grid-row: 2; }
+  html body .dashboard > .networkPanel { grid-column: 1; grid-row: 3; }
+}
+@media (max-width: 640px) {
+  html body main#overview { padding: 0 16px 20px; }
+  html body .appHeader { margin: 0 -16px 16px; padding: 10px 16px; }
+  html body .panel,
+  html body .dashboard > .profileLibrary,
+  html body .dashboard > .connectionSummary,
+  html body .networkPanel { padding: 16px; border-radius: 16px; }
+  html body .connectionSummary > h2#status { font-size: 15px; padding: 14px 14px 0; }
+  html body .connectionSummary > .muted#statusHint { padding: 6px 14px 0; }
+  html body .consoleStages { padding: 10px 14px 14px; }
+  html body .selectedConnection strong { font-size: 22px; }
+  html body .qualityMetrics { grid-template-columns: 1fr 1fr; }
+  html body dialog,
+  html body dialog#connectionView,
+  html body dialog.clarityEditor { border-radius: 16px 16px 0 0; }
+  html body .editorBar { border-radius: 16px 16px 0 0; }
+  html body .consoleStatusBar { padding: 7px 12px; }
+}
+@media (max-width: 430px) {
+  html body .orbitIconButton { width: 36px; height: 36px; min-height: 36px; }
+  html body .brand { font-size: 17px; }
+  html body .profileCardActions button.runProfile { min-width: 0; }
+  html body .connectionMetrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+/* Dark orbit layer outranks plain stitch selectors; ID/dark rules win. */
+html[data-theme="dark"] body #connectionSummary,
+html[data-theme="dark"] body #profilesView,
+html[data-theme="dark"] body .networkPanel,
+html body #connectionSummary,
+html body #profilesView {
+  background: var(--stitch-panel);
+  border-color: var(--stitch-outline);
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+html[data-theme="dark"] body .profileCard,
+html[data-theme="dark"] body .profileCard.picked,
+html[data-theme="dark"] body .profileCard.running {
+  background: var(--stitch-card);
+}
+html[data-theme="dark"] body .connectionMetrics > div,
+html[data-theme="dark"] body .qualityMetrics > div {
+  background: var(--stitch-inner); border-color: var(--stitch-outline);
+}
+html[data-theme="dark"] body .orbitIconButton {
+  background: var(--stitch-chip); border-color: var(--stitch-outline);
+  color: var(--muted); box-shadow: none;
+}
+html[data-theme="dark"] body .appHeader {
+  background: color-mix(in srgb, var(--stitch-panel) 95%, transparent);
+  border-color: var(--stitch-outline); box-shadow: none;
+}
+/* Header spans the viewport; content aligns to the 1360px workspace. */
+html body .appHeader {
+  width: 100vw; box-sizing: border-box;
+  margin-left: calc(50% - 50vw); margin-right: calc(50% - 50vw);
+  padding-left: max(24px, calc((100vw - 1360px) / 2 + 24px));
+  padding-right: max(24px, calc((100vw - 1360px) / 2 + 24px));
+}
+@media (max-width: 640px) {
+  html body .appHeader { padding-left: 16px; padding-right: 16px; }
+}
+html body .connectionMetrics dd,
+html body .qualityMetrics dd {
+  font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+html body .connectionMetrics dt,
+html body .qualityMetrics dt { letter-spacing: 0; }
+html[data-theme="dark"] body .dashboard > .profileLibrary .profileCard,
+html[data-theme="dark"] body .dashboard > .profileLibrary .profileCard.picked,
+html[data-theme="dark"] body .dashboard > .profileLibrary .profileCard.running,
+html[data-theme="dark"] body .dashboard > .profileLibrary .profileCard:hover {
+  background: var(--stitch-card);
+}
+html[data-theme="dark"] body .profileCardTitle > p {
+  background: transparent; border: 0; color: var(--muted);
+}
+html[data-theme="dark"] body dialog#connectionLogDialog,
+html body dialog#connectionLogDialog {
+  background: var(--stitch-panel); color: var(--ink);
+  border: 1px solid var(--stitch-outline); border-radius: 16px;
+}
+html body dialog#connectionLogDialog .activityPanel pre {
+  background: var(--surface-lowest); color: var(--ink);
+  border: 1px solid var(--stitch-outline);
+}
+html[data-theme="dark"] body .dashboard > .profileLibrary .profileCardActions button,
+html body .dashboard > .profileLibrary .profileCardActions button {
+  background: transparent; border: 0; box-shadow: none;
+}
+html body .dashboard > .profileLibrary .profileCardActions button.runProfile {
+  background: var(--accent); color: var(--accentInk);
+}
+html body .dashboard > .profileLibrary .profileCardActions button.runProfile.isRunning {
+  background: var(--error-container); color: var(--on-error-container);
+}
+html[data-theme="dark"] body .dashboard > .profileLibrary .profileCardTitle > p,
+html body .dashboard > .profileLibrary .profileCardTitle > p {
+  background: transparent; border: 0; color: var(--muted); padding: 0;
+}
+html body .qualityHead h3 { text-transform: none; letter-spacing: 0; }
+html body .connectionMetrics { grid-template-columns: 1.25fr 1fr 1fr; }
+html body .connectionMetrics dd { font-size: 11px; }
+html body .consoleStages li { font-size: 11px; padding: 5px 4px; letter-spacing: 0; }
+html[data-theme="dark"] body dialog,
+html body dialog {
+  background: var(--stitch-panel); color: var(--ink);
+  border-color: var(--stitch-outline);
+}
+html[data-theme="dark"] body .editorBar, html body .editorBar {
+  background: var(--stitch-panel); border-color: var(--stitch-outline);
+}
+html[data-theme="dark"] body .choice,
+html[data-theme="dark"] body .shareFormats button {
+  background: var(--stitch-card); border-color: var(--stitch-outline);
+}
+html body .dashboard > .profileLibrary .profileCard.running {
+  border-color: var(--accent); box-shadow: none;
+}
+html body .networkPanel .qualityMetrics {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 640px) {
+  html body .networkPanel .qualityMetrics { grid-template-columns: 1fr 1fr; }
+}
+html body .connectionMetrics dd { font-size: 10.5px; letter-spacing: -.03em; }
+html body .badge.active {
+  background: var(--secondary-container); color: var(--on-secondary-container);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+html body dialog#connectionLogDialog .textbutton,
+html body dialog#connectionLogDialog .secondary {
+  background: var(--stitch-chip); color: var(--ink);
+  border: 1px solid var(--stitch-outline); border-radius: 8px;
+}
+html[data-theme="dark"] body dialog .editorBody,
+html body dialog .editorBody {
+  background: var(--stitch-panel); background-image: none;
+}
+@media (max-width: 430px) {
+  html body .dashboard > .profileLibrary .profileCardActions button {
+    width: 28px; height: 28px; min-width: 28px;
+  }
+  html body .dashboard > .profileLibrary .profileCardActions button.runProfile {
+    width: auto; height: 32px; min-width: 0; padding: 0 12px;
+  }
+}
+@media (max-width: 430px) {
+  html body .dashboard > .profileLibrary .profileCard .profileCardActions {
+    flex-wrap: nowrap; gap: 2px;
+  }
+  html body .dashboard > .profileLibrary .profileCardActions button.runProfile {
+    margin-left: auto; font-size: 12px; padding: 0 10px;
+  }
+}
+html body[data-connection-state="error"] .connectionSummary > .quickConnect {
+  background: var(--error-container); color: var(--on-error-container);
+}
+html body .operationMessage, html body .feedbackBanner, html body #operationFeedback {
+  background: var(--stitch-chip); color: var(--ink);
+  border: 1px solid var(--stitch-outline); border-radius: 12px;
+}
+html body .connectionMetrics dt { text-transform: none; }
+html body .libraryCount, html body #libraryCount {
+  background: var(--stitch-chip); color: var(--muted);
+}
+html:not([data-theme="dark"]) body .badgeChip[data-kind="trust"] {
+  background: color-mix(in srgb, var(--tertiary-container) 35%, var(--surface));
+  color: #7A3A00;
+}
+html body .connectionMetrics { grid-template-columns: 1.45fr 1.15fr 1fr; }
+html body .connectionMetrics dd {
+  font-size: 10px; overflow: visible; text-overflow: clip; max-width: none;
+}
+html body .connectionMetrics > div { padding: 10px; }

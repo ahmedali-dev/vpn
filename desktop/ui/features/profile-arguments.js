@@ -27,7 +27,12 @@ function exportLink() {
     fields.mode = $("xhttpMode").value || "auto";
     fields.extra = extra;
   }
-  if (security === "reality") fields.spx = $("realitySpiderX").value || "/";
+  if (security === "reality") {
+    fields.spx = $("realitySpiderX").value || "/";
+    fields.pbk = $("realityPublicKey")?.value.trim() || "";
+    fields.sid = $("realityShortId")?.value.trim() || "";
+    fields.flow = $("realityFlow")?.value.trim() || "";
+  }
   if (link.startsWith("vmess://")) {
     Object.assign(fields, {
       add: $("vmessAddress").value.trim(),
@@ -58,6 +63,9 @@ for (const id of [
   "xhttpMode",
   "xhttpExtra",
   "realitySpiderX",
+  "realityPublicKey",
+  "realityShortId",
+  "realityFlow",
 ])
   for (const event of ["change", "input"])
     $(id).addEventListener(event, () => (vmessDirty = true));
@@ -93,6 +101,13 @@ function args() {
     );
     if ($("sshIPv4Only").checked) result.push("-ssh-ipv4-only");
     add("-ssh-known-hosts", "knownHosts");
+    add("-ssh-key-file", "sshKeyFile");
+    if ($("sshKeyPassphrase")?.value)
+      result.push("-ssh-key-passphrase", $("sshKeyPassphrase").value);
+    result.push(
+      "-ssh-legacy-algorithms",
+      $("sshLegacyAlgorithms")?.checked === false ? "off" : "on",
+    );
     add("-tls-ca", "tlsCA");
     add("-proxy", "proxy");
     add("-payload-file", "payloadFile");
@@ -133,6 +148,11 @@ args = () => {
   if ($("mode").value === "ssh")
     result.push("-ssh-pool-size", $("sshPoolSize").value || "2");
   result.push("-tun-dns-server", $("tunDnsServer").value.trim() || "1.1.1.1");
+  if ($("tunDnsServer2")?.value.trim())
+    result.push("-tun-dns-server-2", $("tunDnsServer2").value.trim());
+  if ($("blockDoh")?.checked) result.push("-block-doh");
+  if ($("preTunKillSwitch")?.checked) result.push("-pre-tun-kill-switch");
+  result.push("-health-probe-budget", $("healthProbeBudget")?.value || "5");
   result.push("-xray-log-level", $("xrayLogLevel").value || "info");
   result.push("-health-timeout", $("healthTimeout").value || "20");
   if ($("blockQuic").checked) result.push("-block-quic");
@@ -152,7 +172,18 @@ applyArgs = (values) => {
   $("tunMTU").value = take("-tun-mtu", "1500");
   $("sshPoolSize").value = take("-ssh-pool-size", "2");
   $("tunDnsServer").value = take("-tun-dns-server", "1.1.1.1");
+  if ($("tunDnsServer2")) $("tunDnsServer2").value = take("-tun-dns-server-2", "");
+  if ($("blockDoh")) $("blockDoh").checked = values.includes("-block-doh");
+  if ($("preTunKillSwitch"))
+    $("preTunKillSwitch").checked = values.includes("-pre-tun-kill-switch");
+  if ($("healthProbeBudget"))
+    $("healthProbeBudget").value = take("-health-probe-budget", "5");
   $("xrayLogLevel").value = take("-xray-log-level", "info");
+  if ($("sshKeyFile")) $("sshKeyFile").value = take("-ssh-key-file", "");
+  if ($("sshKeyPassphrase"))
+    $("sshKeyPassphrase").value = take("-ssh-key-passphrase", "");
+  if ($("sshLegacyAlgorithms"))
+    $("sshLegacyAlgorithms").checked = take("-ssh-legacy-algorithms", "on") !== "off";
   $("verifiedObservedKey").checked = false;
   refreshTrust();
   const routeIndex = values.indexOf("-routing-rules");

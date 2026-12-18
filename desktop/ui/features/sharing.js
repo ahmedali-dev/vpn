@@ -74,7 +74,7 @@ function chooseShareFormat(format) {
     $("shareStatus").textContent = error.message;
   }
 }
-function openShare(profile) {
+function openShare(profile, returnFocus) {
   sharingProfileId = profile.id;
   sharingName = profile.name;
   shareGeneration++;
@@ -89,7 +89,9 @@ function openShare(profile) {
   document
     .querySelectorAll("[data-share-format]")
     .forEach((b) => b.setAttribute("aria-pressed", "false"));
-  $("shareDialog").showModal();
+  if (returnFocus) dialogReturnFocus.set($("shareDialog"), returnFocus);
+  openDialog($("shareDialog"),
+    document.querySelector?.("[data-share-format]"));
 }
 document
   .querySelectorAll("[data-share-format]")
@@ -97,7 +99,7 @@ document
     (button) =>
       (button.onclick = () => chooseShareFormat(button.dataset.shareFormat)),
   );
-$("closeShare").onclick = () => $("shareDialog").close();
+$("closeShare").onclick = () => closeDialog($("shareDialog"));
 $("shareDialog").addEventListener("close", () => {
   shareGeneration++;
   $("sharePassword").value = "";
@@ -217,7 +219,8 @@ $("pasteShared").onclick = async () => {
 $("openShareFile").onclick = () => $("sharedFile").click();
 function openImportDialog() {
   closeProfileActions();
-  if (!$("importDialog").open) $("importDialog").showModal();
+  if (!$("importDialog").open) openDialog($("importDialog"), "sharedInput");
+  else $("sharedInput").focus?.({ preventScroll: true });
 }
 function showImportError(error) {
   openImportDialog();
@@ -226,7 +229,8 @@ function showImportError(error) {
 }
 function stageProfileInput(input, name = "Dropped content") {
   if (input.kind === "link") {
-    if ($("importDialog").open) $("importDialog").close();
+    if ($("connectionView").open && !confirmDiscardEditor()) return;
+    if ($("importDialog").open) closeDialog($("importDialog"));
     closeProfileActions();
     newProfile();
     $("mode").value = "xray";
@@ -294,10 +298,96 @@ async function handleProfileDrop(event) {
     showImportError(error);
   }
 }
+function normalizeBulkReport(result) {
+  const list = (value) => Array.isArray(value) ? value : [];
+  const count = (value) => Array.isArray(value) ? value.length
+    : Number.isFinite(Number(value)) && value !== null && value !== undefined ? Number(value) : 0;
+  let imported = list(result?.imported), invalid = list(result?.invalid),
+      duplicates = list(result?.duplicates);
+  if (Array.isArray(result?.results)) {
+    for (const item of result.results) {
+      const status = String(item?.status || item?.outcome || "").toLowerCase();
+      if (["imported", "saved", "ok", "created"].includes(status)) imported.push(item);
+      else if (["duplicate", "duplicates", "skipped"].includes(status)) duplicates.push(item);
+      else invalid.push(item);
+    }
+  }
+  const nameOf = (item) => typeof item === "string" ? item
+    : item?.name || item?.profile?.name || item?.error || item?.reason || "Unnamed";
+  return {
+    importedCount: count(result?.importedCount ?? result?.imported) || imported.length,
+    invalidCount: count(result?.invalidCount ?? result?.invalid) || invalid.length,
+    duplicateCount: count(result?.duplicateCount ?? result?.duplicates) || duplicates.length,
+    importedNames: imported.map(nameOf),
+    invalidNames: invalid.map(nameOf),
+    duplicateNames: duplicates.map(nameOf),
+  };
+}
+function renderBulkReport(result) {
+  const report = normalizeBulkReport(result);
+  const box = document.getElementById?.("importBulkReport");
+  const summary = `Bulk import: ${report.importedCount} imported, ` +
+    `${report.invalidCount} invalid, ${report.duplicateCount} duplicate${report.duplicateCount === 1 ? "" : "s"}.`;
+  if (box) {
+    box.hidden = false;
+    box.replaceChildren?.();
+    const head = document.createElement("p");
+    head.textContent = summary;
+    box.append?.(head);
+    for (const [label, names] of [["Imported", report.importedNames],
+                                  ["Invalid", report.invalidNames],
+                                  ["Duplicates", report.duplicateNames]]) {
+      if (!names.length) continue;
+      const line = document.createElement("p");
+      line.textContent = label + ": " + names.join(", ");
+      box.append?.(line);
+    }
+  }
+  return { ...report, summary };
+}
+function looksLikeBulkImport(text) {
+  const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length > 1) return true;
+  return /^(vmess|vless|trojan|ss):\/\//i.test(lines[0] || "");
+}
 $("importShared").onclick = async () => {
   const code = $("sharedInput").value.trim(),
     password = $("sharedPassword").value;
+  const sessionOnly = !!$("importSessionOnly")?.checked;
   $("importSharedStatus").className = "notice";
+  showTrustWarnings("importTrustWarning", null);
+  const bulkBox = document.getElementById?.("importBulkReport");
+  if (bulkBox) bulkBox.hidden = true;
+  if (looksLikeBulkImport(code)) {
+    $("importShared").disabled = true;
+    $("importSharedStatus").textContent = "Importing links…";
+    try {
+      const result = await api("profiles/bulk-import", { text: code, sessionOnly: !!$("importSessionOnly")?.checked });
+      const report = renderBulkReport(result);
+      const warnings = showTrustWarnings("importTrustWarning", result);
+      profileFilter = "all";
+      $("searchProfiles").value = "";
+      document.querySelectorAll("[data-filter]").forEach((b) => {
+        const active = b.dataset.filter === "all";
+        b.classList.toggle("selected", active);
+        b.setAttribute?.("aria-pressed", String(active));
+      });
+      await loadProfiles();
+      $("importSharedStatus").className = "notice success";
+      $("importSharedStatus").textContent = report.summary +
+        " Imported profiles have not been connected." +
+        (warnings.length ? " See the trust warning above." : "");
+      if (report.importedCount) $("sharedInput").value = "";
+      if (typeof showOperationMessage === "function")
+        showOperationMessage(report.summary, report.importedCount ? "success" : "info");
+    } catch (error) {
+      $("importSharedStatus").className = "notice error";
+      $("importSharedStatus").textContent = error.message;
+    } finally {
+      $("importShared").disabled = false;
+    }
+    return;
+  }
   if (
     !validSharePrefix(code) ||
     (protectedShare(code) && password.length < 8)
@@ -305,26 +395,33 @@ $("importShared").onclick = async () => {
     $("importSharedStatus").className = "notice error";
     $("importSharedStatus").textContent = validSharePrefix(code)
       ? "This code needs its password (at least 8 characters)."
-      : "Enter a valid TunnelNest share code.";
+      : "Enter a valid TunnelNest share code or protocol link(s).";
     return;
   }
   $("importShared").disabled = true;
   $("importSharedStatus").textContent = "Checking shared profile…";
   try {
-    const saved = await api("profiles/import-shared", { code, password });
+    const saved = await api("profiles/import-shared", { code, password, sessionOnly });
     $("sharedInput").value = "";
     $("sharedPassword").value = "";
     profileFilter = "all";
     $("searchProfiles").value = "";
     document
       .querySelectorAll("[data-filter]")
-      .forEach((b) =>
-        b.classList.toggle("selected", b.dataset.filter === "all"),
-      );
+      .forEach((b) => {
+        const active = b.dataset.filter === "all";
+        b.classList.toggle("selected", active);
+        b.setAttribute?.("aria-pressed", String(active));
+      });
     await loadProfiles();
+    const warnings = showTrustWarnings("importTrustWarning", saved);
     $("importSharedStatus").className = "notice success";
     $("importSharedStatus").textContent =
-      "Saved new profile: " + saved.name + ". It has not been connected.";
+      "Saved new profile: " + saved.name + ". It has not been connected." +
+      (sessionOnly ? " Credentials are session-only." : "") +
+      (warnings.length ? " See the trust warning above." : "");
+    if (typeof showOperationMessage === "function" && !warnings.length)
+      showOperationMessage(`Imported “${saved.name}”.`, "success");
   } catch (error) {
     $("importSharedStatus").className = "notice error";
     $("importSharedStatus").textContent = error.message;

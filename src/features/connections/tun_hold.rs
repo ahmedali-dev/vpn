@@ -38,6 +38,18 @@ impl TunHold {
         self.process.check_running("TUN")
     }
 
+    /// Some(reason) when the held sing-box has already exited. A dead
+    /// hold must be discarded and replaced with a fresh TUN; it owns no
+    /// routes and reusing it fails readiness instantly on every attempt.
+    pub fn dead_reason(&mut self) -> Option<String> {
+        self.process.exit_status().map(|status| {
+            format!(
+                "held TUN process exited: {status}; PID={:?}",
+                self.process.pid()
+            )
+        })
+    }
+
     /// Stops sing-box and verifies the owned interface/routes are removed.
     /// Never deletes another application's routes. Returns Err with the
     /// Cleanup category when removal cannot be verified.
@@ -47,6 +59,9 @@ impl TunHold {
             other => other,
         };
         self.process.stop().await;
+        // Clean teardown: the ownership state must not outlive the core, or
+        // the next startup would treat it as a (stale) orphan record.
+        super::tun_ownership::record_tun_stopped();
         finish_core_logs(&mut self.log_jobs, r).await;
         let device_ips = self.device_ips.clone();
         let check = async {
@@ -101,6 +116,27 @@ impl TunHold {
     }
 }
 
+/// What to do with a held TUN at attempt start / before reuse.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HoldAction {
+    /// Alive, TUN still enabled, identical exclusions: reuse fail-closed.
+    Reuse,
+    /// Process exited: discard the hold and start a fresh TUN.
+    DiscardDead,
+    /// TUN disabled or exclusions changed: teardown and restart fresh.
+    RestartChanged,
+}
+
+pub(super) fn hold_action(alive: bool, tun_enabled: bool, exclusions_match: bool) -> HoldAction {
+    if !alive {
+        HoldAction::DiscardDead
+    } else if !tun_enabled || !exclusions_match {
+        HoldAction::RestartChanged
+    } else {
+        HoldAction::Reuse
+    }
+}
+
 /// Decision: keep the TUN alive fail-closed after an attempt?
 /// Only for a retryable failure while the user has not disconnected.
 /// Success (user cancel path), permanent errors and user disconnect all
@@ -110,25 +146,42 @@ pub(super) fn keep_tun_fail_closed(
     outcome_is_permanent: bool,
     user_cancelled: bool,
     tun_present: bool,
+    tun_alive: bool,
 ) -> bool {
-    tun_present && outcome_is_error && !outcome_is_permanent && !user_cancelled
+    // A dead TUN is never held: it owns no routes, so "kept fail-closed"
+    // would be false, and the next attempt would reuse the corpse.
+    tun_present && tun_alive && outcome_is_error && !outcome_is_permanent && !user_cancelled
 }
 
 #[cfg(test)]
 mod tests {
+    use super::HoldAction;
+    use super::hold_action;
     use super::keep_tun_fail_closed;
 
     #[test]
     fn tun_is_held_only_for_retryable_failures_without_user_disconnect() {
         // Retryable failure, user still connected: hold (fail closed).
-        assert!(keep_tun_fail_closed(true, false, false, true));
+        assert!(keep_tun_fail_closed(true, false, false, true, true));
         // Permanent error: tear down so the user can fix and reconnect.
-        assert!(!keep_tun_fail_closed(true, true, false, true));
+        assert!(!keep_tun_fail_closed(true, true, false, true, true));
         // User disconnect: tear down even if the attempt also errored.
-        assert!(!keep_tun_fail_closed(true, false, true, true));
+        assert!(!keep_tun_fail_closed(true, false, true, true, true));
         // Clean outcome: tear down.
-        assert!(!keep_tun_fail_closed(false, false, false, true));
+        assert!(!keep_tun_fail_closed(false, false, false, true, true));
+        // Dead TUN after a retryable failure: never installed into the
+        // hold; the next attempt must start a fresh TUN.
+        assert!(!keep_tun_fail_closed(true, false, false, true, false));
         // No TUN (proxy mode or TUN never started): nothing to hold.
-        assert!(!keep_tun_fail_closed(true, false, false, false));
+        assert!(!keep_tun_fail_closed(true, false, false, false, true));
+    }
+
+    #[test]
+    fn dead_held_tun_is_discarded_live_hold_is_reused() {
+        assert_eq!(hold_action(true, true, true), HoldAction::Reuse);
+        assert_eq!(hold_action(false, true, true), HoldAction::DiscardDead);
+        assert_eq!(hold_action(false, false, false), HoldAction::DiscardDead);
+        assert_eq!(hold_action(true, true, false), HoldAction::RestartChanged);
+        assert_eq!(hold_action(true, false, true), HoldAction::RestartChanged);
     }
 }

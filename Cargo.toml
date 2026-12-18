@@ -1,6 +1,6 @@
 [package]
 name = "tunnelnest"
-version = "5.0.0"
+version = "5.2.0"
 edition = "2024"
 description = "TunnelNest Rust tunnel engine and local desktop control service"
 
@@ -13,7 +13,7 @@ default = []
 desktop = ["dep:tauri", "dep:tauri-build", "dep:rfd", "dep:tauri-plugin-notification", "dep:winreg", "dep:cc"]
 
 [dependencies]
-tauri = { version = "2", features = ["custom-protocol"], optional = true }
+tauri = { version = "2", features = ["custom-protocol", "tray-icon"], optional = true }
 rfd = { version = "0.15", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 

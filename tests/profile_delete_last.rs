@@ -19,9 +19,11 @@ fn profile(name: &str, host: &str) -> Profile {
     Profile {
         name: name.into(),
         mode: "ssh".into(),
-        args: ["-mode", "ssh", "-H", host, "-P", "443", "-u", "user", "-p", "pass"]
-            .map(String::from)
-            .to_vec(),
+        args: [
+            "-mode", "ssh", "-H", host, "-P", "443", "-u", "user", "-p", "pass",
+        ]
+        .map(String::from)
+        .to_vec(),
         ..Default::default()
     }
 }

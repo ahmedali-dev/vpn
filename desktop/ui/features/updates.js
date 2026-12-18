@@ -2,7 +2,8 @@
 /** Manual stable-release checks and an explicit system-browser release link. */
 let updateReleaseTag = "";
 $("checkUpdates").onclick = async () => {
-  $("updatesDialog").showModal();
+  if (typeof openDialog === "function") openDialog($("updatesDialog"), "closeUpdates");
+  else $("updatesDialog").showModal();
   await checkAppUpdates();
 };
 $("closeUpdates").onclick = () => $("updatesDialog").close();

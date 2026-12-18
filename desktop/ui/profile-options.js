@@ -73,6 +73,15 @@
     "-ssh-pool-size",
     "-tun-dns-server",
     "-xray-log-level",
+    "-tun-dns-server-2",
+    "-health-probe-budget",
+    "-log-channel-events",
+    "-block-doh",
+    "-pre-tun-kill-switch",
+    "-tun-mss-clamp",
+    "-ssh-legacy-algorithms",
+    "-ssh-key-file",
+    "-ssh-key-passphrase",
   ]);
   function merge(original, edited) {
     original = normalize(original);
@@ -158,7 +167,7 @@
     if (!["vless:", "trojan:"].includes(url.protocol)) return link;
     for (const [key, value] of Object.entries(fields)) {
       if (
-        !["host", "path", "serviceName", "mode", "extra", "spx"].includes(key)
+        !["host", "path", "serviceName", "mode", "extra", "spx", "pbk", "sid", "flow", "fp"].includes(key)
       )
         continue;
       if (value === "" || value === null) url.searchParams.delete(key);

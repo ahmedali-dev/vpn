@@ -22,7 +22,7 @@ pub struct Redactor {
 impl Redactor {
     pub fn for_config(c: &Config) -> Self {
         let mut secrets = vec![];
-        for key in ["u", "p", "v2ray-uuid", "v2ray-link"] {
+        for key in ["u", "p", "v2ray-uuid", "v2ray-link", "ssh-key-passphrase"] {
             if let Some(v) = c.flags.get(key) {
                 secrets.push(v.clone());
             }
@@ -48,15 +48,33 @@ impl Redactor {
         Self { secrets }
     }
     pub fn clean(&self, text: &str) -> String {
+        // Private-key material is multi-line: redact the whole block,
+        // not just the header line. This also protects diagnostics,
+        // which re-redacts with an empty (pattern-only) redactor.
+        let mut in_key_block = false;
         let text = text
             .lines()
             .map(|line| {
+                let upper = line.to_ascii_uppercase();
+                if upper.contains("PRIVATE KEY-----") && upper.contains("BEGIN") {
+                    in_key_block = true;
+                    return "[private key redacted]";
+                }
+                if in_key_block {
+                    if upper.contains("PRIVATE KEY-----") && upper.contains("END") {
+                        in_key_block = false;
+                    }
+                    return "[private key redacted]";
+                }
                 let lower = line.to_ascii_lowercase();
                 if [
                     "authorization:",
                     "\"password\"",
                     "password=",
                     "password:",
+                    "passphrase",
+                    "private key",
+                    "privatekey",
                     "\"uuid\"",
                     "token=",
                     "token:",
@@ -280,5 +298,124 @@ impl SessionFile {
         self.file.flush()?;
         self.bytes += record.len() as u64;
         Ok(())
+    }
+}
+
+/// Per-channel success-log gate (roadmap P-1). Browser connection churn can
+/// open/close hundreds of SSH channels a minute; logging every success
+/// serialises forwarding tasks on the status lock + redactor + file append.
+/// Modes (setting `log-channel-events`):
+/// - `sampled` (default): log the first event, then one summary per
+///   [`ChannelLogGate::SAMPLE_EVERY`] events with the suppressed count.
+/// - `all`: previous behaviour, every event.
+/// - `off`: no success events.
+///
+/// Failures never pass through this gate; they are always logged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelLogMode {
+    Sampled,
+    All,
+    Off,
+}
+impl ChannelLogMode {
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "all" => Self::All,
+            "off" => Self::Off,
+            _ => Self::Sampled,
+        }
+    }
+}
+#[derive(Debug)]
+pub struct ChannelLogGate {
+    mode: ChannelLogMode,
+    seen: u64,
+    suppressed: u64,
+}
+impl Default for ChannelLogGate {
+    fn default() -> Self {
+        Self::new(ChannelLogMode::Sampled)
+    }
+}
+impl ChannelLogGate {
+    pub const SAMPLE_EVERY: u64 = 100;
+    pub fn new(mode: ChannelLogMode) -> Self {
+        Self {
+            mode,
+            seen: 0,
+            suppressed: 0,
+        }
+    }
+    pub fn set_mode(&mut self, mode: ChannelLogMode) {
+        self.mode = mode;
+    }
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+    /// Records one successful channel event. Returns `Some(summary)` when a
+    /// log line should be emitted: either the event itself (`all`, or the
+    /// first sampled event) or a periodic summary naming how many events
+    /// were suppressed since the previous line.
+    pub fn record(&mut self) -> Option<String> {
+        self.seen += 1;
+        match self.mode {
+            ChannelLogMode::All => Some(String::new()),
+            ChannelLogMode::Off => None,
+            ChannelLogMode::Sampled => {
+                if self.seen == 1 {
+                    Some(String::new())
+                } else if self.seen.is_multiple_of(Self::SAMPLE_EVERY) {
+                    let suppressed = self.suppressed;
+                    self.suppressed = 0;
+                    Some(format!(
+                        "channel success events sampled: {} total, {} suppressed since last summary",
+                        self.seen, suppressed
+                    ))
+                } else {
+                    self.suppressed += 1;
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod channel_log_gate_tests {
+    use super::*;
+    #[test]
+    fn sampled_gate_bounds_log_volume_and_summarises() {
+        let mut gate = ChannelLogGate::default();
+        let mut lines = 0;
+        let mut summary = String::new();
+        for _ in 0..1000 {
+            if let Some(line) = gate.record() {
+                lines += 1;
+                if !line.is_empty() {
+                    summary = line;
+                }
+            }
+        }
+        // First event + one summary per 100: 11 lines for 1000 events.
+        assert_eq!(lines, 11);
+        assert!(summary.contains("1000 total"), "{summary}");
+        assert_eq!(gate.seen(), 1000);
+    }
+    #[test]
+    fn all_and_off_modes() {
+        let mut gate = ChannelLogGate::new(ChannelLogMode::All);
+        assert!((0..5).all(|_| gate.record().is_some()));
+        let mut gate = ChannelLogGate::new(ChannelLogMode::Off);
+        assert!((0..5).all(|_| gate.record().is_none()));
+        assert_eq!(ChannelLogMode::from_setting("all"), ChannelLogMode::All);
+        assert_eq!(ChannelLogMode::from_setting("off"), ChannelLogMode::Off);
+        assert_eq!(
+            ChannelLogMode::from_setting("sampled"),
+            ChannelLogMode::Sampled
+        );
+        assert_eq!(
+            ChannelLogMode::from_setting("bogus"),
+            ChannelLogMode::Sampled
+        );
     }
 }

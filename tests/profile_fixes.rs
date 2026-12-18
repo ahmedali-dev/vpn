@@ -38,7 +38,7 @@ fn tls_values_and_grpc_service_are_preserved_or_rejected_explicitly() {
 }
 #[test]
 fn xhttp_and_reality_fields_reach_the_generated_config() {
-    let p=Protocol::parse("vless://dummy@example.com:443?security=reality&type=xhttp&sni=cdn.example&pbk=public&sid=ab&mode=packet-up&extra=%7B%22scMaxEachPostBytes%22%3A12345%7D&spx=%2Fspider").unwrap();
+    let p=Protocol::parse("vless://00000000-0000-0000-0000-000000000001@example.com:443?security=reality&type=xhttp&sni=cdn.example&pbk=qR9bb5s1e4p7Afvz30C_BM1Ww6qg1EWhC2xLr6vj4Gs&sid=ab&mode=packet-up&extra=%7B%22scMaxEachPostBytes%22%3A12345%7D&spx=%2Fspider").unwrap();
     let v = xray_config(&Config::default(), &p, None);
     let stream = &v["outbounds"][0]["streamSettings"];
     assert_eq!(stream["xhttpSettings"]["mode"], "packet-up");
@@ -47,7 +47,12 @@ fn xhttp_and_reality_fields_reach_the_generated_config() {
         12345
     );
     assert_eq!(stream["realitySettings"]["spiderX"], "/spider");
-    assert!(Protocol::parse("vless://dummy@example.com:443?type=xhttp&extra=%5B%5D").is_err());
+    assert!(
+        Protocol::parse(
+            "vless://00000000-0000-0000-0000-000000000001@example.com:443?type=xhttp&extra=%5B%5D"
+        )
+        .is_err()
+    );
 }
 #[test]
 fn shadowsocks_sip002_and_legacy_links_generate_the_requested_cipher() {

@@ -12,6 +12,7 @@ mod preparation;
 mod session;
 mod status;
 mod tun_hold;
+mod tun_ownership;
 pub use crate::infrastructure::privileges::is_admin;
 pub use forwarding::SocksParse;
 pub use forwarding::parse_socks_greeting;

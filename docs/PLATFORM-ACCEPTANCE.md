@@ -2,7 +2,7 @@
 
 The GitHub workflow tests and builds Windows x64, macOS Intel and Linux x64 on matching runners. It validates the bundled cores and exercises local routing without changing the runner's system routes. A successful workflow does **not** certify desktop authorization prompts or live full-device VPN behavior.
 
-Before a release, test Windows 11, both supported Mac architectures when available, and Linux x64/ARM64 with a working test account. Never upload real credentials to CI. The commands below inspect connectivity and write local reports; they do not start/stop a VPN, change network settings, kill a process, or put the device to sleep.
+Support tiers are defined in `docs/SUPPORT.md`. Before a release, test Windows 11, both supported Mac architectures when available, and Linux x64/ARM64 with a working test account. Never upload real credentials to CI. The commands below inspect connectivity and write local reports; they do not start/stop a VPN, change network settings, kill a process, or put the device to sleep.
 
 ## For each SSH and Xray profile
 

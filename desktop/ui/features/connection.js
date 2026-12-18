@@ -67,8 +67,8 @@ async function stopConnection() {
 }
 $("summaryDisconnect").onclick = stopConnection;
 
-$("closeEditor").onclick = showProfiles;
-$("cancelEditor").onclick = showProfiles;
+$("closeEditor").onclick = requestCloseEditor;
+$("cancelEditor").onclick = requestCloseEditor;
 $("addRoute").onclick = () => {
   try {
     const value = $("routeValue").value.trim();
@@ -94,7 +94,10 @@ document.querySelectorAll("[data-filter]").forEach(
       profileFilter = b.dataset.filter;
       document
         .querySelectorAll("[data-filter]")
-        .forEach((x) => x.classList.toggle("selected", x === b));
+        .forEach((x) => {
+          x.classList.toggle("selected", x === b);
+          x.setAttribute?.("aria-pressed", String(x === b));
+        });
       renderProfiles();
     }),
 );

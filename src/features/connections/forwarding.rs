@@ -13,7 +13,12 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::task::Context as TaskContext;
+use std::task::Poll;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
@@ -26,6 +31,76 @@ use tokio_util::sync::CancellationToken;
 /// Copy buffer size in each direction. The tokio default (8 KiB) throttles
 /// high-latency TLS paths; 64 KiB matches the raised SSH channel window.
 pub const COPY_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Wraps the client side of a forwarded connection and counts bytes into
+/// shared atomics as they move, so status quality reports live totals
+/// instead of only per-connection close log lines. Reads from the client
+/// are upload; writes to the client are download. Buffering is unchanged:
+/// `copy_bidirectional_with_sizes` still owns the fixed 64 KiB buffers, so
+/// the worst-case copy memory is max_conns x 2 x 64 KiB (reported in
+/// status quality as copyBufferCeilingBytes, with semaphore refusals
+/// counted rather than silently dropped).
+pub struct CountingStream<S> {
+    inner: S,
+    up: Arc<AtomicU64>,
+    down: Arc<AtomicU64>,
+}
+impl<S> CountingStream<S> {
+    pub fn new(inner: S, up: Arc<AtomicU64>, down: Arc<AtomicU64>) -> Self {
+        Self { inner, up, down }
+    }
+}
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            let read = buf.filled().len() - before;
+            self.up.fetch_add(read as u64, Ordering::Relaxed);
+        }
+        result
+    }
+}
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = result {
+            self.down.fetch_add(written as u64, Ordering::Relaxed);
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(written)) = result {
+            self.down.fetch_add(written as u64, Ordering::Relaxed);
+        }
+        result
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
 
 /// Result of parsing a (possibly partial) SOCKS5 greeting or request.
 /// Parsing is pure and total over arbitrary bytes so it can be fuzzed:
@@ -175,6 +250,7 @@ fn is_peer_reset(error: &anyhow::Error) -> bool {
         })
     })
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn socks_server(
     listener: TcpListener,
     pool: Arc<SshPool>,
@@ -183,13 +259,46 @@ pub(super) async fn socks_server(
     cancel: CancellationToken,
     r: Reporter,
     channel_timeout: Duration,
+    listener_error: Arc<std::sync::Mutex<Option<String>>>,
 ) {
     let permits = Arc::new(Semaphore::new(max));
     let mut jobs = JoinSet::new();
+    let mut accept_failures = 0u32;
     loop {
         tokio::select! {
             _=cancel.cancelled()=>break,
-            v=listener.accept()=>{match v{Ok((stream,_))=>{if let Ok(permit)=permits.clone().try_acquire_owned(){let s=pool.clone();let r=r.clone();jobs.spawn(async move{let _permit=permit;if let Err(e)=socks_connection_timed(stream,s,ipv4,&r,channel_timeout).await{r.event(if is_peer_reset(&e){"INFO"}else{"ERROR"},"SOCKS",format!("{e:#}"));}});}else{r.event("WARN","SOCKS","Connection limit reached; refusing this socket without restarting the SSH session");}},Err(error)=>{r.event("ERROR","SOCKS",format!("Accept failed: {error}"));break}}},
+            v=listener.accept()=>{match v{
+                Ok((stream,_))=>{
+                    accept_failures=0;
+                    if let Ok(permit)=permits.clone().try_acquire_owned(){
+                        let s=pool.clone();let r=r.clone();
+                        jobs.spawn(async move{let _permit=permit;if let Err(e)=socks_connection_timed(stream,s,ipv4,&r,channel_timeout).await{r.event(if is_peer_reset(&e){"INFO"}else{"ERROR"},"SOCKS",format!("{e:#}"));}});
+                    }else{
+                        // Refusals are counted in status quality; the log
+                        // line is sampled so a connection flood cannot
+                        // flood the log either.
+                        let refused=r.record_refused_connection();
+                        if refused == 1 || refused.is_multiple_of(100) {
+                            r.event("WARN","SOCKS",format!("Connection limit reached; refusing sockets without restarting the SSH session ({refused} refused so far)"));
+                        }
+                    }
+                },
+                Err(error)=>{
+                    // Listener death must surface as a connection failure,
+                    // not a silent loop exit leaving a zombie tunnel.
+                    // A few transient errors (e.g. EMFILE under churn) are
+                    // retried with a pause; persistent failure is reported
+                    // through listener_error, which the attempt monitor
+                    // checks every second.
+                    accept_failures+=1;
+                    r.event("ERROR","SOCKS",format!("Accept failed ({accept_failures}/5): {error}"));
+                    if accept_failures>=5 {
+                        *listener_error.lock().unwrap()=Some(format!("SOCKS listener accept failed repeatedly: {error}"));
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }},
             _=jobs.join_next(),if !jobs.is_empty()=>(),
         }
     }
@@ -289,18 +398,20 @@ pub(super) async fn socks_connection_timed(
         initial = bytes;
     }
     let started = std::time::Instant::now();
-    r.event(
-        "INFO",
-        "SSH-FORWARD",
-        format!("Opening TCP channel to {host}:{port}"),
-    );
-    // Round-robin across the pool; if the chosen session has died, fail over
-    // to a surviving session instead of refusing the application. A target
-    // refusal from a live session is reported, not retried on every session.
+    r.channel_event(format!("Opening TCP channel to {host}:{port}"));
+    // Least-loaded session in the pool (fewest active channels), so a
+    // large download on one session does not queue new connections —
+    // or the health probe, which arrives through this same path —
+    // behind bulk data. If the chosen session has died, fail over to
+    // a surviving session instead of refusing the application. A
+    // target refusal from a live session is reported, not retried on
+    // every session.
     let mut last_error: Option<(u8, String)> = None;
     let mut channel = None;
+    // Counts this channel against its session until forwarding ends.
+    let mut load_guard = None;
     for _ in 0..pool.len().max(1) {
-        let Some(session) = pool.next_session() else {
+        let Some((session, guard)) = pool.acquire_session() else {
             last_error = Some((3, "all SSH pool sessions are closed".into()));
             break;
         };
@@ -312,6 +423,7 @@ pub(super) async fn socks_connection_timed(
         {
             Ok(Ok(opened)) => {
                 channel = Some(opened);
+                load_guard = Some(guard);
                 break;
             }
             Ok(Err(error)) => {
@@ -325,8 +437,9 @@ pub(super) async fn socks_connection_timed(
                     "WARN",
                     "SSH-FORWARD",
                     format!(
-                        "SSH pool session died opening {host}:{port}; failing over ({} live)",
-                        pool.live_count()
+                        "SSH pool session died opening {host}:{port}; failing over ({} live, active channels per session {:?})",
+                        pool.live_count(),
+                        pool.load_snapshot()
                     ),
                 );
             }
@@ -351,21 +464,24 @@ pub(super) async fn socks_connection_timed(
     }
     let mut channel = channel.into_stream();
     channel.write_all(&initial).await?;
-    r.event(
-        "INFO",
-        "SSH-FORWARD",
-        format!("Channel established in {}ms", started.elapsed().as_millis()),
-    );
+    r.channel_event(format!(
+        "Channel established in {}ms",
+        started.elapsed().as_millis()
+    ));
+    let (bytes_up, bytes_down) = r.byte_counters();
+    bytes_up.fetch_add(initial.len() as u64, Ordering::Relaxed);
+    let mut counting = CountingStream::new(stream, bytes_up, bytes_down);
     let (uploaded, downloaded) = tokio::io::copy_bidirectional_with_sizes(
-        &mut stream,
+        &mut counting,
         &mut channel,
         COPY_BUFFER_SIZE,
         COPY_BUFFER_SIZE,
     )
     .await
     .context("SSH data forwarding interrupted")?;
+    drop(load_guard);
     let uploaded = uploaded + initial.len() as u64;
-    r.event("INFO","SSH-FORWARD",format!("Closed {host}:{port}; uploaded={uploaded} bytes; downloaded={downloaded} bytes; duration={}ms",started.elapsed().as_millis()));
+    r.channel_event(format!("Closed {host}:{port}; uploaded={uploaded} bytes; downloaded={downloaded} bytes; duration={}ms",started.elapsed().as_millis()));
     Ok(())
 }
 
@@ -502,5 +618,25 @@ mod parser_tests {
                 assert!(!host.is_empty() && host.len() <= 255);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod counting_tests {
+    use super::*;
+    #[tokio::test]
+    async fn counting_stream_tracks_both_directions() {
+        let up = Arc::new(AtomicU64::new(0));
+        let down = Arc::new(AtomicU64::new(0));
+        let (client, mut server) = tokio::io::duplex(1024);
+        let mut counting = CountingStream::new(client, up.clone(), down.clone());
+        server.write_all(b"hello").await.unwrap();
+        let mut buf = [0u8; 5];
+        counting.read_exact(&mut buf).await.unwrap();
+        counting.write_all(b"world!").await.unwrap();
+        let mut buf2 = [0u8; 6];
+        server.read_exact(&mut buf2).await.unwrap();
+        assert_eq!(up.load(Ordering::Relaxed), 5);
+        assert_eq!(down.load(Ordering::Relaxed), 6);
     }
 }
