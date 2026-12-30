@@ -29,10 +29,12 @@ class CoreCacheTests(unittest.TestCase):
             file.write_bytes(data)
             asset={'digest':'sha256:'+digest,'browser_download_url':'https://example.invalid/never-requested'}
             task=('linux-x64','XTLS/Xray-core','fixture.zip','v26.3.27',asset)
+            # CI requires pinned digests, so the fixture brings its own.
+            pins={'cores':{'XTLS/Xray-core':{'version':'v26.3.27','assets':{'fixture.zip':digest}}}}
             with mock.patch.dict(os.environ,{'TUNNEL_CORE_CACHE_DIR':str(cache)}), mock.patch.object(fetcher,'ROOT',root), mock.patch.object(fetcher,'get',side_effect=AssertionError('unexpected network access')):
-                manifest=fetcher.fetch(task)
+                manifest=fetcher.fetch(task, pins)
                 self.assertEqual(manifest['sha256'],hashlib.sha256(data).hexdigest())
                 self.assertEqual((root/'dist/runtime/linux-x64/cores/xray').read_text(),'fixture binary')
                 file.write_bytes(b'corrupted cached data')
                 with self.assertRaisesRegex(RuntimeError,'Checksum mismatch'):
-                    fetcher.fetch(task)
+                    fetcher.fetch(task, pins)

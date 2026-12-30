@@ -1,4 +1,4 @@
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "desktop")]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         cc::Build::new()
@@ -25,6 +25,6 @@ fn main() {
                 tauri_build::WindowsAttributes::new()
                     .window_icon_path("desktop/assets/tunnelnest.ico"),
             ),
-    )
-    .expect("build Tauri desktop configuration");
+    )?;
+    Ok(())
 }

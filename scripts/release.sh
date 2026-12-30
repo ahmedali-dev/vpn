@@ -15,10 +15,8 @@ Usage: bash scripts/release.sh [--version X.Y.Z] [--repo OWNER/REPO]
 Prompts for the version before changing files or starting any build.
 Updates Rust/Electron version metadata, commits the repository's changes,
 then pushes the branch and rust-vX.Y.Z tag. GitHub Actions tests and builds
-Ubuntu 24.04 x64 DEB, Fedora 44/45 x64 RPM, Arch Linux x64 pkg.tar.zst,
-and Windows x64 ZIP (plus portable Linux tarballs),
-then publishes a release. Only x86_64/AMD64 is built; macOS, ARM64,
-and 32-bit builds are excluded.
+Ubuntu 24.04 DEB (x64 and ARM64) and Fedora 44/45 x64 RPM (plus portable
+tarballs), then publishes a release.
 
 First use without a Git repository or origin:
   bash scripts/release.sh --version 1.3.1 --repo YOUR_NAME/YOUR_REPO

@@ -139,7 +139,7 @@ async fn control_request(
                 .store(false, Ordering::SeqCst);
         }
         let autostart_toggle = (path == "prefs")
-            .then(|| body.as_ref())
+            .then_some(body.as_ref())
             .flatten()
             .filter(|body| body["key"].as_str() == Some("autostartEnabled"))
             .and_then(|body| body["value"].as_bool());
@@ -516,13 +516,12 @@ pub fn run() -> Result<()> {
                 .on_navigation(app_navigation_allowed)
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
-            if let Some(path) = &setup_state_path {
-                if let Some((x, y, width, height)) = load_window_state(path) {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.set_size(PhysicalSize::new(width, height));
-                        let _ = window.set_position(PhysicalPosition::new(x, y));
-                    }
-                }
+            if let Some(path) = &setup_state_path
+                && let Some((x, y, width, height)) = load_window_state(path)
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let _ = window.set_size(PhysicalSize::new(width, height));
+                let _ = window.set_position(PhysicalPosition::new(x, y));
             }
             setup_tray_available.store(
                 build_tray(app.handle(), setup_cancel.clone(), setup_quitting.clone()),

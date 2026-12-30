@@ -10,7 +10,7 @@ All notable changes to TunnelNest. Versions follow `docs/RELEASE.md`
 - Server status: "Check servers" shows each server as online (with response time) or unreachable. It runs only when pressed and never delays connecting.
 - The connection log opens again when you connect, docked in a corner; Expand enlarges it.
 - Connection timer, and a button to copy the local proxy address.
-- Releases now include macOS (Apple Silicon and Intel) app downloads.
+- Releases are built for Ubuntu and Fedora only.
 - Fix: on narrow windows the sidebar opens as a drawer; the DNS cache
   panel no longer overlaps the profile list; the sidebar stays in place
   while scrolling.

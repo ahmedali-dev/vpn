@@ -17,8 +17,8 @@ When you run this script:
   2. Update application version metadata and stage the code changes.
   3. Show the staged changes and ask for confirmation.
   4. Commit and atomically push the current branch and rust-vX.Y.Z tag.
-  5. The tag starts rust-release.yml, which builds Windows x64, Ubuntu DEB,
-     Fedora RPM and Arch packages, then publishes the GitHub release.
+  5. The tag starts rust-release.yml, which builds Ubuntu DEB and
+     Fedora RPM packages, then publishes the GitHub release.
 
 Examples:
   bash push_and_release.sh

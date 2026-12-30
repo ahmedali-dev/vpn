@@ -81,7 +81,9 @@ def core_components(pins, manifest=None):
     components = []
     fetched = {}
     for item in manifest or []:
-        fetched[(item.get('repository'), item.get('asset'))] = item
+        # Per-binary entries carry no asset name; only downloads are listed.
+        if item.get('repository') and item.get('asset'):
+            fetched[(item['repository'], item['asset'])] = item
     for repo, entry in sorted((pins.get('cores') or {}).items()):
         name = repo.split('/')[-1]
         component = {
@@ -105,8 +107,6 @@ def core_components(pins, manifest=None):
                 'value': 'PENDING: run scripts/fetch-cores.py --update-pins'})
         components.append(component)
     for (repo, asset), item in sorted(fetched.items()):
-        if not repo or not asset:
-            continue
         component = {
             'type': 'file',
             'name': asset,

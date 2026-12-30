@@ -50,6 +50,14 @@ class SbomTests(unittest.TestCase):
                        if p['name'] == 'tunnelnest:pinned-asset-digests']
             self.assertTrue(pending[0].startswith('PENDING'))
 
+    def test_manifest_with_binary_entries(self):
+        sbom_mod = load('generate_sbom_manifest', 'generate_sbom.py')
+        repo = 'XTLS/Xray-core'
+        components = sbom_mod.core_components({}, [
+            {'repository': repo, 'asset': 'Xray-linux-64.zip', 'sha256': 'a' * 64},
+            {'repository': repo, 'binary': 'xray', 'sha256': 'b' * 64}])
+        self.assertEqual([c['name'] for c in components], ['Xray-linux-64.zip'])
+
     def test_real_repo_sbom_builds(self):
         sbom_mod = load('generate_sbom_real', 'generate_sbom.py')
         sbom = sbom_mod.build_sbom()

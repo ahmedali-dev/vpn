@@ -29,12 +29,8 @@ A rerun resumes a draft; a published release is never overwritten.
 Current state: **unsigned** (macOS ad-hoc). That is a known gap, not a
 claim. The wiring to fail closed exists before the certificates do:
 
-- Workflow input `require_signing` (manual runs) or repository variable
-  `TUNNEL_REQUIRE_SIGNING=1` (tag publishes) makes the publish job fail
-  with a clear message unless the signing secrets below are present.
-  Default is off so the unsigned draft flow keeps working; **stable
-  releases must turn it on once secrets exist**, and beta/dev may stay
-  unsigned if the release notes say so plainly.
+- The release workflow builds Linux only (Ubuntu and Fedora), so it has no
+  signing gate.
 - `TUNNEL_REQUIRE_SIGNING=1` is also honoured by `desktop/signing.cjs`
   (Electron packaging path) with the same fail-closed rule.
 
