@@ -83,6 +83,53 @@ pub const FLAGS: &[&str] = &[
     "-tun-mss-clamp",
     "-tun-mss-clamp=false",
     "-ssh-legacy-algorithms",
+    // Append only (Phase 1): indices above are the existing wire format.
+    // All three are plain bounded non-secret settings, safe to share.
+    "-conn-idle-timeout",
+    "-conn-half-close-timeout",
+    "-require-exit-ip",
+    "-require-exit-ip=false",
+    // Append only (Phase 2): indices above are the existing wire format.
+    // Backup endpoints are host/port pairs (same class as -H/-P);
+    // probe endpoints are validated https URLs with no userinfo/query,
+    // so neither can carry a secret. Early-reply is a plain boolean.
+    "-backup-endpoints",
+    "-probe-endpoints",
+    "-socks-early-reply",
+    "-socks-early-reply=false",
+    // Append only (Phase 3): indices above are the existing wire
+    // format. Log level/format are plain enums; Xray options are
+    // bounded numbers/enums/ranges; ALPN is plain tokens; the DoH
+    // URL is validated https with no userinfo/query/fragment.
+    // None can carry a secret, so all are shareable. The DoH
+    // *enable* flag is shared too: it only changes how the
+    // endpoint hostname is resolved pre-tunnel (documented
+    // privacy tradeoff), never credential handling.
+    "-log-level",
+    "-log-format",
+    "-xray-mux",
+    "-xray-mux=false",
+    "-xray-mux-concurrency",
+    "-xray-tcp-fast-open",
+    "-xray-tcp-fast-open=false",
+    "-xray-tcp-keepalive-interval",
+    "-xray-tcp-mptcp",
+    "-xray-tcp-mptcp=false",
+    "-xray-tcp-congestion",
+    "-xray-fragment-packets",
+    "-xray-fragment-length",
+    "-xray-fragment-interval",
+    "-xray-noise",
+    "-ssh-alpn",
+    "-tls-record-fragment",
+    "-tls-record-fragment=false",
+    "-dns-bootstrap-doh",
+    "-dns-bootstrap-doh=false",
+    "-dns-bootstrap-url",
+    "-mtu-auto-apply",
+    "-mtu-auto-apply=false",
+    // Append only (v5.3.4): bounded stage timeout, no secret.
+    "-tls-handshake-timeout",
 ];
 const MAX: usize = 65536;
 fn boolean(f: &str) -> bool {
@@ -401,5 +448,127 @@ pub fn decode(code: &str, password: &str) -> Result<Profile> {
         })
     } else {
         unpack(&data)
+    }
+}
+
+#[cfg(test)]
+mod phase2_share_tests {
+    use super::*;
+    #[test]
+    fn phase2_settings_round_trip_through_share_codes() {
+        let profile = Profile {
+            name: "phase2".into(),
+            mode: "ssh".into(),
+            args: [
+                "-mode",
+                "ssh",
+                "-H",
+                "primary.example.com",
+                "-P",
+                "443",
+                "-u",
+                "u",
+                "-p",
+                "p",
+                "-backup-endpoints",
+                "backup.example.com:8443",
+                "-probe-endpoints",
+                "https://probe.example.com/health",
+                "-conn-idle-timeout",
+                "300",
+                "-conn-half-close-timeout",
+                "10",
+                "-require-exit-ip",
+                "-socks-early-reply",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ..Default::default()
+        };
+        let decoded = decode(&encode(profile, "").unwrap(), "").unwrap();
+        for flag in [
+            "-backup-endpoints",
+            "-probe-endpoints",
+            "-conn-idle-timeout",
+            "-require-exit-ip",
+            "-socks-early-reply",
+        ] {
+            assert!(decoded.args.iter().any(|a| a == flag), "missing {flag}");
+        }
+    }
+    #[test]
+    fn phase3_settings_round_trip_through_share_codes() {
+        let profile = Profile {
+            name: "phase3".into(),
+            mode: "ssh".into(),
+            args: [
+                "-mode",
+                "ssh",
+                "-H",
+                "primary.example.com",
+                "-P",
+                "443",
+                "-u",
+                "u",
+                "-p",
+                "p",
+                "-log-level",
+                "debug",
+                "-log-format",
+                "ndjson",
+                "-xray-mux",
+                "-xray-mux-concurrency",
+                "16",
+                "-xray-tcp-fast-open",
+                "-xray-tcp-keepalive-interval",
+                "30",
+                "-xray-tcp-mptcp=false",
+                "-xray-tcp-congestion",
+                "bbr",
+                "-xray-fragment-packets",
+                "1-3",
+                "-xray-fragment-length",
+                "50-100",
+                "-xray-fragment-interval",
+                "10-20",
+                "-xray-noise",
+                "rand:50-100:10-20",
+                "-ssh-alpn",
+                "h2,http/1.1",
+                "-tls-record-fragment",
+                "-dns-bootstrap-doh",
+                "-dns-bootstrap-url",
+                "https://dns.example/dns-query",
+                "-mtu-auto-apply=false",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ..Default::default()
+        };
+        let decoded = decode(&encode(profile, "").unwrap(), "").unwrap();
+        for flag in [
+            "-log-level",
+            "-log-format",
+            "-xray-mux",
+            "-xray-mux-concurrency",
+            "-xray-tcp-fast-open",
+            "-xray-tcp-keepalive-interval",
+            "-xray-tcp-mptcp=false",
+            "-xray-tcp-congestion",
+            "-xray-fragment-packets",
+            "-xray-noise",
+            "-ssh-alpn",
+            "-tls-record-fragment",
+            "-dns-bootstrap-doh",
+            "-dns-bootstrap-url",
+            "-mtu-auto-apply=false",
+        ] {
+            assert!(decoded.args.iter().any(|a| a == flag), "missing {flag}");
+        }
+        // Values survive, not just flag names.
+        let level = decoded.args.iter().position(|a| a == "-log-level").unwrap();
+        assert_eq!(decoded.args[level + 1], "debug");
     }
 }

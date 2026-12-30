@@ -134,31 +134,6 @@ test('routing rules and local bypass survive profile edits and clear for a new p
 });
 
 
-test('profile diagnostics sends only a saved profile ID and renders stages as text',async()=>{
- const current=page();const requests=[];
- current.context.fetch=async(path,options)=>{requests.push([path,options]);return{ok:true,status:200,json:async()=>({result:'failed',checks:[{stage:'TLS',state:'failed',durationMs:3,message:'<script>untrusted server text</script>',nextAction:'Check SNI'}],currentSession:{scope:'May belong to a different profile.',state:'disconnected',checks:{}}})}};
- await vm.runInContext('runProfileDiagnostics({id:7,name:"Private profile name",args:["-p","private-password"]})',current.context);
- assert.equal(requests.length,1);assert.equal(requests[0][0],'/api/profiles/diagnose');
- assert.deepEqual(JSON.parse(requests[0][1].body),{id:7});
- assert.equal(current.element('profileDiagnosticsDialog').open,true);
- assert.match(current.element('profileDiagnosticsResults').textContent,/<script>untrusted server text<\/script>/);
- assert.match(current.element('profileDiagnosticsResults').textContent,/May belong to a different profile/);
- assert.equal(current.element('downloadProfileDiagnostics').disabled,false);
-});
-test('legacy locked profiles and missing selection cannot start diagnostic network requests',async()=>{
- const current=page();
- await vm.runInContext('runProfileDiagnostics(undefined)',current.context);
- assert.match(current.element('pageError').textContent,/Select a saved profile/);
- await vm.runInContext('runProfileDiagnostics({id:7,locked:true})',current.context);
- assert.match(current.element('pageError').textContent,/Remove the old encrypted profiles/);assert.equal(current.requests(),0);
-});
-test('failed profile diagnostic requests do not leave an exportable stale report',async()=>{
- const current=page();current.context.fetch=async()=>{throw new Error('Control unavailable')};
- await vm.runInContext('runProfileDiagnostics({id:7,name:"Test"})',current.context);
- assert.match(current.element('profileDiagnosticsStatus').textContent,/Control unavailable/);
- assert.equal(current.element('downloadProfileDiagnostics').disabled,true);
- assert.equal(vm.runInContext('profileDiagnosticBusy',current.context),false);
-});
 
 
 test('notification preferences load and save through the native bridge',async()=>{

@@ -30,7 +30,7 @@ impl Session {
         let task = tokio::spawn(async move {
             let result = run(config, c.clone(), r.clone()).await;
             {
-                let mut status = r.0.lock().unwrap();
+                let mut status = r.lock();
                 if status.recovery.is_object() {
                     status.recovery["nextRetryAt"] = Value::Null;
                 }
@@ -44,13 +44,13 @@ impl Session {
                 r.health("disconnected", "");
             } else if let Err(e) = result {
                 let message = r.clean(&format!("{e:#}"));
-                r.event("ERROR", "SESSION", &message);
+                r.event_failure("SESSION", crate::recovery::category(&e), &message);
                 r.health("failed", &message);
-                let mut s = r.0.lock().unwrap();
+                let mut s = r.lock();
                 if !s.recovery.is_object() {
                     s.recovery = json!({});
                 }
-                s.recovery["lastFailure"] = json!({"reason":message,"terminal":permanent(&e),"category":crate::recovery::category(&e),"troubleshooting":crate::recovery::troubleshooting(crate::recovery::category(&e)),"at":chrono::Utc::now().to_rfc3339()});
+                s.recovery["lastFailure"] = json!({"reason":message,"terminal":permanent(&e),"category":crate::recovery::category(&e),"errorCode":crate::recovery::category(&e).code(),"troubleshooting":crate::recovery::troubleshooting(crate::recovery::category(&e)),"at":chrono::Utc::now().to_rfc3339()});
                 s.error = message;
                 s.state = "error".into();
             } else {
@@ -85,7 +85,7 @@ impl Session {
             );
             self.task.abort();
             let _ = (&mut self.task).await;
-            let mut status = self.report.0.lock().unwrap();
+            let mut status = self.report.lock();
             let reason = "Shutdown timed out; networking cleanup is not verified. Inspect adapters and routes before reconnecting.";
             status.error = reason.into();
             status.state = "error".into();
@@ -96,6 +96,7 @@ impl Session {
         if self.report.snapshot()["state"] != "error" {
             self.report.state("disconnected");
         }
+        self.report.flush_logs(Duration::from_secs(2));
     }
 }
 impl Drop for Session {

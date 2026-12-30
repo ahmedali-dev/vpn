@@ -6,10 +6,10 @@ use super::health::ProbeOutcome;
 use super::health::check_endpoints;
 use super::health::finish_core_logs;
 use super::health::matching_exit;
-use super::health::monitor_connection;
 use super::health::parse_exit;
 use super::health::startup_work;
 use super::health::wait_ready;
+use super::health::{monitor_connection, monitor_connection_with_liveness};
 use super::status::Reporter;
 use crate::config::Config;
 use crate::transport;
@@ -120,7 +120,7 @@ mod forwarding_tests {
 
 #[cfg(test)]
 mod benchmark_tests {
-    use super::super::forwarding::socks_server;
+    use super::super::forwarding::{ForwardTimeouts, socks_server};
     use super::*;
     use tokio_util::sync::CancellationToken;
 
@@ -149,9 +149,10 @@ mod benchmark_tests {
             "-ssh-host-key".into(),
             server.ssh_fingerprint.clone(),
             "-ssh-pool-size".into(),
-            "2".into(),
+            std::env::var("TUNNELNEST_BENCH_POOL").unwrap_or_else(|_| "2".into()),
         ])
         .unwrap();
+        let pool_size = c.ssh_pool_size();
         let report = Reporter::default();
         let pool = Arc::new(
             transport::connect_ssh_pool_logged(
@@ -163,7 +164,19 @@ mod benchmark_tests {
             .await
             .unwrap(),
         );
-        assert_eq!(pool.len(), 2);
+        // Lazy pool: fill remaining sessions as the replenisher does.
+        while pool.live_count() < pool_size {
+            let session = transport::connect_ssh_logged(
+                &c,
+                Some(&server.certificate_pin),
+                Arc::new(Mutex::new(None)),
+                report.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(pool.replace_closed(Arc::new(session)));
+        }
+        assert_eq!(pool.len(), pool_size);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let socks_addr = listener.local_addr().unwrap();
         let cancel = CancellationToken::new();
@@ -175,7 +188,9 @@ mod benchmark_tests {
             cancel.clone(),
             report.clone(),
             Duration::from_secs(10),
+            ForwardTimeouts::default(),
             Arc::new(Mutex::new(None)),
+            false,
         ));
 
         async fn socks_connect(addr: std::net::SocketAddr) -> TcpStream {
@@ -249,7 +264,7 @@ mod benchmark_tests {
         let elapsed = started.elapsed();
         let mib_per_sec = (total as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
         println!(
-            "BENCHMARK loopback SOCKS->SSH(pool=2)->echo: latency median RTT {:.3} ms (100x64B); throughput {:.1} MiB/s aggregate echo ({CHANNELS} channels x {} MiB in {:.2}s)",
+            "BENCHMARK loopback SOCKS->SSH(pool={pool_size})->echo: latency median RTT {:.3} ms (100x64B); throughput {:.1} MiB/s aggregate echo ({CHANNELS} channels x {} MiB in {:.2}s)",
             median_rtt.as_secs_f64() * 1000.0,
             mib_per_sec,
             BYTES_PER_CHANNEL / (1024 * 1024),
@@ -320,7 +335,7 @@ mod recovery_monitor_tests {
                     let pass = cycle == 3;
                     async move {
                         if pass {
-                            Ok(ProbeOutcome::Healthy)
+                            Ok(ProbeOutcome::Healthy(None))
                         } else {
                             bail!("temporary probe failure")
                         }
@@ -343,7 +358,7 @@ mod recovery_monitor_tests {
     }
     fn reporter_with_counters() -> Reporter {
         let report = Reporter::default();
-        report.0.lock().unwrap().quality.bytes_available = true;
+        report.lock().quality.bytes_available = true;
         report
     }
     #[tokio::test]
@@ -384,6 +399,141 @@ mod recovery_monitor_tests {
         let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
         assert!(logs.contains("under load"), "{logs}");
         assert!(logs.contains("not counting toward restart"), "{logs}");
+    }
+    #[tokio::test]
+    async fn upload_saturation_with_ssh_liveness_does_not_restart() {
+        // Speed-test upload phase: upload counters saturate,
+        // download is ~0, every HTTPS probe fails queued behind
+        // bulk data, but the SSH server answers keepalives. The
+        // monitor must never restart; health stays degraded.
+        let report = reporter_with_counters();
+        let flowing = report.clone();
+        let mut ticks = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            monitor_connection_with_liveness(
+                CancellationToken::new(),
+                report.clone(),
+                || {
+                    ticks += 1;
+                    if ticks >= 60 {
+                        bail!("stop")
+                    }
+                    Ok(())
+                },
+                move || {
+                    let (up, _) = flowing.byte_counters();
+                    up.fetch_add(1024 * 1024, Ordering::Relaxed);
+                    async { bail!("probe timed out behind bulk upload") }
+                },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Some(|| async { Ok(()) }),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("stop"), "{error}");
+        assert!(!error.contains("three consecutive"), "{error}");
+        assert_eq!(report.snapshot()["health"]["state"], "degraded");
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("under upload load"), "{logs}");
+        assert!(logs.contains("SSH liveness confirmed"), "{logs}");
+        assert!(logs.contains("not counting toward restart"), "{logs}");
+    }
+    #[tokio::test]
+    async fn upload_into_black_hole_without_ssh_liveness_restarts() {
+        // Same saturating upload, but no SSH reply ever arrives
+        // (black hole: local socket reads keep counting upload
+        // bytes). Failures must count and restart after three,
+        // preserving the 5.3.0 upload-masking protection.
+        let report = reporter_with_counters();
+        let flowing = report.clone();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            monitor_connection_with_liveness(
+                CancellationToken::new(),
+                report.clone(),
+                || Ok(()),
+                move || {
+                    let (up, _) = flowing.byte_counters();
+                    up.fetch_add(1024 * 1024, Ordering::Relaxed);
+                    async { bail!("probe blackholed") }
+                },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Some(|| async { bail!("no SSH keepalive reply within 3s") }),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("three consecutive"), "{error}");
+        assert!(error.contains("possible black hole"), "{error}");
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("upload flowing"), "{logs}");
+        assert!(logs.contains("SSH liveness failed"), "{logs}");
+        assert!(logs.contains("counting toward restart"), "{logs}");
+    }
+    #[tokio::test]
+    async fn https_leg_failure_with_ssh_liveness_is_degraded_not_restart() {
+        // Degraded server (2026-12-18): HTTPS probe leg times out,
+        // traffic stalled, but SSH keepalive answers. Must stay
+        // connected/degraded inside the bounded window, never
+        // count toward the 3-failure restart.
+        let report = reporter_with_counters();
+        let mut ticks = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            monitor_connection_with_liveness(
+                CancellationToken::new(),
+                report.clone(),
+                || {
+                    ticks += 1;
+                    if ticks >= 60 {
+                        bail!("stop")
+                    }
+                    Ok(())
+                },
+                || async { bail!("https leg failed: probe endpoints timed out") },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Some(|| async { Ok(()) }),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("stop"), "{error}");
+        assert!(!error.contains("three consecutive"), "{error}");
+        assert_eq!(report.snapshot()["health"]["state"], "degraded");
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("SSH liveness confirmed"), "{logs}");
+        assert!(logs.contains("not counting toward restart"), "{logs}");
+    }
+    #[tokio::test]
+    async fn https_leg_failure_without_ssh_liveness_restarts() {
+        // Same HTTPS failure with no SSH reply: black hole,
+        // failures count and restart after three.
+        let report = reporter_with_counters();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            monitor_connection_with_liveness(
+                CancellationToken::new(),
+                report.clone(),
+                || Ok(()),
+                || async { bail!("https leg failed: probe endpoints timed out") },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Some(|| async { bail!("no SSH keepalive reply within 3s") }),
+            ),
+        )
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("three consecutive"), "{error}");
+        assert!(error.contains("possible black hole"), "{error}");
     }
     #[tokio::test]
     async fn probe_failures_with_stalled_traffic_restart_the_tunnel() {
@@ -489,7 +639,7 @@ mod recovery_diagnostics_tests {
     async fn completed_stages_and_recovery_timing_are_exported() {
         let r = Reporter::default();
         {
-            let mut s = r.0.lock().unwrap();
+            let mut s = r.lock();
             s.recovery = json!({"attempt":2,"attemptStartedAt":(chrono::Utc::now()-chrono::Duration::seconds(2)).to_rfc3339(),
                 "recoveryStartedAt":(chrono::Utc::now()-chrono::Duration::seconds(5)).to_rfc3339(),
                 "lastFailure":{"reason":"temporary failure"},"nextRetryAt":"old retry"});
@@ -621,7 +771,7 @@ mod transport_probe_tests {
                     let count = probes.clone();
                     async move {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Ok(ProbeOutcome::Healthy)
+                        Ok(ProbeOutcome::Healthy(None))
                     }
                 },
                 Duration::from_millis(1),
@@ -843,7 +993,7 @@ mod recovered_failure_tests {
     #[test]
     fn successful_retry_marks_historical_failure_recovered_without_erasing_diagnostics() {
         let r = Reporter::default();
-        r.0.lock().unwrap().recovery =
+        r.lock().recovery =
             json!({"lastFailure":{"category":"routing","reason":"TUN exited: exit status 0"}});
         r.connected();
         let status = r.snapshot();

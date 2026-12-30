@@ -53,10 +53,10 @@ function closeProfileActions() {
   $("profileActionsMenu").hidden = true;
   $("newProfileNav").setAttribute("aria-expanded", "false");
 }
+// Every "add" entry point opens the single Add connection dialog.
 function toggleProfileActions(force) {
-  const open = force ?? $("profileActionsMenu").hidden;
-  $("profileActionsMenu").hidden = !open;
-  $("newProfileNav").setAttribute("aria-expanded", String(open));
+  if (force === false) return closeProfileActions();
+  openImportDialog();
 }
 function setupWorkspaceControls() {
   const actions = $("profileActions"),
@@ -123,7 +123,7 @@ function setupWorkspaceControls() {
   };
   $("reopenConnectionLog").onclick = () => {
     connectionLogDismissed = false;
-    connectionLogCompact = false;
+    connectionLogCompact = true;
     focusLogOnOpen = true;
     updateDashboard();
   };
@@ -149,6 +149,15 @@ function setupWorkspaceControls() {
   $("newSshProfileAction").onclick = () => newProfile("ssh");
   $("newV2rayProfileAction").onclick = () => newProfile("xray");
   $("importProfileAction").onclick = () => openImportDialog();
+  for (const [id, mode] of [["manualSsh", "ssh"], ["manualXray", "xray"]]) {
+    const button = $(id);
+    if (button)
+      button.onclick = () => {
+        closeDialog($("importDialog"));
+        newProfile(mode);
+      };
+  }
+  $("sharedInput").addEventListener?.("input", syncSharePassword);
   $("closeImport").onclick = () => closeDialog($("importDialog"));
   const chooseFile = () => {
     openImportDialog();
@@ -234,17 +243,22 @@ function setupWorkspaceControls() {
     toggle = $("sidebarToggle");
   let pinned = uiPrefs.sidebar === "expanded",
     hovered = false,
-    keyboardFocus = false;
+    keyboardFocus = false,
+    drawer = false; // narrow screens: open only on request, never saved
+  const narrow = typeof window !== "undefined" && window.matchMedia
+    ? window.matchMedia("(max-width: 820px)")
+    : null;
   applySidebarPref = () => {
     pinned = uiPrefs.sidebar === "expanded";
     render();
   };
   const render = () => {
-    const expanded = pinned || hovered || keyboardFocus;
-    shell.classList.toggle("sidebarExpanded", pinned);
+    const small = !!narrow?.matches;
+    const expanded = small ? drawer : pinned || hovered || keyboardFocus;
+    shell.classList.toggle("sidebarExpanded", !small && pinned);
     rail.classList.toggle("railExpanded", expanded);
     toggle.setAttribute("aria-expanded", String(expanded));
-    const label = pinned
+    const label = (small ? drawer : pinned)
       ? "Collapse sidebar"
       : expanded
         ? "Pin sidebar open"
@@ -253,7 +267,33 @@ function setupWorkspaceControls() {
     toggle.title = label;
     $("sidebarToggleText").textContent = label;
   };
+  const closeDrawer = () => {
+    if (!drawer) return;
+    drawer = false;
+    render();
+  };
+  narrow?.addEventListener?.("change", () => {
+    drawer = hovered = keyboardFocus = false;
+    render();
+  });
+  if (narrow) {
+    // Close after picking a destination, tapping outside, or Escape.
+    rail.addEventListener("click", (event) => {
+      if (event.target.closest?.("button") && !event.target.closest("#sidebarToggle")) closeDrawer();
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (!rail.contains(event.target)) closeDrawer();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeDrawer();
+    });
+  }
   toggle.onclick = () => {
+    if (narrow?.matches) {
+      drawer = !drawer;
+      render();
+      return;
+    }
     pinned = !pinned;
     setPref("sidebar", pinned ? "expanded" : "collapsed");
     render();

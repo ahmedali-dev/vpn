@@ -44,3 +44,15 @@ and routes on every platform.
   separate and irreversible by design.
 - **Cores**: Xray/sing-box live beside the executable (or in the `.app`
   Resources) and are removed with it. Nothing is installed system-wide.
+
+## Reporting a connection problem
+
+Include the session log file (saved-logs view) and the stable
+error code shown with the failure (`E-SSH-AUTH`, `E-TLS-TRUST`,
+`E-HOSTKEY`, `E-TRANSPORT`, `E-DNS`, `E-TUN`, `E-CORE`,
+`E-CONFIG`). Logs are redacted before they reach disk —
+passwords, UUIDs, passphrases, private keys and complete share
+links never appear — but they do contain server and forwarding
+destination addresses, so review before sharing publicly. The
+60-second heartbeat lines and the attempt/connection correlation
+ids are the most useful part for diagnosing reconnects.

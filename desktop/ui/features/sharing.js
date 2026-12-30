@@ -208,6 +208,7 @@ for (const [id, format] of [
 $("pasteShared").onclick = async () => {
   try {
     $("sharedInput").value = await navigator.clipboard.readText();
+    syncSharePassword();
     $("importSharedStatus").textContent =
       "Code pasted. Enter its password only if protected.";
   } catch {
@@ -217,8 +218,14 @@ $("pasteShared").onclick = async () => {
   }
 };
 $("openShareFile").onclick = () => $("sharedFile").click();
+// The password field only appears for password-protected share codes.
+function syncSharePassword() {
+  const row = $("sharedPasswordRow");
+  if (row) row.hidden = !protectedShare($("sharedInput").value.trim());
+}
 function openImportDialog() {
   closeProfileActions();
+  syncSharePassword();
   if (!$("importDialog").open) openDialog($("importDialog"), "sharedInput");
   else $("sharedInput").focus?.({ preventScroll: true });
 }
@@ -244,6 +251,7 @@ function stageProfileInput(input, name = "Dropped content") {
   }
   openImportDialog();
   $("sharedInput").value = input.value;
+  syncSharePassword();
   $("sharedPassword").value = "";
   $("importSharedStatus").className = "notice";
   $("importSharedStatus").textContent =

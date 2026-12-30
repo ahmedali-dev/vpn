@@ -21,7 +21,7 @@ pub(super) async fn close_helper(helper: Helper) {
 }
 pub(super) fn mirror_logs(report: &Reporter, last: &Mutex<LogCursor>, status: &Value) {
     let current = status["logs"].as_str().unwrap_or("");
-    let mut previous = last.lock().unwrap();
+    let mut previous = crate::runtime::lock_poison_tolerant(last);
     if let (Some(session), Some(start), Some(end)) = (
         status["logSession"].as_str(),
         status["logStart"].as_u64(),
@@ -84,6 +84,8 @@ pub(super) fn mirror_events(report: &Reporter, fragment: &str) {
             "ERROR"
         } else if header.starts_with("[WARN]") {
             "WARN"
+        } else if header.starts_with("[DEBUG]") {
+            "DEBUG"
         } else {
             "INFO"
         };

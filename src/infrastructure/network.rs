@@ -31,6 +31,66 @@ impl std::fmt::Display for NetworkChanged {
 }
 impl std::error::Error for NetworkChanged {}
 
+/// Our own TUN device/routes/addresses, excluded from the physical
+/// network identity on every platform.
+///
+/// Live Linux log 2026-12-18 (v8.9): ~1s after "[+] Full-device
+/// routing verified" the watcher reported a physical network change
+/// and tore the tunnel down, looping attempts 5-14. sing-box
+/// `auto_route`+`strict_route` installs capture routes that can
+/// include a true default (0.0.0.0/0, ::/0) via the TunnelNest
+/// device in the main table; the old Linux parser accepted ANY
+/// default row, so the watcher saw its own TUN as a network change,
+/// teardown removed it (identity flipped back, firing again during
+/// the next attempt/backoff), and the loop self-sustained. Identity
+/// must describe the physical network only: routes via the owned
+/// device, via a gateway inside the TUN subnets, and addresses in
+/// the TUN subnets never count, whatever the device is named
+/// (TunnelNest on Linux/Windows, utunN on macOS).
+#[derive(Clone, Debug, Default)]
+struct TunExclusions {
+    /// Owned TUN addresses/subnets from the profile config
+    /// (`tun-address4`/`tun-address6`, defaults 172.30.111.1/30 and
+    /// fdfe:dcba:9876::1/126).
+    addresses: Vec<crate::tun::Address>,
+}
+impl TunExclusions {
+    fn from_config(config: &Config) -> Self {
+        // Invalid TUN settings fail the attempt elsewhere; the
+        // watcher still excludes the defaults so it cannot
+        // self-trigger while that error surfaces.
+        let settings = crate::tun::Settings::from_config(config)
+            .or_else(|_| crate::tun::Settings::from_config(&Config::default()));
+        Self {
+            addresses: settings.map(|s| s.addresses).unwrap_or_default(),
+        }
+    }
+    /// True when `ip` is inside one of the owned TUN subnets.
+    fn contains(&self, ip: IpAddr) -> bool {
+        self.addresses.iter().any(|a| a.overlaps(ip, a.prefix))
+    }
+    /// Devices that are ours: the configured name, plus any device
+    /// holding an address inside the TUN subnets (renamed utun/tun
+    /// devices are still identifiable that way).
+    #[cfg(any(target_os = "linux", test))]
+    fn owned_devices(&self, addresses: &[InterfaceAddress]) -> Vec<String> {
+        let mut devices = vec!["TunnelNest".to_string()];
+        for address in addresses {
+            if self.contains(address.ip) && !devices.contains(&address.name) {
+                devices.push(address.name.clone());
+            }
+        }
+        devices
+    }
+    #[cfg(any(target_os = "macos", test))]
+    fn is_owned_device(&self, name: &str, addresses: &[InterfaceAddress]) -> bool {
+        name == "TunnelNest"
+            || addresses
+                .iter()
+                .any(|a| a.name == name && self.contains(a.ip))
+    }
+}
+
 pub struct Task(pub JoinHandle<()>);
 impl Drop for Task {
     fn drop(&mut self) {
@@ -53,82 +113,214 @@ async fn output(program: &str, args: &[&str]) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn snapshot() -> Result<Snapshot> {
-    let v4 = output(
-        "ip",
-        &["-j", "-4", "route", "show", "table", "main", "default"],
-    )
-    .await?;
-    let v6 = output(
-        "ip",
-        &["-j", "-6", "route", "show", "table", "main", "default"],
-    )
-    .await?;
-    let addresses = output("ip", &["-j", "address", "show"]).await?;
-    linux_snapshot(&v4, &v6, &addresses)
+async fn snapshot(exclusions: &TunExclusions) -> Result<Snapshot> {
+    // No process spawning: default routes come from /proc and
+    // interface addresses from getifaddrs. Previously this spawned
+    // three `ip` processes every poll (5s); now a poll is two small
+    // file reads, so the poll interval can be 2s (see watch_network)
+    // and detection latency drops accordingly.
+    let v4 = std::fs::read_to_string("/proc/net/route")?;
+    let v6 = std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default();
+    let addresses = interface_addresses().await?;
+    Ok(linux_proc_snapshot(&v4, &v6, &addresses, exclusions))
 }
+/// Parse /proc/net/route + /proc/net/ipv6_route default routes and
+/// the addresses of the default-route devices into a snapshot
+/// identity. Pure for unit tests.
 #[cfg(any(target_os = "linux", test))]
-fn linux_snapshot(v4: &str, v6: &str, addresses: &str) -> Result<Snapshot> {
-    let mut routes = serde_json::from_str::<Vec<serde_json::Value>>(v4)?;
-    routes.extend(serde_json::from_str::<Vec<serde_json::Value>>(v6)?);
-    let devices: Vec<_> = routes.iter().filter_map(|r| r["dev"].as_str()).collect();
-    let mut values: Vec<String> = routes
-        .iter()
-        .map(|r| format!("{}:{}:{}", r["dev"], r["gateway"], r["prefsrc"]))
-        .collect();
-    for iface in serde_json::from_str::<Vec<serde_json::Value>>(addresses)? {
-        if devices.contains(&iface["ifname"].as_str().unwrap_or("")) {
-            let mut addresses = Vec::new();
-            if let Some(info) = iface["addr_info"].as_array() {
-                for address in info {
-                    addresses.push(format!(
-                        "{}:{}:{}",
-                        address["family"], address["local"], address["prefixlen"]
-                    ));
-                }
+fn linux_proc_snapshot(
+    v4: &str,
+    v6: &str,
+    addresses: &[InterfaceAddress],
+    exclusions: &TunExclusions,
+) -> Snapshot {
+    let owned = exclusions.owned_devices(addresses);
+    let mut devices: Vec<String> = Vec::new();
+    let mut values: Vec<String> = Vec::new();
+    for line in v4.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        // Destination 0 with mask 0 is the true default route; TUN
+        // split routes (0/1, 128/1) have a non-zero mask and never
+        // matched. A true default via our own TUN device (sing-box
+        // auto_route/strict_route) DID match and self-triggered the
+        // watcher (live log 2026-12-18): exclude owned devices and
+        // gateways inside the TUN subnets. The physical default
+        // (wlp1s0/eth0 via the LAN gateway) remains.
+        if fields.len() >= 8 && fields[1] == "00000000" && fields[7] == "00000000" {
+            let gateway_ip = u32::from_str_radix(fields[2], 16)
+                .map(|n| std::net::Ipv4Addr::from(n.to_le_bytes()))
+                .ok();
+            if fields[0] == "lo"
+                || owned.iter().any(|d| d == fields[0])
+                || gateway_ip.is_some_and(|ip| exclusions.contains(IpAddr::V4(ip)))
+            {
+                continue;
             }
-            addresses.sort();
+            let gateway = gateway_ip.map(|ip| ip.to_string()).unwrap_or_default();
+            devices.push(fields[0].to_string());
+            values.push(format!("v4:{}:{gateway}", fields[0]));
+        }
+    }
+    for line in v6.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // dest plen src splen nexthop metric refcnt use flags iface
+        if fields.len() >= 10 && fields[0].chars().all(|c| c == '0') && fields[1] == "00" {
+            // Nexthop is 32 hex digits (network order). A ::/0 via
+            // the TUN device or via a TUN-subnet nexthop is ours.
+            let nexthop = u128::from_str_radix(fields[4], 16)
+                .map(std::net::Ipv6Addr::from)
+                .ok();
+            if fields[9] == "lo"
+                || owned.iter().any(|d| d == fields[9])
+                || nexthop.is_some_and(|ip| exclusions.contains(IpAddr::V6(ip)))
+            {
+                continue;
+            }
+            devices.push(fields[9].to_string());
+            values.push(format!("v6:{}:{}", fields[9], fields[4]));
+        }
+    }
+    for address in addresses {
+        // Only physical default-route devices contribute addresses,
+        // and never an address inside the TUN subnets (a physical
+        // device cannot legitimately hold one while we own it).
+        if address.name != "lo"
+            && devices.contains(&address.name)
+            && !exclusions.contains(address.ip)
+        {
             values.push(format!(
-                "{}:{}:{}",
-                iface["ifname"],
-                iface["operstate"],
-                addresses.join(",")
+                "{}:{}/{}",
+                address.name, address.ip, address.prefix
             ));
         }
     }
     values.sort();
-    Ok(Snapshot {
-        online: !routes.is_empty(),
+    values.dedup();
+    Snapshot {
+        online: !devices.is_empty(),
         identity: values.join("|"),
-    })
+    }
 }
 #[cfg(target_os = "windows")]
-async fn snapshot() -> Result<Snapshot> {
+async fn snapshot(exclusions: &TunExclusions) -> Result<Snapshot> {
     let data=output("powershell.exe", &["-NoProfile","-NonInteractive","-Command",
         "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-NetIPConfiguration | Where-Object { ($_.IPv4DefaultGateway -or $_.IPv6DefaultGateway) -and $_.NetAdapter.Status -eq 'Up' -and $_.InterfaceAlias -ne 'TunnelNest' } | Sort-Object InterfaceIndex | Select-Object InterfaceIndex,@{n='address4';e={$_.IPv4Address.IPAddress}},@{n='gateway4';e={$_.IPv4DefaultGateway.NextHop}},@{n='gateway6';e={$_.IPv6DefaultGateway.NextHop}})"]).await?;
     let value: serde_json::Value = serde_json::from_str(&data)?;
-    Ok(Snapshot {
-        online: !value.is_null() && value.as_array().is_none_or(|v| !v.is_empty()),
-        identity: value.to_string(),
-    })
+    Ok(windows_snapshot(&value, exclusions))
+}
+/// Windows identity from Get-NetIPConfiguration rows. The
+/// PowerShell query already excludes InterfaceAlias 'TunnelNest';
+/// this also drops any row whose gateway/address sits inside the
+/// TUN subnets, in case the adapter was renamed.
+#[cfg(any(target_os = "windows", test))]
+fn windows_snapshot(value: &serde_json::Value, exclusions: &TunExclusions) -> Snapshot {
+    let rows: Vec<serde_json::Value> = value
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| {
+                    ["address4", "gateway4", "gateway6"].iter().all(|key| {
+                        row[key]
+                            .as_str()
+                            .and_then(|text| text.parse::<IpAddr>().ok())
+                            .is_none_or(|ip| !exclusions.contains(ip))
+                    })
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    Snapshot {
+        online: !rows.is_empty(),
+        identity: serde_json::Value::Array(rows).to_string(),
+    }
+}
+/// macOS identity from `route -n get default`. sing-box normally
+/// installs split routes (0/1, 128/1) so the default stays
+/// physical; if the default ever points at our TUN (utun device
+/// holding a TUN address, or a gateway inside the TUN subnets),
+/// fall back to the physical default row from `netstat -rn`, and
+/// if there is none return None so the watcher keeps its previous
+/// identity instead of firing on our own capture.
+#[cfg(any(target_os = "macos", test))]
+fn macos_snapshot(
+    route_default: &str,
+    netstat: &str,
+    addresses: &[InterfaceAddress],
+    exclusions: &TunExclusions,
+) -> Option<Snapshot> {
+    let field = |name: &str| {
+        route_default.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix(name)
+                .map(|value| value.trim().to_string())
+        })
+    };
+    let gateway = field("gateway:");
+    let interface = field("interface:");
+    let self_captured = interface
+        .as_deref()
+        .is_some_and(|name| exclusions.is_owned_device(name, addresses))
+        || gateway
+            .as_deref()
+            .and_then(|text| text.parse::<IpAddr>().ok())
+            .is_some_and(|ip| exclusions.contains(ip));
+    if !self_captured {
+        let mut fields = Vec::new();
+        if let Some(gateway) = gateway {
+            fields.push(format!("gateway: {gateway}"));
+        }
+        if let Some(interface) = interface {
+            fields.push(format!("interface: {interface}"));
+        }
+        return Some(Snapshot {
+            online: !fields.is_empty(),
+            identity: fields.join("|"),
+        });
+    }
+    // Self-captured default: find a physical default in netstat
+    // (Destination Gateway Flags Netif ...), skipping owned
+    // devices and TUN-subnet gateways.
+    for line in netstat.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 4 && fields[0] == "default" {
+            let (gateway, interface) = (fields[1], fields[3]);
+            if exclusions.is_owned_device(interface, addresses)
+                || gateway
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| exclusions.contains(ip))
+            {
+                continue;
+            }
+            return Some(Snapshot {
+                online: true,
+                identity: format!("gateway: {gateway}|interface: {interface}"),
+            });
+        }
+    }
+    None
 }
 #[cfg(target_os = "macos")]
-async fn snapshot() -> Result<Snapshot> {
+async fn snapshot(exclusions: &TunExclusions) -> Result<Snapshot> {
     // The physical default interface is stable across sing-box split routes.
     let result = output("/sbin/route", &["-n", "get", "default"]).await;
     match result {
         Ok(data) => {
-            let fields: Vec<_> = data
-                .lines()
-                .filter(|s| {
-                    let s = s.trim_start();
-                    s.starts_with("gateway:") || s.starts_with("interface:")
-                })
-                .map(str::trim)
-                .collect();
-            Ok(Snapshot {
-                online: !fields.is_empty(),
-                identity: fields.join("|"),
+            let addresses = interface_addresses().await.unwrap_or_default();
+            // Only consult netstat when the default looks self-captured;
+            // macos_snapshot ignores it otherwise.
+            let netstat = if data.contains("utun") || data.contains("TunnelNest") {
+                output("/usr/sbin/netstat", &["-rn"])
+                    .await
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            macos_snapshot(&data, &netstat, &addresses, exclusions).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "default route is the TunnelNest TUN and no physical default is visible; keeping previous network identity"
+                )
             })
         }
         Err(error) => {
@@ -143,7 +335,7 @@ async fn snapshot() -> Result<Snapshot> {
     }
 }
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-async fn snapshot() -> Result<Snapshot> {
+async fn snapshot(_exclusions: &TunExclusions) -> Result<Snapshot> {
     anyhow::bail!("network inspection unsupported")
 }
 
@@ -151,6 +343,7 @@ pub fn targets(config: &Config) -> Result<Vec<(String, u16)>> {
     let mut targets = Vec::new();
     if config.mode() == "ssh" {
         targets.push((config.get("H", "").into(), config.number("P", 0)? as u16));
+        targets.extend(config.backup_endpoints()?);
     } else if config.get("v2ray-config", "").is_empty() {
         let p = config.protocol()?;
         targets.push((p.address, p.port as u16));
@@ -168,30 +361,127 @@ pub fn targets(config: &Config) -> Result<Vec<(String, u16)>> {
     Ok(targets)
 }
 async fn dns(targets: &[(String, u16)]) -> Result<Vec<IpAddr>> {
-    let mut result = Vec::new();
+    // All targets (primary, backups, proxy) resolve concurrently.
+    let mut jobs = tokio::task::JoinSet::new();
     for (host, port) in targets {
-        result.extend(
+        let (host, port) = (host.clone(), *port);
+        jobs.spawn(async move {
             tokio::time::timeout(
                 Duration::from_secs(5),
-                tokio::net::lookup_host((host.as_str(), *port)),
+                tokio::net::lookup_host((host.as_str(), port)),
             )
-            .await??
-            .map(|a| a.ip()),
-        );
+            .await
+            .map(|result| result.map(|addrs| addrs.map(|a| a.ip()).collect::<Vec<_>>()))
+        });
+    }
+    let mut result = Vec::new();
+    while let Some(joined) = jobs.join_next().await {
+        result.extend(joined???);
     }
     result.sort();
     result.dedup();
     Ok(result)
 }
 
+/// A changed snapshot must persist this long before it counts as a
+/// network change (debounce against transient route flaps during
+/// DHCP/roam). The watcher rechecks after this interval instead of
+/// waiting a full poll period, so detection latency is roughly
+/// poll-interval + debounce instead of two poll intervals.
+pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// Whether a snapshot element is minor: its add/remove alone must
+/// not tear down a healthy tunnel.
+///
+/// Live Linux log 2026-12-18 (v8.9.1): after 148s connected at
+/// ~2.8 MiB/s, the ONLY identity element removed was the IPv6
+/// default route `v6:wlp1s0:fe80...` (RA expiry / strict_route /
+/// NetworkManager flap); the IPv4 default, gateway and addresses
+/// carrying the IPv4 SSH transport were unchanged, yet the watcher
+/// tore the tunnel down, then fired again 3s later when the v6
+/// default reappeared, aborting the next attempt mid-TLS. An IPv6
+/// default flap is minor only when every configured transport
+/// endpoint is an IPv4 literal: with an IPv6 (or hostname, which
+/// may resolve to IPv6) endpoint it can carry the transport and
+/// stays major. Loopback elements and link-local address churn
+/// are always minor (lo is also excluded from the Linux identity
+/// at parse time). Everything else - online loss, IPv4 default
+/// device/gateway, physical v4/global-v6 address, unknown element
+/// shapes (macOS/Windows identities) - is major, conservatively.
+fn is_minor_element(element: &str, v6_default_minor: bool) -> bool {
+    // Route elements: v4:<dev>:<gateway>, v6:<dev>:<nexthop-hex>.
+    if let Some(rest) = element.strip_prefix("v6:") {
+        let device = rest.split(':').next().unwrap_or_default();
+        return device == "lo" || v6_default_minor;
+    }
+    if let Some(rest) = element.strip_prefix("v4:") {
+        return rest.split(':').next() == Some("lo");
+    }
+    // Address elements: <dev>:<ip>/<prefix>.
+    let Some((device, address)) = element.split_once(':') else {
+        return false;
+    };
+    if device == "lo" {
+        return true;
+    }
+    // Link-local IPv6 address churn (fe80::/10) alone.
+    address
+        .split('/')
+        .next()
+        .and_then(|ip| ip.parse::<std::net::Ipv6Addr>().ok())
+        .is_some_and(|ip| ip.is_unicast_link_local())
+}
+
+/// True when the transition touches only minor elements and the
+/// online state is unchanged.
+fn is_minor_transition(before: &Snapshot, after: &Snapshot, v6_default_minor: bool) -> bool {
+    if before.online != after.online {
+        return false;
+    }
+    let before_set: std::collections::HashSet<&str> = before
+        .identity
+        .split('|')
+        .filter(|e| !e.is_empty())
+        .collect();
+    let after_set: std::collections::HashSet<&str> = after
+        .identity
+        .split('|')
+        .filter(|e| !e.is_empty())
+        .collect();
+    let diff: Vec<&&str> = before_set.symmetric_difference(&after_set).collect();
+    !diff.is_empty() && diff.iter().all(|e| is_minor_element(e, v6_default_minor))
+}
+
+/// IPv6-default flaps are minor only when every transport target
+/// is an IPv4 literal (server, backups, upstream proxy). A
+/// hostname target may resolve over IPv6, so it keeps v6 major.
+fn v6_default_is_minor(targets: &[(String, u16)]) -> bool {
+    !targets.is_empty()
+        && targets
+            .iter()
+            .all(|(host, _)| host.parse::<std::net::Ipv4Addr>().is_ok())
+}
+
 #[derive(Default)]
 struct Changes {
     current: Option<Snapshot>,
-    candidate: Option<Snapshot>,
+    candidate: Option<(Snapshot, std::time::Instant)>,
     last_dns: Option<Vec<IpAddr>>,
+    /// Set when all transport endpoints are IPv4 literals.
+    v6_default_minor: bool,
+    /// Most recent minor transition, for the ignored-change log.
+    last_minor_transition: Option<(Snapshot, Snapshot)>,
+    /// Most recent confirmed transition, for diff logging: a bare
+    /// "changed" line is undiagnosable (live log 2026-12-18 needed
+    /// the actual device/gateway/address diff in one line).
+    last_transition: Option<(Snapshot, Snapshot)>,
+    last_dns_transition: Option<(Vec<IpAddr>, Vec<IpAddr>)>,
 }
 impl Changes {
     fn observe(&mut self, value: Snapshot) -> bool {
+        self.observe_at(value, std::time::Instant::now())
+    }
+    fn observe_at(&mut self, value: Snapshot, now: std::time::Instant) -> bool {
         if self.current.is_none() {
             self.current = Some(value);
             return false;
@@ -200,13 +490,33 @@ impl Changes {
             self.candidate = None;
             return false;
         }
-        if self.candidate.as_ref() == Some(&value) {
-            self.current = Some(value);
-            self.candidate = None;
-            return true;
+        match &self.candidate {
+            Some((candidate, since))
+                if *candidate == value
+                    && now.saturating_duration_since(*since) >= NETWORK_DEBOUNCE =>
+            {
+                self.candidate = None;
+                if let Some(previous) = self.current.replace(value.clone()) {
+                    if is_minor_transition(&previous, &value, self.v6_default_minor) {
+                        // Baseline updated, generation NOT bumped:
+                        // a v6-default flap must not tear down a
+                        // healthy IPv4 tunnel (live log 2026-12-18).
+                        self.last_minor_transition = Some((previous, value));
+                        return false;
+                    }
+                    self.last_transition = Some((previous, value));
+                }
+                true
+            }
+            Some((candidate, _)) if *candidate == value => false,
+            _ => {
+                self.candidate = Some((value, now));
+                false
+            }
         }
-        self.candidate = Some(value);
-        false
+    }
+    fn candidate_pending(&self) -> bool {
+        self.candidate.is_some()
     }
     fn dns_changed(&mut self, value: Vec<IpAddr>) -> bool {
         // A pool may add/rotate records while the current connection is healthy.
@@ -214,6 +524,9 @@ impl Changes {
         let changed = self.last_dns.as_ref().is_some_and(|old| {
             !old.is_empty() && !value.is_empty() && !old.iter().any(|ip| value.contains(ip))
         });
+        if changed && let Some(previous) = self.last_dns.clone() {
+            self.last_dns_transition = Some((previous, value.clone()));
+        }
         if self.last_dns.is_none() || changed {
             self.last_dns = Some(value);
         }
@@ -227,19 +540,37 @@ pub fn watch_network(
     r: crate::runtime::Reporter,
 ) -> Result<(Task, watch::Receiver<NetworkState>)> {
     let targets = targets(config)?;
+    let exclusions = TunExclusions::from_config(config);
     let (tx, rx) = watch::channel(NetworkState::default());
     let task = tokio::spawn(async move {
-        let mut changes = Changes::default();
+        let mut changes = Changes {
+            v6_default_minor: v6_default_is_minor(&targets),
+            ..Changes::default()
+        };
         let mut last = SystemTime::now();
-        let mut ticks = 0u32;
+        let mut last_dns_check: Option<std::time::Instant> = None;
         let mut inspection_warning = false;
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Linux polls are process-free (/proc + getifaddrs), so poll
+        // every 2s there; macOS/Windows still spawn one inspection
+        // command per poll, so keep 5s. When a candidate change is
+        // pending, recheck after the 1s debounce instead of a full
+        // poll period. Detection latency: Linux ~2-3s (was 5-10s),
+        // macOS/Windows ~5-6s (was 5-10s). Native event watchers
+        // (netlink / NotifyRouteChange2 / SCDynamicStore) are
+        // deferred: no suitable crate is in Cargo.lock/cache, and
+        // hand-rolled unsafe platform callbacks cannot be verified
+        // in this sandbox; polling remains the mechanism, honestly
+        // labelled as such.
+        #[cfg(target_os = "linux")]
+        let poll_interval = Duration::from_secs(2);
+        #[cfg(not(target_os = "linux"))]
+        let poll_interval = Duration::from_secs(5);
+        let mut wait = Duration::ZERO;
         loop {
-            tokio::select! {_=cancel.cancelled()=>return,_=interval.tick()=>()}
+            tokio::select! {_=cancel.cancelled()=>return,_=tokio::time::sleep(wait)=>()}
             let now = SystemTime::now();
             let resumed = now.duration_since(last).unwrap_or_default() > Duration::from_secs(20);
-            let observed = tokio::select! {_=cancel.cancelled()=>return,s=snapshot()=>s};
+            let observed = tokio::select! {_=cancel.cancelled()=>return,s=snapshot(&exclusions)=>s};
             let mut changed = resumed;
             if let Ok(value) = observed {
                 changed |= changes.observe(value);
@@ -247,24 +578,50 @@ pub fn watch_network(
                 inspection_warning = true;
                 r.event("WARN","NETWORK","Physical network inspection unavailable; continuing with transport/health recovery");
             }
-            if ticks.is_multiple_of(12) {
+            let dns_due = last_dns_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+            if dns_due {
+                last_dns_check = Some(std::time::Instant::now());
                 let resolved = tokio::select! {_=cancel.cancelled()=>return,d=dns(&targets)=>d};
                 if let Ok(addresses) = resolved {
                     changed |= changes.dns_changed(addresses);
                 }
             }
-            ticks = ticks.wrapping_add(1);
             let online = changes.current.as_ref().map(|s| s.online);
-            if changed {
+            if let Some((before, after)) = changes.last_minor_transition.take() {
                 r.event(
                     "INFO",
                     "NETWORK",
-                    if resumed {
-                        "System wake or long scheduling pause detected"
-                    } else {
-                        "Physical network or upstream DNS addresses changed"
-                    },
+                    format!(
+                        "Minor network change ignored (IPv6 default route flap; IPv4 transport unchanged): [{}] -> [{}]",
+                        before.identity, after.identity
+                    ),
                 );
+            }
+            if changed {
+                // Log the actual diff (device/gateway/address level,
+                // no secrets) so one live log line identifies what
+                // flipped instead of a bare "changed".
+                let show = |identity: &str| {
+                    if identity.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        identity.to_string()
+                    }
+                };
+                let message = if resumed {
+                    "System wake or long scheduling pause detected".to_string()
+                } else if let Some((before, after)) = changes.last_transition.take() {
+                    format!(
+                        "Physical network changed: [{}] -> [{}]",
+                        show(&before.identity),
+                        show(&after.identity)
+                    )
+                } else if let Some((before, after)) = changes.last_dns_transition.take() {
+                    format!("Upstream DNS addresses changed: {before:?} -> {after:?}")
+                } else {
+                    "Physical network or upstream DNS addresses changed".to_string()
+                };
+                r.event("INFO", "NETWORK", message);
             }
             tx.send_modify(|state| {
                 if changed {
@@ -273,6 +630,11 @@ pub fn watch_network(
                 state.online = online;
             });
             last = SystemTime::now();
+            wait = if changes.candidate_pending() {
+                NETWORK_DEBOUNCE
+            } else {
+                poll_interval
+            };
         }
     });
     Ok((Task(task), rx))
@@ -614,7 +976,7 @@ fn route_table_mentions(table: &str, interface: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn network_changes_require_two_observations_and_ignore_tun_routes() {
+    fn network_changes_require_debounce_and_ignore_tun_routes() {
         let mut c = Changes::default();
         let a = Snapshot {
             identity: "wifi".into(),
@@ -624,22 +986,50 @@ mod tests {
             identity: "ethernet".into(),
             online: true,
         };
-        assert!(!c.observe(a.clone()));
-        assert!(!c.observe(b.clone()));
-        assert!(!c.observe(a));
-        assert!(!c.observe(b.clone()));
-        assert!(c.observe(b));
-        let first = linux_snapshot(
-            r#"[{"dev":"eth0","gateway":"192.0.2.1"}]"#,
-            "[]",
-            r#"[{"ifname":"eth0","operstate":"UP","addr_info":[{"local":"192.0.2.2"}]}]"#,
-        )
-        .unwrap();
-        let with_tun=linux_snapshot(r#"[{"dev":"eth0","gateway":"192.0.2.1"}]"#,"[]",r#"[{"ifname":"eth0","operstate":"UP","addr_info":[{"local":"192.0.2.2"}]},{"ifname":"tun0","addr_info":[{"local":"172.30.111.1"}]}]"#).unwrap();
-        assert_eq!(first, with_tun);
-        let renewing=linux_snapshot(r#"[{"dev":"eth0","gateway":"192.0.2.1"}]"#,"[]",r#"[{"ifname":"eth0","operstate":"UP","addr_info":[{"local":"192.0.2.2","valid_life_time":60}]}]"#).unwrap();
-        assert_eq!(first, renewing);
-        assert!(!linux_snapshot("[]", "[]", "[]").unwrap().online);
+        let t0 = std::time::Instant::now();
+        assert!(!c.observe_at(a.clone(), t0));
+        assert!(!c.observe_at(b.clone(), t0));
+        assert!(c.candidate_pending());
+        // Same candidate before the debounce elapses: not yet a change.
+        assert!(!c.observe_at(b.clone(), t0 + Duration::from_millis(500)));
+        // Flap back to current clears the candidate.
+        assert!(!c.observe_at(a, t0 + Duration::from_millis(600)));
+        assert!(!c.candidate_pending());
+        assert!(!c.observe_at(b.clone(), t0 + Duration::from_secs(2)));
+        assert!(c.observe_at(b, t0 + Duration::from_secs(3)));
+        // /proc parsing: default route via eth0, TUN device ignored.
+        let route = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\neth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\ntun0\t00000000\t0101A8C0\t0003\t0\t0\t50\t80000000\n";
+        let addresses = vec![
+            InterfaceAddress {
+                name: "eth0".into(),
+                ip: "192.168.1.2".parse().unwrap(),
+                prefix: 24,
+            },
+            InterfaceAddress {
+                name: "tun0".into(),
+                ip: "172.30.111.1".parse().unwrap(),
+                prefix: 30,
+            },
+        ];
+        // Note: tun0 also has a default-looking row here only if its
+        // mask were /0; with the split-route mask it still parses as
+        // a default destination row, so use a table without it for
+        // the identity check below.
+        let route = route.replace(
+            "tun0\t00000000\t0101A8C0\t0003\t0\t0\t50\t80000000\n",
+            "tun0\t00000080\t0101A8C0\t0003\t0\t0\t50\t80000000\n",
+        );
+        let snap = linux_proc_snapshot(
+            &route,
+            "",
+            &addresses,
+            &TunExclusions::from_config(&Config::default()),
+        );
+        assert!(snap.online);
+        assert!(snap.identity.contains("eth0"), "{}", snap.identity);
+        assert!(snap.identity.contains("192.168.1.2"), "{}", snap.identity);
+        assert!(!snap.identity.contains("172.30.111.1"), "{}", snap.identity);
+        assert!(!linux_proc_snapshot("", "", &[], &TunExclusions::default()).online);
     }
     #[test]
     fn dns_change_preserves_first_observation() {
@@ -666,6 +1056,317 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), token.cancelled())
             .await
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tun_exclusion_tests {
+    use super::*;
+    fn exclusions() -> TunExclusions {
+        TunExclusions::from_config(&Config::default())
+    }
+    fn addr(name: &str, ip: &str, prefix: u8) -> InterfaceAddress {
+        InterfaceAddress {
+            name: name.into(),
+            ip: ip.parse().unwrap(),
+            prefix,
+        }
+    }
+    // Physical Wi-Fi default via 10.151.166.208 (gateway hex is
+    // little-endian in /proc/net/route: D0A6970A).
+    const PHYSICAL_V4: &str = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nwlp1s0\t00000000\tD0A6970A\t0003\t0\t0\t600\t00000000\n";
+    const ZEROS: &str = "00000000000000000000000000000000";
+    fn physical_v6() -> String {
+        format!(
+            "{ZEROS} 00 {ZEROS} 00 fe800000000000000000000000000001 00000400 00000000 00000000 00000003 wlp1s0\n"
+        )
+    }
+    fn physical_addresses() -> Vec<InterfaceAddress> {
+        vec![
+            addr("wlp1s0", "10.151.166.184", 24),
+            addr("wlp1s0", "fe80::a819:5bff:fe54:513d", 64),
+        ]
+    }
+    #[test]
+    fn tun_true_default_v4_and_v6_do_not_change_identity() {
+        let ex = exclusions();
+        let physical = linux_proc_snapshot(PHYSICAL_V4, &physical_v6(), &physical_addresses(), &ex);
+        assert!(physical.online);
+        assert!(
+            physical.identity.contains("v4:wlp1s0:10.151.166.208"),
+            "{}",
+            physical.identity
+        );
+        // sing-box auto_route/strict_route: true defaults via the
+        // TunnelNest device, TUN addresses present (live log shape).
+        let tun_v4 =
+            format!("{PHYSICAL_V4}TunnelNest\t00000000\t026F1EAC\t0003\t0\t0\t0\t00000000\n");
+        let tun_v6 = format!(
+            "{}fdfe dcba placeholder\n",
+            physical_v6()
+        )
+        .replace(
+            "fdfe dcba placeholder",
+            &format!(
+                "{ZEROS} 00 {ZEROS} 00 fdfedcba987600000000000000000002 00000000 00000000 00000000 00000003 TunnelNest"
+            ),
+        );
+        let mut addresses = physical_addresses();
+        addresses.push(addr("TunnelNest", "172.30.111.1", 30));
+        addresses.push(addr("TunnelNest", "fdfe:dcba:9876::1", 126));
+        let with_tun = linux_proc_snapshot(&tun_v4, &tun_v6, &addresses, &ex);
+        assert_eq!(with_tun, physical);
+        // Renamed TUN device (tun0) holding the TUN address, and a
+        // default via a TUN-subnet gateway on an unknown device:
+        // both are ours and excluded.
+        let renamed_v4 = format!(
+            "{PHYSICAL_V4}tun0\t00000000\t00000000\t0005\t0\t0\t0\t00000000\nwg9\t00000000\t026F1EAC\t0003\t0\t0\t0\t00000000\n"
+        );
+        let mut renamed_addresses = physical_addresses();
+        renamed_addresses.push(addr("tun0", "172.30.111.1", 30));
+        assert_eq!(
+            linux_proc_snapshot(&renamed_v4, &physical_v6(), &renamed_addresses, &ex),
+            physical
+        );
+        // TUN-only table (physical gone) is offline, not "online
+        // via ourselves".
+        let tun_only = linux_proc_snapshot(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nTunnelNest\t00000000\t026F1EAC\t0003\t0\t0\t0\t00000000\n",
+            "",
+            &addresses,
+            &ex,
+        );
+        assert!(!tun_only.online);
+        assert!(tun_only.identity.is_empty());
+    }
+    #[test]
+    fn tun_up_then_down_produces_zero_generation_changes() {
+        let ex = exclusions();
+        let physical = linux_proc_snapshot(PHYSICAL_V4, &physical_v6(), &physical_addresses(), &ex);
+        let tun_v4 =
+            format!("{PHYSICAL_V4}TunnelNest\t00000000\t026F1EAC\t0003\t0\t0\t0\t00000000\n");
+        let mut addresses = physical_addresses();
+        addresses.push(addr("TunnelNest", "172.30.111.1", 30));
+        addresses.push(addr("TunnelNest", "fdfe:dcba:9876::1", 126));
+        let with_tun = linux_proc_snapshot(&tun_v4, &physical_v6(), &addresses, &ex);
+        let mut changes = Changes {
+            v6_default_minor: false,
+            ..Changes::default()
+        };
+        let t0 = std::time::Instant::now();
+        assert!(!changes.observe_at(physical.clone(), t0));
+        // TUN comes up ~1s after connect, stays, then tears down:
+        // no candidate, no generation change at any point.
+        for secs in [1, 2, 3, 30, 31, 60] {
+            let snap = if secs < 30 {
+                with_tun.clone()
+            } else {
+                physical.clone()
+            };
+            assert!(
+                !changes.observe_at(snap, t0 + Duration::from_secs(secs)),
+                "self-induced change at {secs}s"
+            );
+            assert!(!changes.candidate_pending());
+        }
+        assert!(changes.last_transition.is_none());
+    }
+    #[test]
+    fn real_physical_change_still_detected_with_diff() {
+        let ex = exclusions();
+        let before = linux_proc_snapshot(PHYSICAL_V4, &physical_v6(), &physical_addresses(), &ex);
+        // Wi-Fi roam: new gateway 192.168.1.1 (0101A8C0) + address.
+        let after_table = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nwlp1s0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\n";
+        let after =
+            linux_proc_snapshot(after_table, "", &[addr("wlp1s0", "192.168.1.50", 24)], &ex);
+        let mut changes = Changes {
+            v6_default_minor: false,
+            ..Changes::default()
+        };
+        let t0 = std::time::Instant::now();
+        assert!(!changes.observe_at(before.clone(), t0));
+        assert!(!changes.observe_at(after.clone(), t0 + Duration::from_secs(2)));
+        assert!(changes.observe_at(after.clone(), t0 + Duration::from_secs(3)));
+        let (old, new) = changes.last_transition.clone().unwrap();
+        assert_eq!(old, before);
+        assert_eq!(new, after);
+        assert!(new.identity.contains("192.168.1.1"), "{}", new.identity);
+    }
+    #[test]
+    fn macos_self_captured_default_falls_back_to_physical() {
+        let ex = exclusions();
+        let addresses = vec![
+            addr("en0", "192.168.1.50", 24),
+            addr("utun9", "172.30.111.1", 30),
+        ];
+        // Normal split-route case: default stays physical.
+        let normal = macos_snapshot(
+            "   gateway: 192.168.1.1\n  interface: en0\n",
+            "",
+            &addresses,
+            &ex,
+        )
+        .unwrap();
+        assert_eq!(normal.identity, "gateway: 192.168.1.1|interface: en0");
+        // Default captured by our utun: physical row from netstat wins.
+        let captured = macos_snapshot(
+            "   gateway: 172.30.111.2\n  interface: utun9\n",
+            "Internet:\ndefault            172.30.111.2       UGScg                utun9\ndefault            192.168.1.1        UGSc                 en0\n",
+            &addresses,
+            &ex,
+        )
+        .unwrap();
+        assert_eq!(captured.identity, "gateway: 192.168.1.1|interface: en0");
+        // No physical default visible: None (watcher keeps previous
+        // identity) rather than firing on our own capture.
+        assert!(
+            macos_snapshot(
+                "   gateway: 172.30.111.2\n  interface: utun9\n",
+                "Internet:\ndefault            172.30.111.2       UGScg                utun9\n",
+                &addresses,
+                &ex,
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    fn windows_tun_rows_are_filtered() {
+        let ex = exclusions();
+        let value = serde_json::json!([
+            {"InterfaceIndex": 12, "address4": "192.168.1.50", "gateway4": "192.168.1.1", "gateway6": null},
+            {"InterfaceIndex": 30, "address4": "172.30.111.1", "gateway4": "172.30.111.2", "gateway6": "fdfe:dcba:9876::2"}
+        ]);
+        let snap = windows_snapshot(&value, &ex);
+        assert!(snap.online);
+        assert!(snap.identity.contains("192.168.1.1"), "{}", snap.identity);
+        assert!(!snap.identity.contains("172.30.111"), "{}", snap.identity);
+    }
+}
+
+#[cfg(test)]
+mod minor_change_tests {
+    use super::*;
+    // Exact identity from the live log 2026-12-18 13:06:21, minus
+    // lo elements (now excluded at parse time): only the IPv6
+    // default route element was removed, then re-added 3s later.
+    const WITH_V6: &str = "v4:wlp1s0:10.151.166.208|v6:wlp1s0:fe80000000000000a8195bfffe54513d|wlp1s0:10.151.166.184/24|wlp1s0:2001:16a4:9:b8b2:184b:b1e7:acc1:239a/64|wlp1s0:fe80::cb89:22d9:110:ff47/64";
+    const WITHOUT_V6: &str = "v4:wlp1s0:10.151.166.208|wlp1s0:10.151.166.184/24|wlp1s0:2001:16a4:9:b8b2:184b:b1e7:acc1:239a/64|wlp1s0:fe80::cb89:22d9:110:ff47/64";
+    fn snap(identity: &str) -> Snapshot {
+        Snapshot {
+            identity: identity.into(),
+            online: true,
+        }
+    }
+    fn confirm(c: &mut Changes, value: Snapshot, t0: std::time::Instant) -> bool {
+        assert!(!c.observe_at(value.clone(), t0));
+        c.observe_at(value, t0 + Duration::from_secs(2))
+    }
+    #[test]
+    fn v6_default_flap_is_minor_for_ipv4_endpoint() {
+        let mut c = Changes {
+            v6_default_minor: true,
+            ..Changes::default()
+        };
+        let t0 = std::time::Instant::now();
+        assert!(!c.observe_at(snap(WITH_V6), t0));
+        // Removed: no generation change, minor transition recorded.
+        assert!(!confirm(
+            &mut c,
+            snap(WITHOUT_V6),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(c.last_transition.is_none());
+        let (old, new) = c.last_minor_transition.clone().unwrap();
+        assert_eq!(old.identity, WITH_V6);
+        assert_eq!(new.identity, WITHOUT_V6);
+        // Re-added 3s later (attempt-3 abort in the log): also minor.
+        assert!(!confirm(
+            &mut c,
+            snap(WITH_V6),
+            t0 + Duration::from_secs(20)
+        ));
+        assert!(c.last_transition.is_none());
+        // Link-local churn alone is minor too.
+        let ll = WITH_V6.replace("fe80::cb89:22d9:110:ff47", "fe80::1");
+        assert!(!confirm(&mut c, snap(&ll), t0 + Duration::from_secs(30)));
+        assert!(c.last_transition.is_none());
+    }
+    #[test]
+    fn v6_default_flap_is_major_for_ipv6_or_hostname_endpoint() {
+        assert!(v6_default_is_minor(&[("212.129.0.35".into(), 443)]));
+        assert!(!v6_default_is_minor(&[("2001:db8::1".into(), 443)]));
+        assert!(!v6_default_is_minor(&[("example.com".into(), 443)]));
+        assert!(!v6_default_is_minor(&[]));
+        assert!(!v6_default_is_minor(&[
+            ("212.129.0.35".into(), 443),
+            ("2001:db8::1".into(), 443)
+        ]));
+        let mut c = Changes::default(); // v6 major
+        let t0 = std::time::Instant::now();
+        assert!(!c.observe_at(snap(WITH_V6), t0));
+        assert!(confirm(
+            &mut c,
+            snap(WITHOUT_V6),
+            t0 + Duration::from_secs(10)
+        ));
+    }
+    #[test]
+    fn major_changes_still_detected() {
+        let mut c = Changes {
+            v6_default_minor: true,
+            ..Changes::default()
+        };
+        let t0 = std::time::Instant::now();
+        assert!(!c.observe_at(snap(WITH_V6), t0));
+        // IPv4 gateway change.
+        let gw = WITH_V6.replace("10.151.166.208", "10.151.166.1");
+        assert!(confirm(&mut c, snap(&gw), t0 + Duration::from_secs(10)));
+        // IPv4 address change.
+        let addr = gw.replace("10.151.166.184", "10.151.166.200");
+        assert!(confirm(&mut c, snap(&addr), t0 + Duration::from_secs(20)));
+        // Global IPv6 address change.
+        let g6 = addr.replace(
+            "2001:16a4:9:b8b2:184b:b1e7:acc1:239a",
+            "2001:16a4:9:b8b2::5",
+        );
+        assert!(confirm(&mut c, snap(&g6), t0 + Duration::from_secs(30)));
+        // Online -> offline, even if only v6 elements differ.
+        let offline = Snapshot {
+            identity: String::new(),
+            online: false,
+        };
+        assert!(confirm(&mut c, offline, t0 + Duration::from_secs(40)));
+    }
+    #[test]
+    fn loopback_excluded_from_linux_identity() {
+        let ex = TunExclusions::from_config(&Config::default());
+        let v4 = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\nwlp1s0\t00000000\tD0A6970A\t0003\t0\t0\t600\t00000000\n";
+        let zeros = "00000000000000000000000000000000";
+        let v6 = format!(
+            "{zeros} 00 {zeros} 00 {zeros} 00000000 00000000 00000000 00000003 lo\n{zeros} 00 {zeros} 00 fe80000000000000a8195bfffe54513d 00000400 00000000 00000000 00000003 wlp1s0\n"
+        );
+        let addresses = vec![
+            InterfaceAddress {
+                name: "lo".into(),
+                ip: "127.0.0.1".parse().unwrap(),
+                prefix: 8,
+            },
+            InterfaceAddress {
+                name: "lo".into(),
+                ip: "::1".parse().unwrap(),
+                prefix: 128,
+            },
+            InterfaceAddress {
+                name: "wlp1s0".into(),
+                ip: "10.151.166.184".parse().unwrap(),
+                prefix: 24,
+            },
+        ];
+        let snap = linux_proc_snapshot(v4, &v6, &addresses, &ex);
+        assert!(snap.online);
+        assert!(!snap.identity.contains("lo:"), "{}", snap.identity);
+        assert!(!snap.identity.contains("127.0.0.1"), "{}", snap.identity);
+        assert!(snap.identity.contains("v6:wlp1s0:"), "{}", snap.identity);
     }
 }
 

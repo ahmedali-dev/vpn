@@ -30,6 +30,7 @@ pub(super) async fn pac_server(
     // PAC death is surfaced like SOCKS listener death instead of silently
     // leaving applications pointing at a dead PAC URL.
     if let Err(error) = axum::serve(listener, app).await {
-        *listener_error.lock().unwrap() = Some(format!("PAC server failed: {error}"));
+        *crate::runtime::lock_poison_tolerant(&listener_error) =
+            Some(format!("PAC server failed: {error}"));
     }
 }

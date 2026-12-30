@@ -370,21 +370,13 @@ function renderProfiles() {
       : p.id === selectedProfileId
         ? "selected"
         : "ready";
+    const serverChip = typeof serverStatusChip === "function" && serverStatusChip(p.id);
+    if (serverChip) title.querySelector(".cardTop").append?.(serverChip);
     // v8.2: badges are individual chips; latency is colour-coded
     // (good <80ms, ok <180ms, slow otherwise) with the number always shown.
     const badges = [];
     if (isFavoriteProfile(p)) badges.push({ text: "★ Favorite", kind: "favorite" });
     if (p.group) badges.push({ text: "Group: " + p.group, kind: "group" });
-    const latencyText = formatLatency(p.lastLatencyMs);
-    if (latencyText) {
-      const ms = Number(p.lastLatencyMs);
-      badges.push({
-        text: "Latency " + latencyText,
-        kind: ms < 80 ? "latency-good" : ms < 180 ? "latency-ok" : "latency-slow",
-      });
-    }
-    if (Number.isFinite(Number(p.qualityScore)) && p.qualityScore !== null && p.qualityScore !== undefined)
-      badges.push({ text: "Quality " + Math.round(Number(p.qualityScore)), kind: "quality" });
     if (p.sessionOnly) badges.push({ text: "Session-only · credentials not saved", kind: "session" });
     const trustFlags = [];
     if ((p.args || []).some((a) => a === "insecure")) trustFlags.push("insecure TLS");
@@ -400,7 +392,6 @@ function renderProfiles() {
         chip.textContent = badge.text;
         badgeLine.append(chip);
       }
-      if (p.lastCheckedAt) badgeLine.title = "Latency checked " + p.lastCheckedAt;
       card.dataset.badges = badges.map((b) => b.text).join(" · ");
       card._badgeLine = badgeLine;
     }
@@ -409,7 +400,6 @@ function renderProfiles() {
     for (const [label, value] of [
       ["TRANSPORT", d.network],
       ["TLS SNI", d.sni || "Automatic"],
-      ...(formatLatency(p.lastLatencyMs) ? [["LATENCY", formatLatency(p.lastLatencyMs)]] : []),
       ...(p.group ? [["GROUP", p.group]] : []),
     ]) {
       const item = document.createElement("span");
@@ -521,15 +511,6 @@ function renderProfiles() {
       button.title = label;
       button.setAttribute("aria-label", label + " · " + p.name);
     }
-    const diagnose = document.createElement("button");
-    diagnose.className = "secondary";
-    diagnose.type = "button";
-    diagnose.innerHTML = actionIcon("network");
-    diagnose.title = "Diagnose profile";
-    diagnose.setAttribute("aria-label", "Diagnose profile · " + p.name);
-    diagnose.onclick = () => runProfileDiagnostics(p);
-    diagnose.hidden = isRunning();
-    diagnose.dataset.action = "diagnose";
     const star = document.createElement("button");
     star.className = "secondary favoriteToggle";
     star.type = "button";
@@ -540,15 +521,7 @@ function renderProfiles() {
     star.setAttribute("aria-label", star.title + " · " + p.name);
     star.setAttribute("aria-pressed", String(favorite));
     star.onclick = () => toggleFavorite(p);
-    const measure = document.createElement("button");
-    measure.className = "secondary measureLatency";
-    measure.type = "button";
-    measure.dataset.action = "measure";
-    measure.textContent = "◷";
-    measure.title = "Measure latency";
-    measure.setAttribute("aria-label", "Measure latency · " + p.name);
-    measure.onclick = () => measureProfileLatency(p, measure);
-    actions.append(run, star, measure, edit, share, diagnose, del);
+    actions.append(run, star, edit, share, del);
     card.append(title);
     if (card._badgeLine) card.append(card._badgeLine);
     card.append(meta, actions);
@@ -727,65 +700,11 @@ async function toggleFavorite(p) {
   }
   renderProfiles();
 }
-function applyLatencyResult(p, result) {
-  const source = result?.profile && typeof result.profile === "object" ? result.profile : result || {};
-  for (const key of ["lastLatencyMs", "lastCheckedAt", "qualityScore", "favorite", "group"])
-    if (source[key] !== undefined) p[key] = source[key];
-  if (p.lastLatencyMs === undefined && Number.isFinite(Number(source.latencyMs)))
-    p.lastLatencyMs = Number(source.latencyMs);
-  return p;
-}
-async function measureProfileLatency(p, button) {
-  if (button) { button.disabled = true; button.textContent = "…"; }
-  try {
-    const result = await api("profiles/latency", { id: p.id });
-    applyLatencyResult(p, result);
-    const text = formatLatency(p.lastLatencyMs);
-    showOperationMessage(
-      text ? `Latency for “${p.name}”: ${text}.` : `Latency measured for “${p.name}”.`,
-      "success",
-    );
-  } catch (e) {
-    showOperationMessage(`Could not measure latency for “${p.name}”: ${e.message}`, "error");
-  } finally {
-    if (button) button.disabled = false;
-    renderProfiles();
-  }
-}
-let measuringAll = false;
-async function measureAllLatency() {
-  if (measuringAll) return;
-  measuringAll = true;
-  const button = document.getElementById?.("measureAllLatency");
-  const targets = savedProfiles.filter((p) => !p.locked).slice(0, 20); // bounded
-  if (button) button.disabled = true;
-  let done = 0, failed = 0;
-  try {
-    for (const p of targets) { // sequential: never hammer servers in parallel
-      if (button) button.textContent = `Measuring ${done + failed + 1}/${targets.length}…`;
-      try {
-        applyLatencyResult(p, await api("profiles/latency", { id: p.id }));
-        done++;
-      } catch { failed++; }
-    }
-    showOperationMessage(
-      targets.length
-        ? `Latency measured for ${done} profile${done === 1 ? "" : "s"}${failed ? `, ${failed} failed` : ""}.`
-        : "No profiles to measure.",
-      failed && !done ? "error" : "success",
-    );
-  } finally {
-    measuringAll = false;
-    if (button) { button.disabled = false; button.textContent = "Measure all latency"; }
-    renderProfiles();
-  }
-}
 try {
   const sort = document.getElementById?.("profileSort");
   sort?.addEventListener?.("change", () => { profileSortMode = sort.value || "recent"; renderProfiles(); });
   const group = document.getElementById?.("groupFilter");
   group?.addEventListener?.("change", () => { profileGroupFilter = group.value || ""; renderProfiles(); });
-  document.getElementById?.("measureAllLatency")?.addEventListener?.("click", measureAllLatency);
   document.getElementById?.("clearProfileSearch")?.addEventListener?.("click", () => {
     $("searchProfiles").value = "";
     renderProfiles();

@@ -1,0 +1,78 @@
+name: Dependency audit
+
+# Roadmap Phase 12. Initially NON-BLOCKING (continue-on-error): the first
+# runs establish the advisory baseline without freezing unrelated PRs.
+# Tighten to blocking once the baseline is clean; see docs/RELEASE.md.
+# Action pinning: major-version pins only. Exact SHAs could not be verified
+# offline when this was written, and invented SHAs would be worse than
+# honest major pins; Dependabot (github-actions) keeps them current and a
+# follow-up should pin by SHA from a machine that can resolve them.
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'  # Mondays 06:17 UTC
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - desktop/package.json
+      - desktop/package-lock.json
+      - .github/workflows/audit.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: cargo audit + npm audit (non-blocking baseline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          cargo install cargo-audit --locked
+      - name: cargo audit
+        id: cargo-audit
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cargo audit 2>&1 | tee audit-cargo.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: npm audit (desktop / Electron shell)
+        id: npm-audit
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm audit --prefix desktop --audit-level=moderate 2>&1 | tee audit-npm.txt || true
+          npm audit --prefix desktop --json > audit-npm.json || true
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Dependency audit (non-blocking baseline)'
+            echo ''
+            echo "- cargo audit outcome: ${{ steps.cargo-audit.outcome }}"
+            echo "- npm audit outcome: ${{ steps.npm-audit.outcome }}"
+            echo ''
+            echo 'Full output is in the audit-report artifact. A failure here'
+            echo 'does not block merges yet; triage advisories, then flip'
+            echo 'continue-on-error off (docs/RELEASE.md).'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit-report
+          path: |
+            audit-cargo.txt
+            audit-npm.txt
+            audit-npm.json
+          if-no-files-found: warn
+          retention-days: 30

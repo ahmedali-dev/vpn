@@ -16,7 +16,9 @@
 #   sudo scripts/fault_lab.sh --i-understand setup
 #   sudo scripts/fault_lab.sh --i-understand scenario loss     # 10% loss
 #   sudo scripts/fault_lab.sh --i-understand scenario delay    # 300ms +-50ms
-#   sudo scripts/fault_lab.sh --i-understand scenario blackhole # 100% loss
+#   sudo scripts/fault_lab.sh --i-understand scenario high-rtt # 800ms +-100ms
+#   sudo scripts/fault_lab.sh --i-understand scenario blackhole # 100% loss (alias: black-hole)
+#   sudo scripts/fault_lab.sh --i-understand scenario upload-saturation # 256kbit/s egress + 50ms
 #   sudo scripts/fault_lab.sh --i-understand scenario clear
 #   sudo scripts/fault_lab.sh --i-understand shell            # shell in tn-client
 #   sudo scripts/fault_lab.sh --i-understand teardown
@@ -83,13 +85,23 @@ scenario() {
     delay)
       ip netns exec "$CLIENT_NS" tc qdisc replace dev veth-tn-client root netem delay 300ms 50ms distribution normal
       echo "fault_lab: 300ms +-50ms delay applied. Expect higher latency, no restart loop." ;;
-    blackhole)
+    high-rtt)
+      ip netns exec "$CLIENT_NS" tc qdisc replace dev veth-tn-client root netem delay 800ms 100ms distribution normal
+      echo "fault_lab: high-RTT (800ms +-100ms) applied. Expect slow channel opens/probes; a channel-open timeout should mark the session suspect and retry once on another pool session, not refuse the app." ;;
+    upload-saturation)
+      # Egress from the client namespace is the upload direction:
+      # cap it hard so bulk upload queues ahead of probe/keepalive
+      # traffic. Download stays fast, so the download-only health
+      # gate must not restart a tunnel that is still delivering.
+      ip netns exec "$CLIENT_NS" tc qdisc replace dev veth-tn-client root netem rate 256kbit delay 50ms
+      echo "fault_lab: upload saturation applied (256kbit/s egress + 50ms). Start a large upload, then verify downloads/probes still work and no restart loop occurs; then blackhole mid-upload and verify upload alone does NOT suppress restart." ;;
+    blackhole|black-hole)
       ip netns exec "$CLIENT_NS" tc qdisc replace dev veth-tn-client root netem loss 100%
       echo "fault_lab: blackhole applied at $(date -Is). Expect detection in ~12s of suspect probing (3 x 4s) plus keepalive windows; TUN must stay installed fail-closed during backoff (check: ip -n $CLIENT_NS route)." ;;
     clear)
       ip netns exec "$CLIENT_NS" tc qdisc del dev veth-tn-client root 2>/dev/null || true
       echo "fault_lab: impairment cleared at $(date -Is). Expect reconnect (fast budget, then ~60s slow retry) and exit-IP re-verification." ;;
-    *) die "unknown scenario '$name' (loss|delay|blackhole|clear)." ;;
+    *) die "unknown scenario '$name' (loss|delay|high-rtt|blackhole|black-hole|upload-saturation|clear)." ;;
   esac
 }
 
@@ -101,5 +113,5 @@ case "${1:-}" in
     cleanup
     iptables -t nat -D POSTROUTING -s 10.77.0.0/24 -j MASQUERADE 2>/dev/null || true
     echo "fault_lab: namespaces and lab NAT rule removed." ;;
-  *) die "usage: $0 --i-understand {setup|scenario loss|delay|blackhole|clear|shell|teardown}" ;;
+  *) die "usage: $0 --i-understand {setup|scenario loss|delay|high-rtt|blackhole|upload-saturation|clear|shell|teardown}" ;;
 esac

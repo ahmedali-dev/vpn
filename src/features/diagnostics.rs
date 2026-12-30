@@ -384,6 +384,264 @@ async fn latency_inner(c: &Config) -> Result<Latency> {
     }
 }
 
+/// Repeated-probe benchmark (Phase 2). There is no pre-existing
+/// user-facing speed test in the tree (only health probes, heartbeat
+/// throughput from byte counters, and an ignored loopback test), so
+/// this is the one implementation: RTT from repeated credential-free
+/// TCP connects to the profile endpoint, plus optional throughput
+/// through the running tunnel's SOCKS proxy against a user-supplied
+/// URL (no default endpoint is invented).
+pub const BENCHMARK_PROBES: usize = 10;
+const BENCHMARK_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const THROUGHPUT_MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024;
+const THROUGHPUT_UPLOAD_BYTES: usize = 2 * 1024 * 1024;
+const THROUGHPUT_TIME_CAP: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkStats {
+    pub attempts: usize,
+    pub successes: usize,
+    pub samples_ms: Vec<f64>,
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    /// Mean absolute difference between consecutive successful
+    /// samples, in probe order; null with fewer than 2 samples.
+    pub jitter_ms: Option<f64>,
+    pub loss_percent: f64,
+}
+
+/// Pure statistics over real samples. Percentiles are nearest-rank
+/// on the sorted samples (same convention as `logging::percentile`).
+pub fn benchmark_stats(samples_ms: &[f64], attempts: usize) -> BenchmarkStats {
+    let successes = samples_ms.len();
+    let percentile = |percent: usize| -> Option<f64> {
+        if samples_ms.is_empty() {
+            return None;
+        }
+        let mut sorted = samples_ms.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let rank = (percent * sorted.len())
+            .div_ceil(100)
+            .clamp(1, sorted.len());
+        Some(sorted[rank - 1])
+    };
+    let jitter_ms = if successes >= 2 {
+        let total: f64 = samples_ms
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .sum();
+        Some(total / (successes - 1) as f64)
+    } else {
+        None
+    };
+    BenchmarkStats {
+        attempts,
+        successes,
+        samples_ms: samples_ms.to_vec(),
+        p50_ms: percentile(50),
+        p95_ms: percentile(95),
+        jitter_ms,
+        loss_percent: if attempts > 0 {
+            (attempts - successes.min(attempts)) as f64 / attempts as f64 * 100.0
+        } else {
+            0.0
+        },
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Throughput {
+    pub download_mbps: Option<f64>,
+    pub upload_mbps: Option<f64>,
+    pub download_bytes: u64,
+    pub upload_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Benchmark {
+    #[serde(flatten)]
+    pub stats: BenchmarkStats,
+    /// Always `"tcp"`: repeated TCP connect timing, no auth, no TLS.
+    pub method: &'static str,
+    pub throughput: Option<Throughput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub throughput_error: Option<String>,
+}
+
+/// Benchmark one profile. `socks_addr` is the running tunnel's local
+/// SOCKS address when connected; `throughput_url` is the
+/// user-supplied endpoint for the optional download/upload phase.
+/// Throughput problems never fail the RTT result: they are reported
+/// in `throughput_error` / per-direction errors, honestly (including
+/// "not connected" when a URL is given without a tunnel).
+pub async fn benchmark(
+    c: &Config,
+    socks_addr: Option<std::net::SocketAddr>,
+    throughput_url: Option<&str>,
+) -> Result<Benchmark> {
+    let t = target(c)?;
+    let addresses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(5),
+        lookup_host((t.host.as_str(), t.port)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("server name could not be resolved within 5 seconds"))?
+    .context("server name could not be resolved")?
+    .collect();
+    ensure!(!addresses.is_empty(), "server name returned no addresses");
+    let mut samples = Vec::with_capacity(BENCHMARK_PROBES);
+    for _ in 0..BENCHMARK_PROBES {
+        let start = Instant::now();
+        if let Ok(Ok(_stream)) = tokio::time::timeout(
+            BENCHMARK_PROBE_TIMEOUT,
+            TcpStream::connect(addresses.as_slice()),
+        )
+        .await
+        {
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let stats = benchmark_stats(&samples, BENCHMARK_PROBES);
+    let (throughput, throughput_error) = match throughput_url {
+        None => (None, None),
+        Some(url) => match socks_addr {
+            None => (
+                None,
+                Some(
+                    "throughput not measured: tunnel is not connected (no running SOCKS proxy)"
+                        .to_string(),
+                ),
+            ),
+            Some(addr) => match throughput(addr, url).await {
+                Ok(result) => (Some(result), None),
+                Err(error) => (None, Some(error.to_string())),
+            },
+        },
+    };
+    Ok(Benchmark {
+        stats,
+        method: "tcp",
+        throughput,
+        throughput_error,
+    })
+}
+
+fn validate_throughput_url(raw: &str) -> Result<url::Url> {
+    let url = url::Url::parse(raw).context("throughput URL is invalid")?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "throughput URL must be http or https"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "throughput URL must not contain credentials"
+    );
+    ensure!(url.host_str().is_some(), "throughput URL has no host");
+    Ok(url)
+}
+
+async fn throughput(socks_addr: std::net::SocketAddr, raw_url: &str) -> Result<Throughput> {
+    let url = validate_throughput_url(raw_url)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!("socks5h://{socks_addr}"))?)
+        .timeout(THROUGHPUT_TIME_CAP)
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()?;
+    // Download: GET, streamed, size- and time-capped.
+    let (download_bytes, download_mbps, download_error) = {
+        let started = Instant::now();
+        let work = async {
+            let mut response = client.get(url.clone()).send().await?;
+            ensure!(
+                response.status().is_success(),
+                "download endpoint returned HTTP {}",
+                response.status().as_u16()
+            );
+            let mut bytes: u64 = 0;
+            while bytes < THROUGHPUT_MAX_DOWNLOAD_BYTES {
+                match response.chunk().await? {
+                    Some(chunk) => bytes += chunk.len() as u64,
+                    None => break,
+                }
+            }
+            anyhow::Ok(bytes)
+        };
+        match tokio::time::timeout(THROUGHPUT_TIME_CAP, work).await {
+            Ok(Ok(bytes)) if bytes > 0 => (
+                bytes,
+                Some(bytes as f64 * 8.0 / started.elapsed().as_secs_f64().max(0.001) / 1e6),
+                None,
+            ),
+            Ok(Ok(_)) => (0, None, Some("download endpoint returned no data".into())),
+            Ok(Err(error)) => (0, None, Some(safe_throughput_error(&error))),
+            Err(_) => (0, None, Some("download timed out".into())),
+        }
+    };
+    // Upload: POST of a fixed zero payload to the same user URL.
+    // Many endpoints reject POST; that is reported, not hidden.
+    let (upload_bytes, upload_mbps, upload_error) = {
+        let started = Instant::now();
+        let work = async {
+            let response = client
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(vec![0u8; THROUGHPUT_UPLOAD_BYTES])
+                .send()
+                .await?;
+            ensure!(
+                response.status().is_success(),
+                "upload endpoint returned HTTP {}",
+                response.status().as_u16()
+            );
+            anyhow::Ok(())
+        };
+        match tokio::time::timeout(THROUGHPUT_TIME_CAP, work).await {
+            Ok(Ok(())) => (
+                THROUGHPUT_UPLOAD_BYTES as u64,
+                Some(
+                    THROUGHPUT_UPLOAD_BYTES as f64 * 8.0
+                        / started.elapsed().as_secs_f64().max(0.001)
+                        / 1e6,
+                ),
+                None,
+            ),
+            Ok(Err(error)) => (0, None, Some(safe_throughput_error(&error))),
+            Err(_) => (0, None, Some("upload timed out".into())),
+        }
+    };
+    Ok(Throughput {
+        download_mbps,
+        upload_mbps,
+        download_bytes,
+        upload_bytes,
+        download_error,
+        upload_error,
+    })
+}
+
+/// Errors without the URL (query strings may carry secrets).
+fn safe_throughput_error(error: &anyhow::Error) -> String {
+    if let Some(reqwest_error) = error.downcast_ref::<reqwest::Error>() {
+        if reqwest_error.is_timeout() {
+            return "request timed out".into();
+        }
+        if reqwest_error.is_connect() {
+            return "could not connect through the tunnel SOCKS proxy".into();
+        }
+        return "throughput request failed".into();
+    }
+    crate::logging::Redactor::default().clean(&error.to_string())
+}
+
 /// Only allowlisted results are exported; no arguments, paths, names or credentials.
 pub async fn run(c: &Config) -> Value {
     let mut checks = preflight(c).await;
@@ -511,6 +769,53 @@ mod tests {
         assert!(!report.to_string().contains("private-password"));
     }
 
+    #[test]
+    fn benchmark_stats_percentiles_jitter_and_loss() {
+        let stats = benchmark_stats(&[10.0, 20.0, 30.0, 40.0], 10);
+        assert_eq!(stats.attempts, 10);
+        assert_eq!(stats.successes, 4);
+        assert_eq!(stats.p50_ms, Some(20.0));
+        assert_eq!(stats.p95_ms, Some(40.0));
+        assert_eq!(stats.jitter_ms, Some(10.0));
+        assert_eq!(stats.loss_percent, 60.0);
+        // Jitter follows probe order, not sorted order.
+        let stats = benchmark_stats(&[100.0, 0.0, 100.0], 3);
+        assert_eq!(stats.jitter_ms, Some(100.0));
+        assert_eq!(stats.p50_ms, Some(100.0));
+        let empty = benchmark_stats(&[], 10);
+        assert_eq!(empty.p50_ms, None);
+        assert_eq!(empty.jitter_ms, None);
+        assert_eq!(empty.loss_percent, 100.0);
+        assert!(validate_throughput_url("https://example.com/file").is_ok());
+        assert!(validate_throughput_url("ftp://example.com/file").is_err());
+        assert!(validate_throughput_url("https://user:pass@example.com/").is_err());
+    }
+    #[tokio::test]
+    async fn benchmark_loopback_rtt_and_honest_throughput_error() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let c = Config::parse(
+            &["-H", "127.0.0.1", "-P", &port, "-u", "u", "-p", "p"].map(String::from),
+        )
+        .unwrap();
+        let result = benchmark(&c, None, Some("https://example.com/file"))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(result.stats.attempts, BENCHMARK_PROBES);
+        assert_eq!(result.stats.successes, BENCHMARK_PROBES);
+        assert_eq!(result.stats.loss_percent, 0.0);
+        assert!(result.stats.p50_ms.is_some());
+        assert!(result.throughput.is_none());
+        assert!(result.throughput_error.unwrap().contains("not connected"));
+    }
     #[tokio::test]
     async fn reality_preflight_runs_dns_tcp_and_honestly_skips_identity() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

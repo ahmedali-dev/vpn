@@ -53,12 +53,10 @@ impl Control {
         })
     }
     pub fn set_log_dir(&self, dir: PathBuf) {
-        *self.log_dir.lock().unwrap() = Some(dir);
+        *crate::runtime::lock_poison_tolerant(&self.log_dir) = Some(dir);
     }
     pub(super) fn log_dir(&self) -> Result<PathBuf> {
-        self.log_dir
-            .lock()
-            .unwrap()
+        crate::runtime::lock_poison_tolerant(&self.log_dir)
             .clone()
             .context("log directory unavailable")
     }
@@ -112,7 +110,7 @@ impl Control {
         Ok(self.local_status().await)
     }
     pub(super) async fn local_status(&self) -> Value {
-        if let Some(value) = self.helper_failure.lock().unwrap().clone() {
+        if let Some(value) = crate::runtime::lock_poison_tolerant(&self.helper_failure).clone() {
             return value;
         }
         let session = self.session.lock().await;
@@ -129,7 +127,9 @@ impl Control {
         if attached.as_ref().is_none_or(|h| h.url != *url) {
             return;
         }
-        let helper = attached.take().unwrap();
+        let Some(helper) = attached.take() else {
+            return;
+        };
         let reason = "Administrator helper disconnected. Previous VPN cleanup is unverified; reconnect to authorize a fresh helper.";
         helper.mirror.event("ERROR", "HELPER", reason);
         let mut snapshot = helper.mirror.snapshot();
@@ -139,7 +139,7 @@ impl Control {
         snapshot["recovery"] = json!({"tunCleanupVerified":false,"lastFailure":{"category":"helper","reason":reason,"terminal":true}});
         snapshot["helperAvailable"] = json!(false);
         snapshot["version"] = json!(env!("CARGO_PKG_VERSION"));
-        *self.helper_failure.lock().unwrap() = Some(snapshot);
+        *crate::runtime::lock_poison_tolerant(&self.helper_failure) = Some(snapshot);
         // Revoke renewal. The helper's bounded lease remains the cleanup backstop.
         helper.cancel.cancel();
     }
@@ -184,7 +184,7 @@ impl Control {
             close_helper(helper).await;
         }
         let report = Reporter::persistent_in(&self.log_dir()?, &c);
-        *self.helper_failure.lock().unwrap() = None;
+        *crate::runtime::lock_poison_tolerant(&self.helper_failure) = None;
         *session = Some(Session::start_with_report(c, report));
         Ok(())
     }
@@ -218,7 +218,7 @@ impl Control {
                 }}
             }
         });
-        *self.helper_failure.lock().unwrap() = None;
+        *crate::runtime::lock_poison_tolerant(&self.helper_failure) = None;
         let previous = self.helper.lock().await.replace(Helper {
             url,
             cancel,

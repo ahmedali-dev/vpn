@@ -27,9 +27,11 @@ async fn handshake(
     ciphers: &'static [cipher::Name],
     macs: &'static [mac::Name],
 ) -> Result<(), russh::Error> {
-    let mut preferred = russh::Preferred::default();
-    preferred.cipher = Cow::Borrowed(ciphers);
-    preferred.mac = Cow::Borrowed(macs);
+    let preferred = russh::Preferred {
+        cipher: Cow::Borrowed(ciphers),
+        mac: Cow::Borrowed(macs),
+        ..Default::default()
+    };
     let key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
     let config = Arc::new(server::Config {
         keys: vec![key],
@@ -142,6 +144,7 @@ mod keyboard_interactive {
             tofu: true,
             first: Arc::new(Mutex::new(None)),
             report: None,
+            host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let cfg = client::Config {
             preferred: tunnelnest::transport::ssh_preferred(),
@@ -212,6 +215,7 @@ mod host_key_trust {
             tofu,
             first: Arc::new(Mutex::new(None)),
             report: Some(Reporter::default()),
+            host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let cfg = client::Config {
             preferred: tunnelnest::transport::ssh_preferred(),

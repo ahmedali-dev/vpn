@@ -94,8 +94,8 @@ class CorePinTests(unittest.TestCase):
 
     def test_repo_pins_have_v71_versions(self):
         pins = self.fetcher.load_pins()
-        self.assertEqual(pins['cores']['SagerNet/sing-box']['version'], 'v1.14.9')
-        self.assertEqual(pins['cores']['XTLS/Xray-core']['version'], 'v26.11.9')
+        self.assertEqual(pins['cores']['SagerNet/sing-box']['version'], 'v1.14.11')
+        self.assertEqual(pins['cores']['XTLS/Xray-core']['version'], 'v26.12.22')
 
 
 class VersionChannelTests(unittest.TestCase):

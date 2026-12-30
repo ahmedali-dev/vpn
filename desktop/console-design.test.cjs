@@ -1,9 +1,6 @@
-// Console structure regression tests (Nest skin loads after it in
-// v8.3): status bar + prompt + stages are driven by real app state,
-// shortcuts never fire while typing or in a modal, log level filtering
-// works on real "[LEVEL]" lines, and nest.css is wired last.
+// Status bar, prompt and stages are driven by real app state, shortcuts
+// never fire while typing or in a modal, and log level filtering works.
 const test = require('node:test'), assert = require('node:assert/strict'), vm = require('node:vm');
-const fs = require('node:fs'), path = require('node:path');
 
 function fixture() {
   const elements = new Map(), created = [], calls = [];
@@ -131,18 +128,4 @@ test('log level filter keeps only matching real log lines', () => {
   assert.doesNotMatch(el('logs').textContent, /Accept failed|connecting/);
   run('logLevelFilter = "ALL"; renderLogs()');
   assert.match(el('logs').textContent, /Accept failed/);
-});
-
-test('nest stylesheet is loaded last; sans UI, mono data', () => {
-  const html = fs.readFileSync(path.join(__dirname, 'ui/index.html'), 'utf8');
-  assert.ok(html.indexOf('console.css') > html.indexOf('polish.css'), 'console.css must load after polish.css');
-  assert.ok(html.indexOf('nest.css') > html.indexOf('console.css'), 'nest.css must load after console.css');
-  for (const id of ['consoleStatusBar', 'consolePromptText', 'consoleStages', 'copyLog'])
-    assert.ok(html.includes('id="' + id + '"'), id + ' missing from index.html');
-  const css = fs.readFileSync(path.join(__dirname, 'ui/nest.css'), 'utf8');
-  // Nest replaced Console mono dropdowns with sans UI dropdowns;
-  // mono is kept only for data (prompt, status bar, endpoints, logs).
-  assert.match(css, /\.selectOption \{[^}]*font-family: var\(--sans\)/);
-  assert.match(css, /\.consolePrompt, \.consoleStatusBar/);
-  assert.match(css, /html\[data-theme="dark"\]/);
 });

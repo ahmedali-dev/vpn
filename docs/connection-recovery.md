@@ -28,11 +28,11 @@ These value options are accepted in CLI arguments and shared profiles, and prese
 - `-ssh-handshake-timeout 30`: SSH key exchange and authentication seconds, range 5–300 per exchange.
 - `-ssh-channel-timeout 30`: forwarding-channel open seconds, range 1–300.
 - `-ssh-keepalive-interval 15`: seconds, range 0–300; zero disables keepalives.
-- `-ssh-keepalive-max 3`: missed keepalive limit, range 1–10.
+- `-ssh-keepalive-max 5`: missed keepalive limit, range 1–10.
 - `-ssh-inactivity-timeout 90`: seconds, range 0–3600; zero disables it. Nonzero values must exceed the configured keepalive window.
 - `-tun-mtu 1500`: range 1280–9000. Try 1400 or 1280 only when testing demonstrates a path-MTU problem.
 - `-startup-timeout 30`: core/TUN readiness seconds, range 5–180. This is separate from the transport and core schema-validation deadlines.
-- `-ssh-pool-size 2`: authenticated SSH sessions in the pool, range 1–4; channels are assigned round-robin with failover.
+- `-ssh-pool-size 2`: authenticated SSH sessions in the pool, range 1–4; channels go to the least-loaded live session with failover. The pool fills lazily: the first session carries traffic while the rest open in the background.
 - `-tun-dns-server 1.1.1.1`: DNS server IP reached over TCP through the tunnel in full-device mode (also pinned in generated Xray DNS).
 - `-xray-log-level info`: one of `none`, `error`, `warning`, `info`, `debug`.
 
@@ -59,3 +59,88 @@ Rebuild the app to use these changes. For the supplied VMess/WebSocket session, 
 HTTPS reachability probes run concurrently, succeed as soon as either endpoint returns a successful status, and abort the remaining probe. Each endpoint has a configurable `-health-timeout` (20 seconds by default, range 5–120). The editor exposes this as **Connection check timeout (seconds)**. IPv4 exit checks use the same selected per-request timeout. Successful reachability or matching exits are still required; these changes do not bypass certificate checks or declare a failed proxy connected.
 
 Failure messages include the endpoint, HTTP status or timeout classification, and the underlying request/SOCKS/TLS error chain. Core `[Warning]` messages remain warnings even when their package path contains `common/errors`. A timeout after successful DNS and local SOCKS startup can still require investigation of the upstream TLS/WebSocket path or server; increasing the deadline cannot repair a persistently unavailable server.
+
+## Connection improvements (5.3.0)
+
+Recovery and speed changes from the three-phase improvement plan.
+Everything new is opt-in or behaviour-preserving unless noted.
+
+- **Download-aware health gate.** A failed probe does not restart
+  the tunnel while real download traffic is flowing (upload alone
+  never counts as proof of life). Restart requires failed probes
+  *and* stalled traffic, so idle blackhole detection is unchanged.
+  Xray mode has no live byte counters yet (the generated config
+  exposes a loopback StatsService, but the gRPC client is still
+  pending), so its gate keeps the previous behaviour and the log
+  says counters are unavailable rather than inventing numbers.
+- **Backup endpoints** (`-backup-endpoints host[:port],...`, max
+  8): rotation happens only on transport/connect failure — never
+  on authentication, host-key, TLS-trust or configuration failure.
+  A backup presenting a different SSH host key is refused. All
+  endpoints are resolved and route-excluded up front, so rotation
+  while the TUN is held fail-closed needs no re-resolution.
+- **Exit IP unverified.** If the exit-IP lookup fails on both
+  providers but HTTPS-through-tunnel, DNS and owned-route checks
+  pass, the connection proceeds in a clearly logged unverified
+  state (`exitIpVerified=false`, degraded health) instead of
+  failing. A *mismatched* exit IP still always fails.
+  `-require-exit-ip` restores the strict behaviour.
+- **Early SOCKS reply** (`-socks-early-reply`, off by default):
+  answers CONNECT before the SSH channel opens, saving a round
+  trip; channel failure then surfaces as a reset instead of a
+  SOCKS error code.
+- **Logging.** Log records go through a bounded queue to a
+  dedicated writer thread (redaction and file I/O off the
+  forwarding path); overflow drops are counted in status and the
+  60-second heartbeat, never blocking producers. Lines carry
+  `session=`, `attempt=` and `conn=` correlation ids. Per-target
+  forwarding failures are sampled WARN lines with a periodic
+  top-failing-destinations summary; ERROR is reserved for tunnel
+  faults and carries a stable code (`E-SSH-AUTH`, `E-TLS-TRUST`,
+  `E-HOSTKEY`, `E-TRANSPORT`, `E-DNS`, `E-TUN`, `E-CORE`,
+  `E-CONFIG`) plus remediation. `-log-level error|warn|info|debug`
+  filters the session log; `-log-format ndjson` writes the log
+  *file* as one JSON object per line (the in-app log stays text).
+  The heartbeat (connected only, every 60s) reports measured
+  probe RTT p50/p95, channels per pool session, real throughput
+  rates, refused count, pool health and log drops — or states
+  that counters are unavailable.
+- **Xray options** (generated configs only, off by default;
+  rejected with a custom core config): `-xray-mux` +
+  `-xray-mux-concurrency`, sockopt `-xray-tcp-fast-open`,
+  `-xray-tcp-keepalive-interval`, and on Linux only
+  `-xray-tcp-mptcp` / `-xray-tcp-congestion bbr|cubic|reno|htcp|vegas`
+  (stored and shared on other platforms, emitted only on Linux),
+  plus TLS fragment (`-xray-fragment-packets/-length/-interval`)
+  and noise (`-xray-noise rand:50-100:10-20`) via a freedom
+  dialer. Fragment/noise are anti-DPI shaping, research-grade
+  with no evasion promise; TLS verification is unchanged.
+- **SSH-over-TLS shaping** (off by default, research-grade):
+  `-ssh-alpn h2,http/1.1` offers ALPN (the server must support
+  it or the handshake fails) and `-tls-record-fragment` splits
+  the first TLS flight into small TCP writes. Verification is
+  identical with or without them.
+- **UDP in SSH mode** is rejected, never leaked: SOCKS UDP
+  ASSOCIATE gets reply code 7 and TUN UDP is refused, so
+  UDP-only applications do not work in SSH mode and QUIC falls
+  back to TCP where supported. Use Xray mode for UDP. A
+  UDP-over-TCP relay for SSH mode was evaluated and deferred:
+  it needs a cooperating server-side relay protocol, which
+  stock SSH servers do not provide; inventing a client-only
+  encapsulation would not interoperate.
+- **MTU suggestion.** Repeated large transfers that stall
+  suggest stepping `tun-mtu` down (1500 → 1400 → 1280) in the
+  log and status. The MTU is never changed silently;
+  `-mtu-auto-apply` (off by default) applies the suggestion
+  from the next reconnect. Active path-MTU probing is not
+  portable/safe from inside a fail-closed TUN, so the
+  suggestion is stall-based inference, not a measurement.
+- **DNS bootstrap** (`-dns-bootstrap-doh`, off by default): if
+  system resolution of the endpoint fails before connecting, a
+  DNS-over-HTTPS query (`-dns-bootstrap-url`, default Cloudflare)
+  is tried next, then persisted last-known-good addresses.
+  Privacy tradeoff: the DoH query goes direct pre-tunnel and
+  reveals the endpoint hostname to the resolver. It is only a
+  fallback for endpoint resolution; in-tunnel DNS policy is
+  unchanged and TLS/host-key verification still gates whatever
+  answers.

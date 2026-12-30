@@ -251,7 +251,7 @@ function newProfile(mode = "xray") {
   $("tunMTU").value = "1500";
   $("sshPoolSize").value = "2";
   $("tunDnsServer").value = "1.1.1.1";
-  if ($("tunDnsServer2")) $("tunDnsServer2").value = "";
+  if ($("tunDnsServer2")) $("tunDnsServer2").value = "9.9.9.9";
   if ($("blockDoh")) $("blockDoh").checked = false;
   if ($("preTunKillSwitch")) $("preTunKillSwitch").checked = false;
   if ($("healthProbeBudget")) $("healthProbeBudget").value = "5";
@@ -330,6 +330,15 @@ function validateEditorValues(values) {
         !String(values.password || "") &&
         !String(values.sshKeyFile || "").trim())
       errors.password = "Enter a password or an SSH key file.";
+    if ([values.sshKeepaliveInterval, values.sshKeepaliveMax,
+         values.sshInactivityTimeout].some((v) => String(v ?? "").trim())) {
+      const keepaliveError = TunnelNestProfileOptions.validateKeepalive({
+        interval: values.sshKeepaliveInterval,
+        max: values.sshKeepaliveMax,
+        inactivity: values.sshInactivityTimeout,
+      });
+      if (keepaliveError) errors.sshInactivityTimeout = keepaliveError;
+    }
   } else {
     const link = String(values.link || "").trim();
     if (!link) errors.link = "Paste a vmess://, vless://, trojan:// or ss:// link.";
@@ -366,7 +375,7 @@ function fieldErrorElement(id) {
 }
 function clearEditorValidation() {
   for (const id of ["profileName", "host", "sshPort", "username", "password", "link", "vmessAddress",
-                    "vmessPort", "vmessUUID", "socks", "pac"]) {
+                    "vmessPort", "vmessUUID", "socks", "pac", "sshInactivityTimeout"]) {
     const input = document.getElementById?.(id);
     input?.removeAttribute?.("aria-invalid");
     const el = document.getElementById?.("error-" + id);
@@ -380,6 +389,9 @@ function validateEditor() {
     host: $("host").value, sshPort: $("sshPort").value,
     username: $("username")?.value, password: $("password")?.value,
     sshKeyFile: $("sshKeyFile")?.value,
+    sshKeepaliveInterval: $("sshKeepaliveInterval")?.value,
+    sshKeepaliveMax: $("sshKeepaliveMax")?.value,
+    sshInactivityTimeout: $("sshInactivityTimeout")?.value,
     link: $("link").value,
     vmessVisible: !$("vmessFields").hidden,
     vmessAddress: $("vmessAddress").value, vmessPort: $("vmessPort").value,

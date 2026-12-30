@@ -91,19 +91,37 @@ impl server::Handler for Echo {
     ) -> Result<(), Self::Error> {
         reply.accept().await;
         tokio::spawn(async move {
-            let mut stream = channel.into_stream();
-            let mut b = [0; 4096];
-            loop {
-                match stream.read(&mut b).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if stream.write_all(&b[..n]).await.is_err() {
-                            break;
+            // Concurrent echo with a real buffer: the previous
+            // alternating 4 KiB read/write loop could stall bulk
+            // transfers (one direction waits on the other while SSH
+            // channel windows fill), which made the loopback
+            // benchmark flake at the forwarding half-close timeout.
+            let stream = channel.into_stream();
+            let (mut read_half, mut write_half) = tokio::io::split(stream);
+            // Decouple read and write with a bounded queue so a slow
+            // write side cannot stop the read side draining the SSH
+            // channel (and vice versa).
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let reader = tokio::spawn(async move {
+                let mut b = vec![0u8; 64 * 1024];
+                loop {
+                    match read_half.read(&mut b).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if tx.send(b[..n].to_vec()).await.is_err() {
+                                break;
+                            }
                         }
                     }
                 }
+            });
+            while let Some(chunk) = rx.recv().await {
+                if write_half.write_all(&chunk).await.is_err() {
+                    break;
+                }
             }
-            let _ = stream.shutdown().await;
+            reader.abort();
+            let _ = write_half.shutdown().await;
         });
         Ok(())
     }

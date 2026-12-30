@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
-"""CSS !important budget gate (roadmap Phase 0).
+"""CSS !important budget gate.
 
-The Console design layers (console.css / polish.css / orbit.css) override
-style.css with !important. That count may only shrink: this check fails CI
-when it grows past the measured v7.3 baseline, so new overrides must win by
-specificity/order instead. Lower BASELINE in the same PR that removes some.
+The only allowed use is `[hidden] { display: none }` in base.css, so the
+hidden attribute always wins. Win by specificity or file order instead.
 """
 import argparse
 import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-# Measured 2026-12-15: v8.2 total was 237, v8.3 Nest fell to 199.
-# v8.4 Stitch removed the console/orbit flags its layer supersedes
-# (app frame, header, panels, icon buttons), so the total fell to
-# 160 (console.css 51, nest.css 18, orbit.css 66, polish.css 15,
-# stitch.css 0, style.css 9); the budget equals the count, then shrinks.
-BASELINE = 159
+BASELINE = 1
 
 
 def count_important(root=ROOT):

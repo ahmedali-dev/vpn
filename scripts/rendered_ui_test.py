@@ -3,7 +3,7 @@
 
 Serves desktop/ui locally with a stub control API and drives headless
 Chromium via Playwright: no console/page errors, no horizontal overflow at
-1280px and 390px, the add-profile dropdown opens, the profile delete flow
+1280px and 390px, the Add connection dialog opens, the profile delete flow
 reaches its confirmation dialog (and cancels), and basic vendor-free a11y
 checks (accessible names on visible buttons, image alt, focus visibility,
 theme-token contrast). axe-core is intentionally not fetched from a CDN
@@ -157,18 +157,16 @@ def run_checks(page, url, screenshot_dir=None):
     page.goto(url, wait_until='networkidle')
     page.wait_for_timeout(500)
 
-    # Dropdown: add/import profile menu opens and reports expanded state.
+    # Add button opens the single "Add connection" dialog.
     trigger = page.locator('#newProfileNav')
     if trigger.count():
         trigger.click()
         page.wait_for_timeout(300)
-        if page.locator('#profileActionsMenu').is_hidden():
-            failures.append('profile actions dropdown did not open')
-        if trigger.get_attribute('aria-expanded') != 'true':
-            failures.append('dropdown trigger aria-expanded is not true when open')
+        if page.locator('#importDialog').is_hidden():
+            failures.append('add connection dialog did not open')
         page.keyboard.press('Escape')
     else:
-        failures.append('#newProfileNav dropdown trigger not found')
+        failures.append('#newProfileNav trigger not found')
 
     # Delete flow: stub profile card -> Delete -> confirmation dialog -> cancel.
     delete = page.get_by_role('button', name='Delete').first

@@ -271,7 +271,9 @@ mod tun;
 mod xray;
 pub use process::CoreProcess;
 pub use tun::{DOH_BLOCK_DOMAINS, DOH_BLOCK_IPS, tun_config};
-pub use xray::xray_config;
+pub use xray::{
+    CoreStatsSource, StatsDeltaTracker, UnavailableStatsSource, xray_config, xray_config_with_stats,
+};
 
 #[cfg(test)]
 mod tests {

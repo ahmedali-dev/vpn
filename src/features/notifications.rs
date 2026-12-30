@@ -51,21 +51,15 @@ pub enum Event {
 impl Event {
     pub fn content(self) -> (&'static str, &'static str) {
         match self {
-            Self::Connected => (
-                "TunnelNest connected",
-                "The tunnel passed its connectivity checks.",
-            ),
-            Self::Restored => (
-                "TunnelNest reconnected",
-                "The connection recovered and passed its connectivity checks.",
-            ),
+            Self::Connected => ("TunnelNest connected", "The tunnel is up."),
+            Self::Restored => ("TunnelNest reconnected", "The connection recovered."),
             Self::Reconnecting => (
                 "TunnelNest is reconnecting",
                 "Connection interrupted. Automatic recovery is in progress.",
             ),
             Self::Unstable => (
                 "TunnelNest connection needs attention",
-                "Connectivity checks are failing. Open the app for details.",
+                "The connection needs attention. Open the app for details.",
             ),
             Self::Failed => (
                 "TunnelNest connection failed",
@@ -270,13 +264,13 @@ impl Center {
         }
     }
     pub fn preferences(&self) -> Preferences {
-        *self.prefs.lock().unwrap()
+        *crate::runtime::lock_poison_tolerant(&self.prefs)
     }
     pub fn snapshot(&self) -> Value {
-        json!({"preferences":self.preferences(),"issue":self.issue.lock().unwrap().clone()})
+        json!({"preferences":self.preferences(),"issue":crate::runtime::lock_poison_tolerant(&self.issue).clone()})
     }
     pub fn save(&self, preferences: Preferences) -> Result<()> {
-        let mut current = self.prefs.lock().unwrap();
+        let mut current = crate::runtime::lock_poison_tolerant(&self.prefs);
         let parent = self
             .path
             .parent()
@@ -292,11 +286,11 @@ impl Center {
         file.as_file().sync_all()?;
         file.persist(&self.path).map_err(|e| e.error)?;
         *current = preferences;
-        *self.issue.lock().unwrap() = None;
+        *crate::runtime::lock_poison_tolerant(&self.issue) = None;
         Ok(())
     }
     pub fn delivery_failed(&self) {
-        *self.issue.lock().unwrap()=Some("The desktop notification service could not accept the notification. Check system notification settings and the Linux notification daemon.".into());
+        *crate::runtime::lock_poison_tolerant(&self.issue)=Some("The desktop notification service could not accept the notification. Check system notification settings and the Linux notification daemon.".into());
     }
     pub fn stopping(&self) -> bool {
         !self.intentional_stop.swap(true, Ordering::SeqCst)

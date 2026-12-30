@@ -63,6 +63,11 @@ pub fn bundle(status: &Value, profiles: &[Profile]) -> Value {
         "recovery": status["recovery"],
         "transportErrors": status["transportErrors"],
     });
+    let dns_cache = if status["dnsCache"].is_null() {
+        Value::Null
+    } else {
+        status["dnsCache"].clone()
+    };
     let quality = if status["quality"].is_null() {
         Value::Null
     } else {
@@ -87,6 +92,7 @@ pub fn bundle(status: &Value, profiles: &[Profile]) -> Value {
         "administrator": is_admin(),
         "session": session,
         "quality": quality,
+        "dnsCache": dns_cache,
         "coreManifest": core_manifest(),
         "profiles": profile_summary,
         "logTail": tail,

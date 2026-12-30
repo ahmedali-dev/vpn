@@ -15,7 +15,13 @@ fn main() {
         }
         return;
     }
-    let runtime = tokio::runtime::Runtime::new().expect("create async runtime");
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Error: could not create async runtime: {error}");
+            std::process::exit(1);
+        }
+    };
     runtime.block_on(async {
         if let Err(e) = entry().await {
             eprintln!("Error: {e:#}");
@@ -91,8 +97,15 @@ async fn entry() -> Result<()> {
 async fn wait_signal() {
     #[cfg(unix)]
     {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(term) => term,
+                Err(_) => {
+                    // No SIGTERM handler available; Ctrl-C still works.
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
         tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
     }
     #[cfg(not(unix))]

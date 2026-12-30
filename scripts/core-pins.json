@@ -1,25 +1,25 @@
 {
   "schema": 1,
-  "notes": "Pinned upstream core releases (roadmap Phase 12). Versions are the v7.1-verified cores; per-asset sha256 digests were populated 2026-12-15 by `python3 scripts/fetch-cores.py --update-pins` from the pinned GitHub releases' asset metadata. fetch-cores verifies every download against GitHub metadata and the pinned digest, failing closed on mismatch; CI sets TUNNEL_REQUIRE_CORE_PINS=1 so a missing digest also fails. To bump a core: change the version, run --update-pins, review the diff, and run platform acceptance. Do not hand-edit digests.",
+  "notes": "Pinned upstream core releases. Xray v26.12.22 + sing-box v1.14.11 pinned 2026-12-28; Xray generated config migrated to flat outbound settings (vnext/servers removed upstream) and settings.multiplex. Per-asset sha256 digests populated by `python3 scripts/fetch-cores.py --update-pins` from pinned GitHub release metadata and verified by downloading linux-x64 assets. fetch-cores verifies every download against GitHub metadata and pinned digest, failing closed; CI sets TUNNEL_REQUIRE_CORE_PINS=1. To bump: change version, run --update-pins, review diff, run platform acceptance. Do not hand-edit digests.",
   "cores": {
     "XTLS/Xray-core": {
-      "version": "v26.11.9",
+      "version": "v26.12.22",
       "assets": {
-        "Xray-linux-64.zip": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
-        "Xray-linux-arm64-v8a.zip": "64ed6858982a7f5eb85d88b811089063bd4f17561f4c8f44e0f1dc8e6f6430be",
-        "Xray-macos-64.zip": "488963e676e06f5e48547f9dd38116aaca8de4234959b4272ae8f284e658dfd0",
-        "Xray-macos-arm64-v8a.zip": "233f0c66681cd0726f81a6b2b6ed6a5710869e312047b522e46ed53035bebd26",
-        "Xray-windows-64.zip": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
+        "Xray-linux-64.zip": "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e",
+        "Xray-linux-arm64-v8a.zip": "8285bb6947cd549abdee391ec022860bdf1230a410b4fc57bd2ecbedbe9c4bd6",
+        "Xray-macos-64.zip": "feb840618e02b5df981a920f19b00222c5ff939dfde8e56ac2f7b2cf5a91e6da",
+        "Xray-macos-arm64-v8a.zip": "c3557df4142391c5d10e9f05ef35bd7ed5ea0bb6e6d847eeb03ec350db2f130d",
+        "Xray-windows-64.zip": "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
       }
     },
     "SagerNet/sing-box": {
-      "version": "v1.14.9",
+      "version": "v1.14.11",
       "assets": {
-        "sing-box-1.14.9-darwin-amd64.tar.gz": "fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6",
-        "sing-box-1.14.9-darwin-arm64.tar.gz": "eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5",
-        "sing-box-1.14.9-linux-amd64.tar.gz": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
-        "sing-box-1.14.9-linux-arm64.tar.gz": "4b5430e10694163a03abe0781213a4e1d9120394c21b65edcd6337d1b3a0d505",
-        "sing-box-1.14.9-windows-amd64.zip": "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1"
+        "sing-box-1.14.11-darwin-amd64.tar.gz": "b279108c39f7ad7c5c949e41abf451277df2ef6b09c5561739d2df63eb53607b",
+        "sing-box-1.14.11-darwin-arm64.tar.gz": "d0a70b99f597a6c8fdda1e74f3d378f534dea04c2ca43517f25717545b33f01a",
+        "sing-box-1.14.11-linux-amd64.tar.gz": "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec",
+        "sing-box-1.14.11-linux-arm64.tar.gz": "ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182",
+        "sing-box-1.14.11-windows-amd64.zip": "8cccfc8e6c8f1fe5c52095f62140b86c0b507a94b94010db4281b7dec7c27405"
       }
     }
   }

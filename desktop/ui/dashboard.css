@@ -1,0 +1,249 @@
+/* dashboard.css: status panel, DNS cache and the profile library. */
+
+.dashboard { display: grid; grid-template-columns: minmax(0, 1fr); align-items: start; gap: var(--gap); }
+.connectionSummary, .networkPanel, .profileLibrary { min-width: 0; border-radius: var(--tn-radius-card); }
+
+@media (min-width: 1100px) {
+  .dashboard { grid-template-columns: minmax(340px, 400px) minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .connectionSummary { grid-area: 1 / 1; }
+  .networkPanel { grid-area: 2 / 1; }
+  .profileLibrary { grid-area: 1 / 2 / 3 / 3; }
+}
+
+/* status panel: its fill shows the connection state */
+.connectionSummary {
+  --fill: var(--panel);
+  --signal: var(--panel-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  padding: 24px;
+  background: var(--fill);
+  color: var(--panel-ink);
+  transition: background-color 0.35s;
+}
+body[data-connection-state="connected"] .connectionSummary {
+  --fill: color-mix(in srgb, var(--accent) 82%, #05131f);
+  --signal: #fff;
+}
+body[data-connection-state="connecting"] .connectionSummary,
+body[data-connection-state="reconnecting"] .connectionSummary,
+body[data-connection-state="stopping"] .connectionSummary { --signal: #f2b453; }
+.connectionSummary small, .connectionSummary .muted { color: inherit; opacity: 0.78; }
+
+.panelHeading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.connectionSummary .panelHeading h2 { font-size: 0.93em; font-weight: 500; opacity: 0.8; }
+.stateTag {
+  padding: 2px 10px;
+  border: 1px solid currentColor;
+  border-radius: 99px;
+  color: var(--signal);
+  font-size: 0.78em;
+  font-weight: 700;
+}
+
+/* route: this device, the tunnel, the server */
+.route { display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 4px; margin-block: 4px; }
+.routeEnd { display: grid; justify-items: center; gap: 6px; font-size: 0.8em; opacity: 0.9; }
+.routeNode { display: grid; place-items: center; width: 48px; height: 48px; border: 1px solid #ffffff38; border-radius: 50%; background: #ffffff12; }
+.routeNode .uiIcon { width: 22px; height: 22px; }
+body[data-connection-state="connected"] .routeNode { border-color: #fff; background: #ffffff26; }
+.routePipe { position: relative; height: 10px; margin-top: 19px; border-radius: 99px; background: #ffffff1f; }
+.routePipe::after {
+  content: "";
+  position: absolute;
+  inset: 3px 4px;
+  border-radius: 99px;
+  background: repeating-linear-gradient(90deg, var(--signal) 0 8px, transparent 8px 16px);
+  opacity: 0.45;
+}
+body[data-connection-state="connected"] .routePipe::after { background: var(--signal); opacity: 1; }
+body[data-connection-state="connecting"] .routePipe::after,
+body[data-connection-state="reconnecting"] .routePipe::after { opacity: 1; animation: flow 0.7s linear infinite; }
+@keyframes flow { to { background-position: 16px 0; } }
+
+#status { font-size: 2em; line-height: 1.15; letter-spacing: -0.025em; text-align: center; overflow-wrap: anywhere; }
+/* the hint sits under the button, so the button never moves */
+#statusHint { order: 1; height: 4.5em; margin-top: -6px; overflow-y: auto; text-align: center; }
+.selectedConnection, .routingControl, .connectionMetrics { order: 2; }
+.reactor, .consolePrompt, .selectedConnection .eyebrow, .profileSymbol { display: none; }
+.consoleStages { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+button.quickConnect, #summaryDisconnect { min-height: 48px; font-size: 1.05em; }
+.connectionSummary button.quickConnect { background: #fff; color: #10192b; }
+.connectionSummary button.secondary { background: transparent; border-color: #ffffff55; color: inherit; }
+
+.selectedConnection { min-width: 0; }
+.selectedConnection strong { display: block; overflow-wrap: anywhere; }
+.routingControl {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 66px;
+  padding: 10px 0;
+  border-block: 1px solid #ffffff26;
+}
+.routingControl > span:first-child { flex: 1; color: inherit; }
+.routingControl small { font-weight: 400; }
+.connectionSummary .tunState { font-size: 0.78em; color: inherit; opacity: 0.8; }
+.toggle { position: relative; width: 42px; height: 24px; flex: none; }
+.toggle input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.toggle span { position: absolute; inset: 0; border-radius: 99px; background: #ffffff40; pointer-events: none; }
+.toggle span::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.toggle input:checked + span { background: var(--mint); }
+.toggle input:checked + span::after { transform: translateX(18px); }
+.toggle input:focus-visible + span { outline: 2px solid #fff; outline-offset: 2px; }
+
+.connectionMetrics { display: grid; gap: 8px; margin: 0; }
+.connectionMetrics > div { display: flex; justify-content: space-between; gap: 12px; }
+.connectionMetrics dt { opacity: 0.75; }
+.connectionMetrics dd { margin: 0; min-width: 0; text-align: end; font-family: var(--mono); overflow-wrap: anywhere; }
+
+/* DNS cache: the card appears only when there is data */
+.networkPanel { padding: 18px 20px; border: 1px solid var(--line); background: var(--surface); }
+.networkPanel:has(#dnsCachePanel[hidden]), .networkPanel > .panelHeading { display: none; }
+.qualityHead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.qualityScore { font-size: 0.86em; color: var(--muted); }
+
+/* profile library */
+.profileLibrary { display: flex; flex-direction: column; gap: 12px; padding: 4px 0; container-type: inline-size; }
+.toolbar { display: grid; gap: 12px; }
+.toolbar .eyebrow { display: none; }
+.toolbar h2 { font-size: 1.5em; }
+.count { font-size: 0.65em; font-weight: 500; color: var(--muted); }
+.libraryTools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.filters { display: flex; flex-wrap: wrap; justify-self: start; gap: 2px; padding: 3px; flex-basis: 100%; }
+.filters button { min-height: 32px; background: transparent; color: var(--muted); }
+.filters button.selected { background: var(--surface); color: var(--ink); box-shadow: 0 1px 3px #141c2b26; }
+.profileSearch { display: flex; flex: 1 1 220px; align-items: center; gap: 6px; }
+.profileSearch > .uiIcon { margin-inline-end: -36px; margin-inline-start: 12px; z-index: 1; color: var(--muted); }
+.profileSearch input { flex: 1; min-width: 0; padding-inline-start: 36px; }
+.librarySelect { display: flex; align-items: center; gap: 6px; font-weight: 400; color: var(--muted); }
+.librarySelect .customSelect { min-width: 130px; }
+.operationFeedback { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.profileCards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
+  align-items: stretch;
+  gap: 12px;
+}
+.profileCard {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--tn-radius-card);
+  background: var(--surface);
+}
+.profileCard > * { min-width: 0; max-width: 100%; }
+.profileCard.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.profileCard.running { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
+.cardTop { display: flex; flex-wrap: nowrap; justify-content: space-between; gap: 8px; font-size: 0.82em; color: var(--muted); }
+.profileMode { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.cardStatus { white-space: nowrap; font-weight: 600; }
+.cardStatus[data-state="connected"], .cardStatus[data-state="selected"] { color: var(--accent); }
+html[data-theme="dark"] :is(.cardStatus[data-state="connected"], .cardStatus[data-state="selected"]) { color: var(--mint); }
+.profileCardTitle h3 { margin: 8px 0 2px; }
+button.profilePick {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  min-height: 0;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  overflow-wrap: normal;
+  word-break: normal;
+  text-align: start;
+  background: transparent;
+  color: var(--ink);
+  font-size: 1.1em;
+}
+.profileCardTitle > p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 0.86em var(--mono); color: var(--muted); }
+.profileBadges { display: flex; flex-wrap: wrap; gap: 6px; }
+.profileBadges:empty { display: none; }
+.badgeChip { padding: 1px 8px; border-radius: 6px; background: var(--soft); font-size: 0.8em; }
+.badgeChip[data-kind="trust"] { color: var(--amber); }
+.cardMeta { display: none; }
+.profileCardActions { display: flex; flex-wrap: nowrap; gap: 6px; margin-top: auto; }
+.profileCardActions button { min-width: 36px; padding: 0 9px; }
+.profileCardActions .runProfile { flex: 1; }
+.profileCardActions button:not(.runProfile) span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.emptyProfiles {
+  grid-column: 1 / -1;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 40px 20px;
+  border: 1px dashed var(--line);
+  border-radius: var(--tn-radius-card);
+  text-align: center;
+  color: var(--muted);
+}
+.emptyProfiles strong { color: var(--ink); font-size: 1.15em; }
+.emptyActions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.legacyNotice { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: var(--gap); padding: 16px; border: 1px solid var(--amber); border-radius: var(--tn-radius-card); }
+
+@media (max-width: 520px) {
+  .connectionSummary { padding: 18px; }
+  .routingControl { min-height: 80px; }
+  #status { font-size: 1.6em; }
+  .librarySelect { flex: 1 1 100%; justify-content: space-between; }
+  .librarySelect .customSelect { flex: 1; }
+}
+@media (max-width: 420px) {
+  .profileCardActions { gap: 4px; }
+  .profileCardActions button { min-width: 32px; padding: 0 6px; }
+}
+
+body[data-connection-state="error"] .connectionSummary { --signal: #ff9aa6; }
+.connectionMetrics dd { font-variant-numeric: tabular-nums; }
+.tunState[data-on="true"] { font-weight: 700; }
+
+/* a wide library reads as a list: details on the left, actions on the right */
+@container (min-width: 560px) {
+  .profileCards { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .profileCard {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-content: center;
+    column-gap: 20px;
+    height: auto;
+    padding: 14px 18px;
+  }
+  .profileCard > :not(.profileCardActions) { grid-column: 1; }
+  .profileBadges { margin-top: 6px; }
+  .profileCardActions { grid-column: 2; grid-row: 1 / span 2; align-self: center; margin-top: 0; }
+  .profileCardActions .runProfile { order: 9; flex: none; min-width: 128px; margin-inline-start: 6px; }
+  .cardTop { justify-content: flex-start; gap: 14px; }
+  .profileCardTitle h3 { margin-top: 4px; }
+}
+
+/* one filled button: the selected profile. The rest stay quiet. */
+.profileCard:not(.picked, .running) .runProfile { background: var(--surface); border-color: var(--line); color: var(--ink); }
+.profileCardActions button:disabled { background: transparent; border-color: var(--line); color: var(--muted); }
+
+/* server status */
+.serverChip { font-weight: 700; white-space: nowrap; }
+.serverChip[data-state="online"] { color: var(--accent); }
+html[data-theme="dark"] .serverChip[data-state="online"] { color: var(--mint); }
+.serverChip[data-state="offline"] { color: var(--danger); }
+#summaryServer[data-state="online"] { font-weight: 700; }
+#summaryServer[data-state="offline"] { color: #ffb3bd; font-weight: 700; }
+.connectionMetrics > div { align-items: center; }
+.connectionMetrics dt { margin-inline-end: auto; }
+.connectionSummary button.copyProxy { min-height: 22px; padding: 0 8px; border-color: #ffffff40; background: transparent; color: inherit; font-size: 0.78em; }

@@ -1,0 +1,52 @@
+name: Coverage
+
+# Roadmap Phase 11. Scheduled + manual, report-only: no hard floor until a
+# baseline exists, so coverage cannot block merges on day one. Review the
+# artifact, then set a floor and a changed-line expectation in
+# docs/RELEASE.md / branch protection.
+
+on:
+  schedule:
+    - cron: '43 5 * * 1'  # Mondays 05:43 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    name: cargo llvm-cov (report only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libdbus-1-dev libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Install Rust + llvm-tools
+        run: |
+          rustup toolchain install --profile minimal --component llvm-tools-preview --no-self-update
+          cargo install cargo-llvm-cov --locked
+      - name: Coverage (lcov + summary; no floor yet)
+        run: |
+          cargo llvm-cov --locked --features desktop --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only | tee coverage-summary.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Coverage (report only, no floor yet)'
+            echo '```'
+            cat coverage-summary.txt 2>/dev/null || echo 'summary unavailable'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: |
+            lcov.info
+            coverage-summary.txt
+          if-no-files-found: warn
+          retention-days: 30

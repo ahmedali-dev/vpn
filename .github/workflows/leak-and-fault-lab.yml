@@ -1,0 +1,62 @@
+name: Leak test and fault lab (manual)
+
+# Manual-only: a real leak test needs a live tunnel, a physical interface
+# and a forced reconnect, none of which a hosted runner can provide safely.
+# This workflow therefore (a) checks the scripts refuse to run unguarded,
+# (b) runs the loopback benchmark and the SOCKS parser property sweep, and
+# (c) documents the on-device procedure. It never runs on push/PR, so
+# normal CI cannot break because of it. Run the real capture with
+# scripts/leak_test.sh on the test machine/VM (see
+# docs/vpn-stability-testing.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      benchmark:
+        description: "Run the loopback SOCKS->SSH->echo benchmark"
+        type: boolean
+        default: true
+
+jobs:
+  guarded-scripts-and-proof:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scripts refuse to run without explicit confirmation
+        run: |
+          bash -n scripts/fault_lab.sh scripts/leak_test.sh
+          if ./scripts/fault_lab.sh setup; then
+            echo "fault_lab ran without --i-understand" >&2; exit 1
+          fi
+          if ./scripts/leak_test.sh --interface eth0 --upstream 192.0.2.1; then
+            echo "leak_test ran without --i-understand" >&2; exit 1
+          fi
+          echo "Both scripts refused unguarded execution, as required."
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Native dependencies (dbus/openssl for the library crate)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libdbus-1-dev
+      - name: Fuzz property sweeps (bounded fuzz harness)
+        run: |
+          for target in socks_parser share_code_decode link_import routing_rules; do
+            cargo run --locked --manifest-path fuzz/Cargo.toml --bin "$target" -- 200000
+          done
+      - name: Loopback benchmark
+        if: ${{ inputs.benchmark }}
+        run: cargo test --locked --lib benchmark -- --ignored --nocapture
+      - name: On-device leak procedure (not run here)
+        run: |
+          cat <<'EOF'
+          On the test machine/VM, with TunnelNest connected in full-device mode:
+            sudo scripts/leak_test.sh --i-understand \
+              --interface <physical-iface> --upstream <server-ip> --duration 60
+          During the capture, force a reconnect (kill the core, apply the
+          fault-lab blackhole scenario, or toggle the network). Exit 0 means
+          no non-upstream traffic left the physical interface; exit 1 prints
+          the leaking flows. Split-routing direct traffic is intentional and
+          must be excluded by eye.
+          EOF

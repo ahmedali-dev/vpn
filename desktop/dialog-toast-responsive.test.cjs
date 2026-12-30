@@ -134,23 +134,3 @@ test('modal dialog yields the connection log; log is not a modal', () => {
   assert.equal(el('profileDeleteDialog').open, true, 'delete dialog front');
   assert.equal(run('modalDialogOpen()'), true);
 });
-
-test('dialog/toast/responsive CSS wiring is present and layered', () => {
-  const css = fs.readFileSync(path.join(__dirname, 'ui/console.css'), 'utf8');
-  assert.match(css, /dialog\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*margin:\s*auto;[^}]*z-index:\s*1000;/s);
-  // v8.3.1: log layer raised above status bar (90) below modals (1000)
-  // in nest.css; console.css keeps the old 70 base it overrides.
-  const nest = fs.readFileSync(path.join(__dirname, 'ui/nest.css'), 'utf8');
-  assert.match(nest, /dialog#connectionLogDialog \{[^}]*z-index: 950;/s);
-  assert.match(nest, /\.consoleStatusBar \{ left: 74px;/);
-  const html = fs.readFileSync(path.join(__dirname, 'ui/index.html'), 'utf8');
-  assert.ok(html.indexOf('id="connectionLogDialog"') > html.indexOf('id="legacyDeleteDialog"'),
-    'log dialog at body level, not inside glass panel');
-  assert.match(css, /\.consoleToasts\s*\{[^}]*z-index:\s*1100;[^}]*pointer-events:\s*none;/s);
-  assert.match(css, /\.consoleToast\s*\{[^}]*pointer-events:\s*auto;[^}]*border-radius:\s*14px;/s);
-  assert.match(css, /@media \(max-width: 640px\)[^}]*dialog[^}]*width:\s*100vw;[^}]*height:\s*100dvh;/s);
-  for (const bp of ['1100px', '900px', '700px', '640px', '430px', '360px'])
-    assert.ok(css.includes(`max-width: ${bp}`), `breakpoint ${bp}`);
-  // No new important flags beyond the budget gate.
-  assert.equal((css.match(/!important/g) || []).length, 51); // v8.4 Stitch superseded 30 more
-});

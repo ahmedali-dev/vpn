@@ -49,7 +49,8 @@ fn tuning_is_validated_and_preserved_by_profile_sharing() {
         &c,
         &["192.0.2.1/32".into(), "2001:db8::1/128".into()],
         "linux",
-    );
+    )
+    .unwrap();
     assert_eq!(generated["inbounds"][0]["mtu"], 1400);
     assert_eq!(
         generated["inbounds"][0]["route_exclude_address"]
@@ -150,7 +151,7 @@ fn quic_fallback_is_opt_in_and_only_blocks_udp_443() {
     assert_eq!(rule["network"], "udp");
     assert_eq!(rule["port"], "443");
     assert_eq!(rule["outboundTag"], "block-quic");
-    let tun = tun_config(&c, &[], "linux");
+    let tun = tun_config(&c, &[], "linux").unwrap();
     assert_eq!(tun["route"]["rules"][0]["action"], "hijack-dns");
     assert_eq!(
         tun["route"]["rules"][1],
@@ -201,7 +202,7 @@ fn pool_dns_and_log_level_settings_are_validated_shared_and_generated() {
     let code = sharing::encode(p.clone(), "").unwrap();
     assert_eq!(sharing::decode(&code, "").unwrap().args, p.args);
     // TUN DNS uses the configured server over TCP through the proxy detour.
-    let tun = tun_config(&c, &[], "linux");
+    let tun = tun_config(&c, &[], "linux").unwrap();
     assert_eq!(tun["dns"]["servers"][0]["server"], "9.9.9.9");
     assert_eq!(tun["dns"]["servers"][0]["type"], "tcp");
     assert_eq!(tun["dns"]["servers"][0]["detour"], "proxy");
@@ -222,7 +223,7 @@ fn pool_dns_and_log_level_settings_are_validated_shared_and_generated() {
     .unwrap();
     assert_eq!(default.ssh_pool_size(), 2);
     assert_eq!(
-        tun_config(&default, &[], "macos")["dns"]["servers"][0]["server"],
+        tun_config(&default, &[], "macos").unwrap()["dns"]["servers"][0]["server"],
         "1.1.1.1"
     );
     // Invalid values are rejected by configuration validation.
@@ -267,9 +268,49 @@ fn pool_dns_and_log_level_settings_are_validated_shared_and_generated() {
         generated["routing"]["rules"][0]["domain"][0],
         "geosite:private"
     );
-    assert_eq!(generated["dns"]["servers"][0], "9.9.9.9");
+    assert_eq!(generated["dns"]["servers"][0]["address"], "9.9.9.9");
+    assert_eq!(generated["dns"]["servers"][0]["timeoutMs"], 4000);
     assert_eq!(generated["log"]["loglevel"], "error");
     assert_eq!(generated["policy"]["levels"]["0"]["handshake"], 90);
     assert_eq!(generated["policy"]["levels"]["0"]["connIdle"], 600);
     assert_eq!(generated["policy"]["levels"]["0"]["bufferSize"], 2048);
+}
+
+#[test]
+fn phase1_conn_timeouts_and_require_exit_ip_are_shared() {
+    let values = args(&[
+        "-mode",
+        "ssh",
+        "-H",
+        "example.com",
+        "-P",
+        "443",
+        "-u",
+        "alice",
+        "-p",
+        "fixture-password",
+        "-conn-idle-timeout",
+        "900",
+        "-conn-half-close-timeout",
+        "45",
+        "-require-exit-ip",
+    ]);
+    let c = Config::parse(&values).unwrap();
+    assert_eq!(
+        c.conn_idle_timeout(),
+        Some(std::time::Duration::from_secs(900))
+    );
+    assert_eq!(
+        c.conn_half_close_timeout(),
+        std::time::Duration::from_secs(45)
+    );
+    assert!(c.require_exit_ip());
+    let p = Profile {
+        name: "phase1-settings".into(),
+        mode: "ssh".into(),
+        args: c.canonical_args(),
+        ..Default::default()
+    };
+    let code = sharing::encode(p.clone(), "").unwrap();
+    assert_eq!(sharing::decode(&code, "").unwrap().args, p.args);
 }

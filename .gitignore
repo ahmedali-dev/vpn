@@ -46,3 +46,6 @@ Desktop.ini
 
 # Independent management application repository
 /ManagementServer/
+
+# Fuzz build output
+/fuzz/target/

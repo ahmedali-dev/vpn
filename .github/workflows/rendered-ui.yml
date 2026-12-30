@@ -1,0 +1,74 @@
+name: Rendered UI gate
+
+# Roadmap Phase 11: headless-Chromium rendered checks on every PR that
+# touches the UI, plus the CSS !important budget and the fuzz property
+# sweeps. axe-core is not loaded from a CDN (offline/CSP); the script's
+# vendor-free a11y checks run instead. Adding axe as a pinned dev
+# dependency is a documented optional follow-up, not a silent gap.
+
+on:
+  pull_request:
+    paths:
+      - desktop/ui/**
+      - scripts/rendered_ui_test.py
+      - scripts/css_important_budget.py
+      - fuzz/**
+      - src/**
+      - .github/workflows/rendered-ui.yml
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rendered-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rendered-ui:
+    name: Rendered UI (Chromium, stub API)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: CSS !important budget (may only shrink)
+        run: python3 scripts/css_important_budget.py
+      - name: Install Playwright + Chromium
+        run: |
+          pip install playwright
+          python3 -m playwright install --with-deps chromium
+      - name: Rendered UI checks (1280/390, dropdown, delete, a11y)
+        run: python3 scripts/rendered_ui_test.py --require-browser --screenshots rendered-ui-screenshots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rendered-ui-screenshots
+          path: rendered-ui-screenshots/
+          if-no-files-found: warn
+          retention-days: 14
+
+  fuzz-sweeps:
+    name: Fuzz property sweeps (SOCKS, share code, link import, routing)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native dependencies (dbus/openssl for the library crate)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libdbus-1-dev
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustup show
+      - name: Property sweeps (bounded, no libFuzzer needed)
+        run: |
+          for target in socks_parser share_code_decode link_import routing_rules; do
+            echo "== $target"
+            cargo run --locked --manifest-path fuzz/Cargo.toml --bin "$target" -- 100000
+          done

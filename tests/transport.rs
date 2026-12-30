@@ -153,6 +153,7 @@ async fn tofu_remembers_the_key_for_the_connection_session() {
         tofu: true,
         first: state.clone(),
         report: None,
+        host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let key = PublicKeyOrCertificate::from(key.public_key().clone());
     let other = PublicKeyOrCertificate::from(other.public_key().clone());

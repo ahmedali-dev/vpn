@@ -1,0 +1,38 @@
+name: Benchmark (loopback, non-blocking)
+
+# Roadmap Phase 11. Scheduled loopback benchmark; hosted-runner numbers are
+# noisy and comparative only, so this never blocks merges. The artifact is
+# the trend record. Netem/WAN profiles stay on-device
+# (docs/vpn-stability-testing.md).
+
+on:
+  schedule:
+    - cron: '29 4 * * 1'  # Mondays 04:29 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Loopback SOCKS->SSH->echo benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true  # trend signal only; runner noise must not block
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libdbus-1-dev
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        run: rustup toolchain install --profile minimal --no-self-update
+      - name: Run loopback benchmark harness
+        run: python3 scripts/benchmark.py --output benchmark.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: benchmark.json
+          if-no-files-found: warn
+          retention-days: 90

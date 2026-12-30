@@ -89,7 +89,7 @@ impl TunHold {
             Ok(Ok(true))
         );
         {
-            let mut status = r.0.lock().unwrap();
+            let mut status = r.lock();
             if !status.recovery.is_object() {
                 status.recovery = json!({});
             }

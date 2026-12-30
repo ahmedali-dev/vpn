@@ -1,7 +1,7 @@
 "use strict";
 
-let connectionLogDismissed = false;
-let connectionLogCompact = false;
+let connectionLogDismissed = true; // opens only on request
+let connectionLogCompact = true; // docked; Expand enlarges it
 let focusLogOnOpen = false;
 
 /**
@@ -103,19 +103,88 @@ if (typeof setInterval === "function") {
 let logLevelFilter = "ALL";
 function filteredLogText() {
   const text = lastLogs.slice(clearOffset);
-  if (logLevelFilter === "ALL") return text;
-  const tag = "[" + logLevelFilter + "]";
-  return text.split("\n").filter((line) => line.includes(tag)).join("\n");
+  const query = (document.getElementById("logSearch")?.value || "").trim().toLowerCase();
+  if (logLevelFilter === "ALL" && !query) return text;
+  const tag = logLevelFilter === "ALL" ? "" : "[" + logLevelFilter + "]";
+  return text
+    .split("\n")
+    .filter((line) => line.includes(tag) && line.toLowerCase().includes(query))
+    .join("\n");
+}
+function parseLogLine(line) {
+  const m = String(line).match(/^(\S+)\s+\[(INFO|WARN|ERROR|DEBUG)\]\s*(.*)$/);
+  if (!m) return { time: "", level: "", component: "", text: String(line) };
+  let time = m[1];
+  if (time.includes("T")) {
+    const date = new Date(time);
+    time = Number.isNaN(date.getTime())
+      ? time.slice(11, 19)
+      : date.toTimeString().slice(0, 8);
+  }
+  let text = m[3], component = "";
+  // "[COMPONENT] [session=… attempt=… code=…] message"
+  const tagged = text.match(/^\[([A-Z0-9_-]+)\]\s*(?:\[session=[0-9a-f]+([^\]]*)\]\s*)?(.*)$/);
+  if (tagged) {
+    component = tagged[1];
+    const attempt = tagged[2]?.match(/attempt=(\d+)/)?.[1];
+    text = (Number(attempt) > 1 ? "(try " + attempt + ") " : "") + tagged[3];
+  }
+  return { time, level: m[2], component, text };
 }
 function renderLogs() {
   const box = document.getElementById("logs");
   if (!box) return;
   const text = filteredLogText();
-  box.textContent = text
+  const fallback = text
     ? text
     : lastLogs.slice(clearOffset)
-      ? "No " + logLevelFilter + " lines in the current log."
+      ? "No matching lines in the current log."
       : "Waiting for core output…";
+  // Warp-style blocks: one card per line (time / level / text / copy).
+  // Guarded so stub-DOM tests keep the plain-text behaviour.
+  if (!text || typeof document.createElement !== "function" || typeof document.createDocumentFragment !== "function" || !box.replaceChildren) {
+    box.textContent = fallback;
+    return;
+  }
+  const fragment = document.createDocumentFragment
+    ? document.createDocumentFragment() : null;
+  const host = fragment || box;
+  if (!fragment) box.replaceChildren();
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const parsed = parseLogLine(line);
+    const block = document.createElement("div");
+    block.className = "logBlock";
+    block.dataset.level = parsed.level;
+    const time = document.createElement("span");
+    time.className = "logTime"; time.textContent = parsed.time;
+    const level = document.createElement("span");
+    level.className = "logLevel"; level.textContent = parsed.level || "LOG";
+    const body = document.createElement("span");
+    body.className = "logText"; body.textContent = parsed.text;
+    if (parsed.component) {
+      const tag = document.createElement("span");
+      tag.className = "logComponent"; tag.textContent = parsed.component;
+      body.prepend?.(tag);
+    }
+    const copy = document.createElement("button");
+    copy.type = "button"; copy.className = "logCopy"; copy.textContent = "⧉";
+    copy.title = "Copy this log line";
+    copy.setAttribute("aria-label", "Copy this log line");
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(line);
+        if (typeof showOperationMessage === "function")
+          showOperationMessage("Log line copied", "success");
+      } catch {
+        if (typeof showOperationMessage === "function")
+          showOperationMessage("Could not copy from this window.", "error");
+      }
+    };
+    block.append(time, level, body, copy);
+    host.append(block);
+  }
+  if (fragment) box.replaceChildren(fragment);
 }
 document.querySelectorAll("[data-log-level]").forEach((chip) => {
   chip.onclick = () => {
@@ -131,6 +200,7 @@ document.querySelectorAll("[data-log-level]").forEach((chip) => {
       box.scrollTop = box.scrollHeight;
   };
 });
+document.getElementById("logSearch")?.addEventListener?.("input", renderLogs);
 {
   const copy = document.getElementById("copyLog");
   if (copy) copy.onclick = async () => {
@@ -194,7 +264,8 @@ function updateDashboard() {
       (p) => p.id === (running ? activeProfileId : selectedProfileId),
     );
   $("libraryCount").textContent = String(savedProfiles.length).padStart(2, "0");
-  $("badge").hidden = connectionState === "disconnected";
+  // Keep its space when idle so the header does not shift on connect.
+  $("badge").classList.toggle("isUnused", connectionState === "disconnected");
   $("summaryState").textContent = connectionState === "disconnected" ? "READY" : connectionState.toUpperCase();
   $("selectedProfileName").textContent =
     selected?.name ||
@@ -278,6 +349,7 @@ function updateDashboard() {
       connectionState === "connected",
   );
   updateConsoleChrome(selected, tun);
+  if (typeof updateServerStatus === "function") updateServerStatus(selected);
   document.body.classList.toggle(
     "isConnected",
     connectionState === "connected",
@@ -295,11 +367,12 @@ function updateDashboard() {
   $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize";
   $("expandLog").setAttribute("aria-expanded", String(connected && !connectionLogCompact));
   $("reconnectConnection").hidden = !connected;
-  $("reopenConnectionLog").hidden = !showConnectionLog || !connectionLogDismissed;
+  // Keep its space when unused so the header does not shift on connect.
+  $("reopenConnectionLog").classList.toggle("isUnused", !(showConnectionLog && connectionLogDismissed));
   const logStatus = $("logConnectionState");
-  logStatus.textContent = { disconnected: "READY", connecting: "CONNECTING", verifying: "VERIFYING", reconnecting: "RECONNECTING", connected: latestStatus?.health?.state === "healthy" ? "CONNECTED · VERIFIED" : "CONNECTED", degraded: "NEEDS ATTENTION", error: "CONNECTION FAILED", stopping: "DISCONNECTING" }[connectionState] || connectionState.toUpperCase();
+  logStatus.textContent = { disconnected: "READY", connecting: "CONNECTING", verifying: "VERIFYING", reconnecting: "RECONNECTING", connected: latestStatus?.health?.state === "healthy" ? "CONNECTED" : "CONNECTED", degraded: "NEEDS ATTENTION", error: "CONNECTION FAILED", stopping: "DISCONNECTING" }[connectionState] || connectionState.toUpperCase();
   logStatus.dataset.state = connectionState;
-  if (!showConnectionLog) connectionLogCompact = false;
+  if (!showConnectionLog) connectionLogCompact = true;
   if (shouldShowLog && !logDialog.open) {
     // Non-modal show() + focus restore: connecting must not steal
     // keyboard focus from wherever the user is (some engines focus
@@ -317,6 +390,7 @@ function updateDashboard() {
   }
   if (!shouldShowLog && logDialog.open) logDialog.close();
   renderQuality();
+  renderDnsCache();
 }
 
 /* ---------- connection quality: real status.quality only ---------- */
@@ -422,4 +496,29 @@ function renderQuality() {
   }
   if (!running && connectionState === "disconnected") qualityHistory = [];
   drawQualitySparkline();
+}
+
+/* DNS cache tile: shown only when the status payload carries real
+ * dnsCache counters (Phase 2); absent/null hides it, never estimated. */
+function renderDnsCache() {
+  const tile = document.getElementById?.("dnsCachePanel");
+  if (!tile) return;
+  const dns = latestStatus?.dnsCache;
+  if (!dns || typeof dns !== "object") { tile.hidden = true; return; }
+  const num = (v) => (v === null || v === undefined || v === "" ||
+    !Number.isFinite(Number(v)) ? null : Number(v));
+  const queries = num(dns.queries), hits = num(dns.hits);
+  const hitRate = num(dns.hitRate);
+  const stale = num(dns.stale), servfail = num(dns.servfail);
+  tile.hidden = false;
+  const set = (id, text) => {
+    const el = document.getElementById?.(id);
+    if (el) el.textContent = text ?? "—";
+  };
+  set("dnsCacheHitRate", hitRate === null ? null
+    : `${Math.round(hitRate <= 1 ? hitRate * 100 : hitRate)}% hit rate`);
+  set("dnsCacheQueries", queries === null ? null
+    : `${queries} queries · ${hits ?? "—"} hits`);
+  set("dnsCacheStale", stale === null && servfail === null ? null
+    : `${stale ?? "—"} stale · ${servfail ?? "—"} SERVFAIL`);
 }

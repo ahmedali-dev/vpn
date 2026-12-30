@@ -44,11 +44,11 @@ pub const DOH_BLOCK_DOMAINS: &[&str] = &[
     "doh.cleanbrowsing.org",
 ];
 
-pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
+pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> anyhow::Result<Value> {
     let ssh = c.mode() == "ssh";
     let ipv4 = ssh && c.boolean("ssh-ipv4-only");
     let mut inbound = json!({"type":"tun","tag":"device","address":["172.30.111.1/30","fdfe:dcba:9876::1/126"],"mtu":c.number("tun-mtu",1500).unwrap_or(1500),"auto_route":true,"strict_route":true,"route_exclude_address":excluded});
-    let settings = crate::tun::Settings::from_config(c).expect("validated TUN settings");
+    let settings = crate::tun::Settings::from_config(c)?;
     inbound["address"] = json!(
         settings
             .addresses
@@ -76,7 +76,14 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
     //   7. SSH-mode UDP reject — last, so an explicit user direct rule for
     //      UDP still works while proxied UDP (impossible over SSH) rejects.
     //   Final: proxy.
+    let forwarder_port: u16 = c.get("dns-forwarder-port", "0").parse().unwrap_or(0);
     let mut rules = vec![json!({"port":53,"action":"hijack-dns"})];
+    if forwarder_port > 0 {
+        // The DNS forwarder is a loopback service: sing-box must dial
+        // it directly, never capture it into the TUN/proxy. DNS hijack
+        // (port 53) still wins first; the forwarder port is not 53.
+        rules.push(json!({"ip_cidr":["127.0.0.1/32"],"action":"route","outbound":"loopback"}));
+    }
     if c.boolean("block-quic") {
         rules.push(json!({"network":"udp","port":443,"action":"reject"}));
     }
@@ -85,7 +92,7 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
         rules.push(json!({"domain_suffix":DOH_BLOCK_DOMAINS,"port":443,"action":"reject"}));
         rules.push(json!({"port":853,"action":"reject"}));
     }
-    let policy = c.routing_rules().expect("validated routing rules");
+    let policy = c.routing_rules()?;
     if policy
         .iter()
         .any(|r| r.kind == crate::routing::Match::Domain)
@@ -111,6 +118,23 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
         vec![]
     };
     let mut outbounds = vec![outbound];
+    if forwarder_port > 0 {
+        // Dedicated NON-EMPTY direct outbound for the loopback DNS
+        // forwarder only. sing-box FATALs at runtime on a DNS detour
+        // to an empty direct outbound, and on the user's Mac (5.4.1)
+        // it FATALed even with no detour field: the 127.0.0.1/32
+        // route rule resolved the DNS dialer to the empty "direct"
+        // outbound. bind_interface + connect_timeout make this
+        // outbound non-empty and pin it to loopback; the generic
+        // "direct" outbound below stays unbound for LAN/user rules.
+        let mut loopback = json!({"type":"direct","tag":"loopback","connect_timeout":"5s"});
+        match platform {
+            "macos" => loopback["bind_interface"] = json!("lo0"),
+            "linux" => loopback["bind_interface"] = json!("lo"),
+            _ => {}
+        }
+        outbounds.push(loopback);
+    }
     if c.boolean("bypass-lan")
         || policy
             .iter()
@@ -118,24 +142,40 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
     {
         outbounds.push(json!({"type":"direct","tag":"direct"}));
     }
-    // DNS servers are validated profile settings (primary default 1.1.1.1,
-    // optional secondary), always reached over TCP through the proxy detour
-    // so queries stay in the tunnel — fallback never touches the local
-    // resolver. Upstream sing-box has no automatic DNS-server failover:
-    // `final` names the default server and a transport error fails the
-    // query even with other servers listed. The secondary is therefore
-    // listed (and used for real failover by Xray's DNS), while the health
-    // probe classification prevents a resolver outage from restarting a
-    // healthy tunnel. No independent_cache: sing-box 1.14 deprecated the
-    // field (removed in 1.16; fetch-cores pulls the latest stable core).
-    let dns_servers: Vec<Value> = c
-        .tun_dns_servers()
-        .iter()
-        .enumerate()
-        .map(|(index, server)| {
-            json!({"type":"tcp","tag":if index == 0 {"tunnel-dns"} else {"tunnel-dns-2"},"server":server,"detour":"proxy"})
-        })
-        .collect();
+    // DNS: sing-box has no DNS-server failover (`final` is a default,
+    // not a fallback; a transport error fails the query even with
+    // other servers listed). So when the session DNS forwarder is
+    // running (dns-forwarder-port set by the orchestrator), sing-box
+    // points at it over a direct loopback connection and the
+    // forwarder races primary+secondary resolvers through the
+    // tunnel SOCKS proxy with cache/stale/SERVFAIL-fast semantics —
+    // queries never touch the local resolver. Without a forwarder
+    // (config generation in tests/tools), fall back to listing the
+    // resolvers with the proxy detour as before. No
+    // independent_cache: sing-box 1.14 deprecated the field.
+    let dns_servers: Vec<Value> = if forwarder_port > 0 {
+        // Explicit detour to the dedicated non-empty "loopback"
+        // outbound above. History: 5.4.0 detoured to the empty
+        // "direct" outbound and sing-box FATALed; 5.4.1 omitted the
+        // detour but kept a 127.0.0.1/32 -> direct route rule and
+        // the Mac still FATALed identically, while the same config
+        // started under Linux sing-box 1.14.9 in the sandbox. The
+        // dialer must therefore be pinned explicitly to a non-empty
+        // loopback outbound on every platform. The forwarder itself
+        // races resolvers through the tunnel, so queries never
+        // touch the local resolver.
+        vec![
+            json!({"type":"tcp","tag":"tunnel-dns","server":"127.0.0.1","server_port":forwarder_port,"detour":"loopback","connect_timeout":"5s"}),
+        ]
+    } else {
+        c.tun_dns_servers()
+            .iter()
+            .enumerate()
+            .map(|(index, server)| {
+                json!({"type":"tcp","tag":if index == 0 {"tunnel-dns"} else {"tunnel-dns-2"},"server":server,"detour":"proxy","connect_timeout":"5s"})
+            })
+            .collect()
+    };
     let mut config = json!({"log":{"level":"info","timestamp":true},"inbounds":[inbound],"outbounds":outbounds,"dns":{"servers":dns_servers,"rules":dns_rules,"final":"tunnel-dns","strategy":if ipv4{"ipv4_only"}else{"prefer_ipv4"}},"route":{"auto_detect_interface":true,"rules":rules,"final":"proxy"}});
     if !policy.is_empty() {
         config["route"]["default_domain_resolver"] = json!("tunnel-dns");
@@ -146,7 +186,7 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> Value {
     {
         config["dns"]["reverse_mapping"] = json!(true);
     }
-    config
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -179,7 +219,7 @@ mod tests {
             "-routing-rules",
             r#"[{"kind":"domain","value":"example.com","action":"direct"}]"#,
         ]);
-        let v = tun_config(&c, &[], "linux");
+        let v = tun_config(&c, &[], "linux").unwrap();
         let rules = v["route"]["rules"].as_array().unwrap();
         let kinds: Vec<String> = rules
             .iter()
@@ -228,7 +268,7 @@ mod tests {
     }
     #[test]
     fn secondary_dns_is_listed_in_tunnel_only() {
-        let v = tun_config(&config(&["-tun-dns-server-2", "9.9.9.9"]), &[], "linux");
+        let v = tun_config(&config(&["-tun-dns-server-2", "9.9.9.9"]), &[], "linux").unwrap();
         let servers = v["dns"]["servers"].as_array().unwrap();
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0]["server"], "1.1.1.1");
@@ -239,13 +279,130 @@ mod tests {
                 .all(|s| s["detour"] == "proxy" && s["type"] == "tcp")
         );
         assert_eq!(v["dns"]["final"], "tunnel-dns");
-        // Default: single server, unchanged from before.
-        let v = tun_config(&config(&[]), &[], "linux");
+        // Default now includes the secondary resolver.
+        let v = tun_config(&config(&[]), &[], "linux").unwrap();
+        let servers = v["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[1]["server"], "9.9.9.9");
+        // Explicit disable: single server.
+        let v = tun_config(&config(&["-tun-dns-server-2", ""]), &[], "linux").unwrap();
         assert_eq!(v["dns"]["servers"].as_array().unwrap().len(), 1);
+        // With the session forwarder, sing-box points at loopback
+        // with an explicit detour to the dedicated non-empty
+        // "loopback" outbound (5.4.0 empty-direct detour and 5.4.1
+        // no-detour both FATALed on the user's Mac).
+        let mut c = config(&[]);
+        c.flags.insert("dns-forwarder-port".into(), "53535".into());
+        let v = tun_config(&c, &[], "linux").unwrap();
+        let servers = v["dns"]["servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["server"], "127.0.0.1");
+        assert_eq!(servers[0]["server_port"], 53535);
+        assert_eq!(servers[0]["detour"], "loopback");
+        assert!(
+            v["route"]["rules"].as_array().unwrap().iter().any(|r| {
+                r["ip_cidr"] == json!(["127.0.0.1/32"]) && r["outbound"] == "loopback"
+            })
+        );
+        let loopback = v["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "loopback")
+            .expect("loopback outbound");
+        assert_eq!(loopback["type"], "direct");
+        assert_eq!(loopback["bind_interface"], "lo");
+        assert_eq!(loopback["connect_timeout"], "5s");
+        // No empty direct outbound is referenced by DNS or loopback.
+        assert!(
+            !v["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["tag"] == "direct")
+        );
+        // macOS binds lo0.
+        let v = tun_config(&c, &[], "macos").unwrap();
+        assert_eq!(v["dns"]["servers"][0]["detour"], "loopback");
+        assert_eq!(
+            v["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == "loopback")
+                .unwrap()["bind_interface"],
+            "lo0"
+        );
+    }
+    /// Gate that was missing when the detour FATAL shipped twice:
+    /// generated macOS/Linux configs (with DNS forwarder) must pass
+    /// the real sing-box binary's check AND actually RUN without
+    /// the runtime FATAL (`check` alone passes the broken config).
+    /// Runs when SING_BOX_BIN is set; skips otherwise. The TUN
+    /// inbound is replaced with a loopback SOCKS inbound for the
+    /// run (sandbox has no TUN permission); dns/outbounds/route are
+    /// byte-identical to the generated config, except the macOS
+    /// bind_interface lo0 is mapped to lo so it can run on Linux.
+    #[test]
+    fn generated_configs_pass_sing_box_check_when_binary_available() {
+        let Ok(bin) = std::env::var("SING_BOX_BIN") else {
+            return;
+        };
+        for platform in ["macos", "linux"] {
+            let mut c = config(&[]);
+            c.flags.insert("dns-forwarder-port".into(), "53535".into());
+            let v = tun_config(&c, &["203.0.113.10/32".into()], platform).unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "tunnelnest-singbox-check-{platform}-{}.json",
+                std::process::id()
+            ));
+            std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+            let out = std::process::Command::new(&bin)
+                .args(["check", "-c"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "sing-box check failed for {platform}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Runtime gate: same dns/outbounds/route, TUN inbound
+            // swapped out. A detour FATAL exits within milliseconds.
+            let mut run_cfg = v.clone();
+            run_cfg["inbounds"] =
+                json!([{"type":"socks","tag":"in","listen":"127.0.0.1","listen_port":0}]);
+            if platform == "macos" {
+                for outbound in run_cfg["outbounds"].as_array_mut().unwrap() {
+                    if outbound["bind_interface"] == "lo0" {
+                        outbound["bind_interface"] = json!("lo");
+                    }
+                }
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&run_cfg).unwrap()).unwrap();
+            let mut child = std::process::Command::new(&bin)
+                .args(["run", "-c"])
+                .arg(&path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let exited = child.try_wait().unwrap();
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                exited.is_none(),
+                "sing-box run exited early for {platform}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
     #[test]
     fn block_doh_is_opt_in() {
-        let v = tun_config(&config(&[]), &[], "linux");
+        let v = tun_config(&config(&[]), &[], "linux").unwrap();
         assert!(
             !v["route"]["rules"]
                 .as_array()
@@ -253,7 +410,7 @@ mod tests {
                 .iter()
                 .any(|r| r["port"] == 853)
         );
-        let v = tun_config(&config(&["-block-doh"]), &[], "linux");
+        let v = tun_config(&config(&["-block-doh"]), &[], "linux").unwrap();
         let rules = v["route"]["rules"].as_array().unwrap();
         assert!(
             rules

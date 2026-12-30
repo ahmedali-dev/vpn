@@ -145,14 +145,76 @@ args = () => {
   );
   if (routing.length) result.push("-routing-rules", JSON.stringify(routing));
   if ($("bypassLan").checked) result.push("-bypass-lan");
-  if ($("mode").value === "ssh")
+  if ($("mode").value === "ssh") {
     result.push("-ssh-pool-size", $("sshPoolSize").value || "2");
+    if ($("sshKeepaliveInterval")) {
+      const keepalive = {
+        interval: $("sshKeepaliveInterval").value || "15",
+        max: $("sshKeepaliveMax").value || "5",
+        inactivity: $("sshInactivityTimeout").value || "90",
+      };
+      const keepaliveError =
+        TunnelNestProfileOptions.validateKeepalive(keepalive);
+      if (keepaliveError) throw new Error(keepaliveError);
+      result.push(
+        "-ssh-keepalive-interval", String(Number(keepalive.interval)),
+        "-ssh-keepalive-max", String(Number(keepalive.max)),
+        "-ssh-inactivity-timeout", String(Number(keepalive.inactivity)),
+      );
+    }
+    if ($("backupEndpoints")?.value.trim())
+      result.push("-backup-endpoints", $("backupEndpoints").value.trim());
+    if ($("socksEarlyReply")?.checked) result.push("-socks-early-reply");
+    if ($("sshAlpn")?.value.trim())
+      result.push("-ssh-alpn", $("sshAlpn").value.trim());
+    if ($("tlsRecordFragment")?.checked) result.push("-tls-record-fragment");
+  } else {
+    if ($("xrayMux")?.checked) {
+      result.push("-xray-mux");
+      result.push("-xray-mux-concurrency", $("xrayMuxConcurrency")?.value || "8");
+    }
+    if ($("xrayTcpFastOpen")?.checked) result.push("-xray-tcp-fast-open");
+    if ($("xrayTcpKeepaliveInterval")?.value.trim())
+      result.push(
+        "-xray-tcp-keepalive-interval",
+        $("xrayTcpKeepaliveInterval").value.trim(),
+      );
+    if ($("xrayTcpMptcp")?.checked) result.push("-xray-tcp-mptcp");
+    if ($("xrayTcpCongestion")?.value)
+      result.push("-xray-tcp-congestion", $("xrayTcpCongestion").value);
+    for (const [flag, id] of [
+      ["-xray-fragment-packets", "xrayFragmentPackets"],
+      ["-xray-fragment-length", "xrayFragmentLength"],
+      ["-xray-fragment-interval", "xrayFragmentInterval"],
+      ["-xray-noise", "xrayNoise"],
+    ])
+      if ($(id)?.value.trim()) result.push(flag, $(id).value.trim());
+  }
   result.push("-tun-dns-server", $("tunDnsServer").value.trim() || "1.1.1.1");
-  if ($("tunDnsServer2")?.value.trim())
+  // Always emit the secondary (blank = explicit disable) so the
+  // backend default (9.9.9.9) only applies to profiles that never
+  // set it, never overrides a deliberate blank.
+  if ($("tunDnsServer2"))
     result.push("-tun-dns-server-2", $("tunDnsServer2").value.trim());
   if ($("blockDoh")?.checked) result.push("-block-doh");
   if ($("preTunKillSwitch")?.checked) result.push("-pre-tun-kill-switch");
   result.push("-health-probe-budget", $("healthProbeBudget")?.value || "5");
+  result.push("-conn-idle-timeout", $("connIdleTimeout")?.value || "600");
+  result.push(
+    "-conn-half-close-timeout",
+    $("connHalfCloseTimeout")?.value || "30",
+  );
+  if ($("requireExitIp")?.checked) result.push("-require-exit-ip");
+  if ($("probeEndpoints")?.value.trim())
+    result.push("-probe-endpoints", $("probeEndpoints").value.trim());
+  if ($("mtuAutoApply")?.checked) result.push("-mtu-auto-apply");
+  if ($("dnsBootstrapDoh")?.checked) result.push("-dns-bootstrap-doh");
+  if ($("dnsBootstrapUrl")?.value.trim())
+    result.push("-dns-bootstrap-url", $("dnsBootstrapUrl").value.trim());
+  if ($("logLevel")?.value && $("logLevel").value !== "info")
+    result.push("-log-level", $("logLevel").value);
+  if ($("logFormat")?.value && $("logFormat").value !== "text")
+    result.push("-log-format", $("logFormat").value);
   result.push("-xray-log-level", $("xrayLogLevel").value || "info");
   result.push("-health-timeout", $("healthTimeout").value || "20");
   if ($("blockQuic").checked) result.push("-block-quic");
@@ -171,13 +233,64 @@ applyArgs = (values) => {
   $("tunStack").value = take("-tun-stack", "auto");
   $("tunMTU").value = take("-tun-mtu", "1500");
   $("sshPoolSize").value = take("-ssh-pool-size", "2");
+  if ($("sshKeepaliveInterval")) {
+    const keepalive = TunnelNestProfileOptions.keepaliveFromArgs(values);
+    $("sshKeepaliveInterval").value = keepalive.interval;
+    $("sshKeepaliveMax").value = keepalive.max;
+    $("sshInactivityTimeout").value = keepalive.inactivity;
+    syncKeepalivePreset();
+  }
   $("tunDnsServer").value = take("-tun-dns-server", "1.1.1.1");
-  if ($("tunDnsServer2")) $("tunDnsServer2").value = take("-tun-dns-server-2", "");
+  if ($("tunDnsServer2")) $("tunDnsServer2").value = take("-tun-dns-server-2", "9.9.9.9");
   if ($("blockDoh")) $("blockDoh").checked = values.includes("-block-doh");
   if ($("preTunKillSwitch"))
     $("preTunKillSwitch").checked = values.includes("-pre-tun-kill-switch");
   if ($("healthProbeBudget"))
     $("healthProbeBudget").value = take("-health-probe-budget", "5");
+  if ($("backupEndpoints"))
+    $("backupEndpoints").value = take("-backup-endpoints", "");
+  if ($("socksEarlyReply"))
+    $("socksEarlyReply").checked = values.includes("-socks-early-reply");
+  if ($("connIdleTimeout"))
+    $("connIdleTimeout").value = take("-conn-idle-timeout", "600");
+  if ($("connHalfCloseTimeout"))
+    $("connHalfCloseTimeout").value = take("-conn-half-close-timeout", "30");
+  if ($("requireExitIp"))
+    $("requireExitIp").checked = values.includes("-require-exit-ip");
+  if ($("probeEndpoints"))
+    $("probeEndpoints").value = take("-probe-endpoints", "");
+  if ($("mtuAutoApply"))
+    $("mtuAutoApply").checked = values.includes("-mtu-auto-apply");
+  if ($("dnsBootstrapDoh"))
+    $("dnsBootstrapDoh").checked = values.includes("-dns-bootstrap-doh");
+  if ($("dnsBootstrapUrl"))
+    $("dnsBootstrapUrl").value = take("-dns-bootstrap-url", "");
+  if ($("logLevel")) $("logLevel").value = take("-log-level", "info");
+  if ($("logFormat")) $("logFormat").value = take("-log-format", "text");
+  if ($("sshAlpn")) $("sshAlpn").value = take("-ssh-alpn", "");
+  if ($("tlsRecordFragment"))
+    $("tlsRecordFragment").checked = values.includes("-tls-record-fragment");
+  if ($("xrayMux")) $("xrayMux").checked = values.includes("-xray-mux");
+  if ($("xrayMuxConcurrency"))
+    $("xrayMuxConcurrency").value = take("-xray-mux-concurrency", "8");
+  if ($("xrayTcpFastOpen"))
+    $("xrayTcpFastOpen").checked = values.includes("-xray-tcp-fast-open");
+  if ($("xrayTcpKeepaliveInterval"))
+    $("xrayTcpKeepaliveInterval").value = take(
+      "-xray-tcp-keepalive-interval",
+      "",
+    );
+  if ($("xrayTcpMptcp"))
+    $("xrayTcpMptcp").checked = values.includes("-xray-tcp-mptcp");
+  if ($("xrayTcpCongestion"))
+    $("xrayTcpCongestion").value = take("-xray-tcp-congestion", "");
+  for (const [flag, id] of [
+    ["-xray-fragment-packets", "xrayFragmentPackets"],
+    ["-xray-fragment-length", "xrayFragmentLength"],
+    ["-xray-fragment-interval", "xrayFragmentInterval"],
+    ["-xray-noise", "xrayNoise"],
+  ])
+    if ($(id)) $(id).value = take(flag, "");
   $("xrayLogLevel").value = take("-xray-log-level", "info");
   if ($("sshKeyFile")) $("sshKeyFile").value = take("-ssh-key-file", "");
   if ($("sshKeyPassphrase"))
@@ -202,3 +315,45 @@ applyArgs = (values) => {
   $("tlsVersion").value = i >= 0 ? values[i + 1] || "auto" : "auto";
   refreshDropdowns();
 };
+
+/* Keepalive preset wiring: choosing a preset fills the three fields;
+ * editing any field switches the preset back to Custom and shows the
+ * inactivity > interval*max validation inline. */
+function keepaliveFieldValues() {
+  return {
+    interval: $("sshKeepaliveInterval")?.value,
+    max: $("sshKeepaliveMax")?.value,
+    inactivity: $("sshInactivityTimeout")?.value,
+  };
+}
+function syncKeepalivePreset() {
+  const preset = $("sshKeepalivePreset");
+  if (!preset) return;
+  preset.value = TunnelNestProfileOptions.keepalivePresetFor(keepaliveFieldValues());
+  const error = TunnelNestProfileOptions.validateKeepalive(keepaliveFieldValues());
+  const box = $("sshKeepaliveError");
+  if (box) { box.hidden = !error; box.textContent = error || ""; }
+  for (const id of ["sshKeepaliveInterval", "sshKeepaliveMax", "sshInactivityTimeout"]) {
+    const input = $(id);
+    if (!input) continue;
+    if (error) input.setAttribute?.("aria-invalid", "true");
+    else input.removeAttribute?.("aria-invalid");
+  }
+  try { globalThis.TunnelNestDropdowns?.refresh?.(); } catch {}
+}
+{
+  const preset = document.getElementById?.("sshKeepalivePreset");
+  if (preset && !preset.dataset?.keepaliveWired) {
+    if (preset.dataset) preset.dataset.keepaliveWired = "1";
+    preset.addEventListener?.("change", () => {
+      const chosen = TunnelNestProfileOptions.keepalivePresets[preset.value];
+      if (!chosen) { syncKeepalivePreset(); return; }
+      $("sshKeepaliveInterval").value = chosen.interval;
+      $("sshKeepaliveMax").value = chosen.max;
+      $("sshInactivityTimeout").value = chosen.inactivity;
+      syncKeepalivePreset();
+    });
+    for (const id of ["sshKeepaliveInterval", "sshKeepaliveMax", "sshInactivityTimeout"])
+      document.getElementById?.(id)?.addEventListener?.("input", syncKeepalivePreset);
+  }
+}

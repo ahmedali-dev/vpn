@@ -6,6 +6,7 @@
 
 use super::attempt::AttemptCancelled;
 use super::attempt::run_once;
+use super::health::CachedExit;
 use super::preparation::EndpointCache;
 use super::preparation::prepare;
 use super::status::Reporter;
@@ -29,6 +30,119 @@ use tokio_util::sync::CancellationToken;
 /// Bounded core-process restarts that do not consume the reconnect budget.
 const CORE_RESTART_BUDGET: u32 = 2;
 
+/// Last successful transport-setup time per endpoint, kept in
+/// process across connection sessions so backup ordering works
+/// even when the profile database is unavailable (CLI runs,
+/// locked DB). Seeded from, and written back to, `app_settings`
+/// when the existing profile DB is present (see below).
+static ENDPOINT_LATENCY_MS: std::sync::OnceLock<
+    Mutex<std::collections::HashMap<(String, u16), u64>>,
+> = std::sync::OnceLock::new();
+
+fn endpoint_latency_memory() -> &'static Mutex<std::collections::HashMap<(String, u16), u64>> {
+    ENDPOINT_LATENCY_MS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// `app_settings` key for one endpoint's setup latency. The
+/// endpoint itself is hashed: profile args may be encrypted at
+/// rest, and a plaintext server hostname in app_settings would
+/// leak it outside that encryption. Only the latency (ms) is
+/// stored as the value.
+fn endpoint_latency_key(host: &str, port: u16) -> String {
+    use sha2::Digest;
+    format!(
+        "endpoint_latency_ms.{}",
+        hex::encode(sha2::Sha256::digest(format!("{host}:{port}").as_bytes()))
+    )
+}
+
+/// Load persisted setup latencies for `endpoints` from the
+/// profile DB at `path`. Best effort and read-only in effect:
+/// a missing DB file is never created from the connection path
+/// (the control service owns creating it, with its keyring and
+/// permissions), and any error yields whatever was read so far.
+fn load_endpoint_latencies(
+    path: &std::path::Path,
+    endpoints: &[(String, u16)],
+) -> std::collections::HashMap<(String, u16), u64> {
+    let mut out = std::collections::HashMap::new();
+    if !path.exists() {
+        return out;
+    }
+    let Ok(db) = rusqlite::Connection::open(path) else {
+        return out;
+    };
+    let _ = db.busy_timeout(Duration::from_millis(500));
+    for endpoint in endpoints {
+        let value: Result<String, _> = db.query_row(
+            "SELECT value FROM app_settings WHERE key=?",
+            [endpoint_latency_key(&endpoint.0, endpoint.1)],
+            |row| row.get(0),
+        );
+        if let Ok(raw) = value
+            && let Ok(ms) = raw.parse::<u64>()
+            && ms > 0
+        {
+            out.insert(endpoint.clone(), ms);
+        }
+    }
+    out
+}
+
+/// Persist one endpoint's setup latency in `app_settings`.
+/// Returns false (never errors) when the DB does not exist yet
+/// or the write fails: ordering then relies on the in-process
+/// memory above, and connecting must never fail over bookkeeping.
+fn persist_endpoint_latency(path: &std::path::Path, host: &str, port: u16, ms: u64) -> bool {
+    if ms == 0 || !path.exists() {
+        return false;
+    }
+    let Ok(db) = rusqlite::Connection::open(path) else {
+        return false;
+    };
+    let _ = db.busy_timeout(Duration::from_millis(500));
+    db.execute(
+        "INSERT INTO app_settings(key,value) VALUES(?,?) \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        rusqlite::params![endpoint_latency_key(host, port), ms.to_string()],
+    )
+    .is_ok()
+}
+
+/// Known setup latencies for `endpoints`: persisted values from
+/// previous app runs, overlaid with this process's fresher
+/// in-memory records.
+fn known_endpoint_latencies(
+    endpoints: &[(String, u16)],
+) -> std::collections::HashMap<(String, u16), u64> {
+    let mut known = crate::store::Store::default_path()
+        .map(|path| load_endpoint_latencies(&path, endpoints))
+        .unwrap_or_default();
+    if let Ok(memory) = endpoint_latency_memory().lock() {
+        for endpoint in endpoints {
+            if let Some(&ms) = memory.get(endpoint) {
+                known.insert(endpoint.clone(), ms);
+            }
+        }
+    }
+    known
+}
+
+/// Record a successful attempt's transport-setup time for the
+/// endpoint that served it, in memory and (best effort) in
+/// `app_settings`, so the next session orders backups by it.
+fn record_endpoint_latency(host: &str, port: u16, ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    if let Ok(mut memory) = endpoint_latency_memory().lock() {
+        memory.insert((host.to_string(), port), ms);
+    }
+    if let Ok(path) = crate::store::Store::default_path() {
+        persist_endpoint_latency(&path, host, port, ms);
+    }
+}
+
 pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -> Result<()> {
     ensure!(
         !c.tun() || is_admin(),
@@ -38,13 +152,46 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
     // about a sing-box left behind by a crashed previous process. Earliest
     // safe point in the session; never kills on uncertain identity.
     if let Some(warning) = super::tun_ownership::sweep_orphan_tun(&r).await {
-        let mut status = r.0.lock().unwrap();
+        let mut status = r.lock();
         if !status.recovery.is_object() {
             status.recovery = json!({});
         }
         status.recovery["orphanTunWarning"] = json!(warning);
     }
-    let (host, port, sni, setting, ca) = if c.mode() == "ssh" {
+    // Session DNS forwarder (TUN only): races primary+secondary
+    // resolvers through the tunnel; sing-box has no DNS failover.
+    // Owned here so it survives reconnects and the fail-closed TUN
+    // hold (queries then SERVFAIL fast instead of hanging 10s).
+    if c.tun() {
+        let resolvers: Vec<std::net::IpAddr> = c
+            .tun_dns_servers()
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        match super::dns_forwarder::start_dns_forwarder(
+            c.socks_port(),
+            resolvers,
+            cancel.clone(),
+            r.clone(),
+        )
+        .await
+        {
+            Ok(port) => {
+                c.flags
+                    .insert("dns-forwarder-port".into(), port.to_string());
+            }
+            Err(error) => {
+                r.event(
+                    "WARN",
+                    "DNS",
+                    format!(
+                        "DNS forwarder unavailable ({error:#}); sing-box will use the primary resolver only"
+                    ),
+                );
+            }
+        }
+    }
+    let (mut host, mut port, mut sni, setting, ca) = if c.mode() == "ssh" {
         (
             c.get("H", "").to_string(),
             c.number("P", 0)? as u16,
@@ -80,7 +227,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             String::new(),
         )
     };
-    r.0.lock().unwrap().connection =
+    r.lock().connection =
         json!({"server":transport::authority(&host,port),"sni":sni,"mode":c.mode()});
     r.event(
         "INFO",
@@ -97,7 +244,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         ),
     );
     {
-        let mut status = r.0.lock().unwrap();
+        let mut status = r.lock();
         status.connection["sshHost"] = json!(if c.mode() == "ssh" { host.as_str() } else { "" });
         status.connection["sshPort"] = json!(port);
         status.connection["tlsTrust"] = json!(if !c.get("v2ray-config", "").is_empty() {
@@ -123,6 +270,43 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
     // configured/insecure pins keep their existing strict behaviour.
     let mut cached_pin: Option<Option<String>> = None;
     let mut endpoint_cache: Option<EndpointCache> = None;
+    // Ordered endpoints (primary + backups) from the original
+    // config; rotation mutates -H/-P (or v2ray-addr/port) per
+    // attempt. Empty for share-link/custom profiles (no rotation).
+    let mut endpoints: Vec<(String, u16)> = c.endpoints().unwrap_or_default();
+    // Order backups by last successful transport-setup time
+    // (previous sessions / app runs); the primary always stays
+    // first and failover rotation rules are unchanged. Done
+    // once, before the first attempt: endpoint indices are then
+    // fixed for the session, which the endpoint cache and
+    // failover state rely on.
+    if endpoints.len() > 2 {
+        let latencies = known_endpoint_latencies(&endpoints);
+        let ordered_backups =
+            crate::recovery::order_backups_by_latency(&endpoints[1..], &latencies);
+        if ordered_backups != endpoints[1..] {
+            r.event(
+                "INFO",
+                "CONNECT",
+                format!(
+                    "Backup endpoints ordered by last successful setup time: {}; primary {}:{} stays first",
+                    ordered_backups
+                        .iter()
+                        .map(|(host, port)| match latencies.get(&(host.clone(), *port)) {
+                            Some(ms) => format!("{host}:{port} ({ms}ms)"),
+                            None => format!("{host}:{port} (unknown)"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    endpoints[0].0,
+                    endpoints[0].1
+                ),
+            );
+            endpoints[1..].clone_from_slice(&ordered_backups);
+        }
+    }
+    let mut failover = crate::recovery::EndpointFailover::new(endpoints.len());
+    let mut cached_exit: Option<CachedExit> = None;
     let mut tun_hold: Option<TunHold> = None;
     // Network generation for which a fail-closed cached-endpoint attempt
     // has already been made after a network change (escape hatch below).
@@ -191,6 +375,21 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         let _network_guard =
             crate::network::interrupt_on_change(network.clone(), attempt_cancel.clone());
         attempt += 1;
+        r.set_attempt(attempt);
+        // MTU auto-apply (opt-in): a stall-based suggestion is
+        // applied only here, on reconnect, and logged — never
+        // silently and never mid-session.
+        if let Some((mtu, true)) = r.mtu_suggestion()
+            && c.number("tun-mtu", 1500).unwrap_or(1500) > mtu
+        {
+            c.flags.insert("tun-mtu".into(), mtu.to_string());
+            r.mtu_applied(mtu);
+            r.event(
+                "WARN",
+                "TUN",
+                format!("mtu-auto-apply: using tun-mtu {mtu} from this reconnect after repeated large-transfer stalls"),
+            );
+        }
         let started = std::time::Instant::now();
         let mut connected_for = Duration::ZERO;
         let mut pin_from_cache = false;
@@ -201,13 +400,14 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         });
         r.health("connecting", "");
         if c.mode() == "ssh" {
-            let mut status = r.0.lock().unwrap();
+            let mut status = r.lock();
             status.connection["sshAuthenticated"] = json!(false);
             status.connection["sshTrust"] = json!("pending");
         }
-        r.0.lock().unwrap().checks = json!({"proxyHttps":"pending","systemDns":if c.tun(){"pending"}else{"not_applicable"},"systemIpv4":if c.tun(){"pending"}else{"not_applicable"},"ipv6":"not_verified"});
+        r.clear_exit_unverified();
+        r.lock().checks = json!({"proxyHttps":"pending","systemDns":if c.tun(){"pending"}else{"not_applicable"},"systemIpv4":if c.tun(){"pending"}else{"not_applicable"},"ipv6":"not_verified"});
         {
-            let mut status = r.0.lock().unwrap();
+            let mut status = r.lock();
             if !status.recovery.is_object() {
                 status.recovery = json!({});
             }
@@ -229,7 +429,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 // Rotate the dial address per attempt so a blackholed first
                 // address does not trap every retry (R-2). All candidates
                 // are already route-excluded, so this is TUN-hold safe.
-                cache.apply_rotated(&mut c, attempt - 1);
+                cache.apply_for_endpoint(&mut c, failover.current(), attempt - 1);
                 r.event(
                     "INFO",
                     "DNS",
@@ -239,7 +439,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             } else {
                 let cache = tokio::select! {
                     _ = attempt_cancel.cancelled() => Err(anyhow::Error::new(AttemptCancelled)),
-                    value = r.stage("DNS preparation", prepare(&mut c, &r, generation)) => value.context("upstream DNS preparation failed"),
+                    value = r.stage("DNS preparation", prepare(&mut c, &r, generation, &endpoints, failover.current())) => value.context("upstream DNS preparation failed"),
                 }?;
                 let excluded = cache.excluded.clone();
                 endpoint_cache = Some(cache);
@@ -249,11 +449,11 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 compatibility_pin.clone()
             } else if setting != "insecure" && cached_pin.is_some() {
                 pin_from_cache = true;
-                cached_pin.clone().expect("checked above")
+                cached_pin.clone().unwrap_or_default()
             } else {
                 let pin = tokio::select! {
                     _ = attempt_cancel.cancelled() => Err(anyhow::Error::new(AttemptCancelled)),
-                    value = r.stage("TLS discovery", async { tokio::time::timeout(Duration::from_secs(45), transport::resolve_pin(&host,port,&sni,&setting,&ca,c.get("tls-version","auto"))).await.context("TLS discovery timed out after 45s")? }) => value.context("TLS certificate discovery/verification failed"),
+                    value = r.stage("TLS discovery", async { tokio::time::timeout(Duration::from_secs(45), transport::resolve_pin_candidates(&host,port,c.get("dial-addresses",""),&sni,&setting,&ca,c.get("tls-version","auto"))).await.context("TLS discovery timed out after 45s")? }) => value.context("TLS certificate discovery/verification failed"),
                 }?;
                 if setting == "insecure" {
                     compatibility_pin = pin.clone();
@@ -272,6 +472,8 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 tofu_key.clone(),
                 &mut connected_for,
                 &mut tun_hold,
+                &format!("{host}:{port}"),
+                &mut cached_exit,
             )
             .await
         }
@@ -280,6 +482,31 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             Err(error) if error.is::<AttemptCancelled>() => Ok(()),
             other => other,
         };
+        // Record this endpoint's successful setup time (attempt
+        // start to verified connection, as measured by the
+        // reporter) for backup ordering next session. Only when
+        // this attempt actually connected, and only when backups
+        // exist to order. Bookkeeping only: never affects the
+        // connection or failover decisions in this session.
+        // Read startupMs in its own statement so the reporter
+        // lock is released before logging below.
+        let startup_ms = if connected_for > Duration::ZERO && endpoints.len() > 1 {
+            r.lock().recovery["startupMs"].as_u64().filter(|ms| *ms > 0)
+        } else {
+            None
+        };
+        if let Some(ms) = startup_ms
+            && endpoints.contains(&(host.clone(), port))
+        {
+            record_endpoint_latency(&host, port, ms);
+            r.event(
+                "INFO",
+                "CONNECT",
+                format!(
+                    "Recorded endpoint setup time for {host}:{port}: {ms}ms (orders backup endpoints next session)"
+                ),
+            );
+        }
         if cancel.is_cancelled() {
             break 'session match result {
                 Err(e) if crate::recovery::category(&e) == FailureCategory::Cleanup => Err(e),
@@ -301,9 +528,9 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             core_restarts_left = CORE_RESTART_BUDGET;
         }
         r.health("degraded", &error.to_string());
-        r.event(
-            "ERROR",
+        r.event_failure(
             "CONNECT",
+            crate::recovery::category(&error),
             format!(
                 "Attempt {attempt} failed after {}ms; connected={}ms: {error:#}",
                 started.elapsed().as_millis(),
@@ -311,7 +538,15 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             ),
         );
         if error.is::<crate::network::NetworkChanged>() {
-            retries = RetryPolicy::default();
+            // Do NOT reset the retry policy here: a network-change
+            // recovery is not a successful connection. Resetting
+            // let a flapping/self-triggered watcher restart the
+            // backoff at 2s forever and reset the consecutive
+            // failure count in the log (2 -> 1, live log
+            // 2026-12-18), feeding server rate limits. Only a
+            // >=60s healthy session restores the fast budget
+            // (RetryPolicy::failed), and the next failure counts
+            // from where the streak left off.
             r.event(
                 "INFO",
                 "RECONNECT",
@@ -324,6 +559,68 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             continue;
         }
         let category = crate::recovery::category(&error);
+        if connected > Duration::ZERO {
+            failover.connected(std::time::Instant::now());
+        }
+        // Endpoint failover: rotate ONLY on transport/connect
+        // failure (see EndpointFailover rules). Auth, host-key,
+        // TLS-trust and configuration failures never rotate. The
+        // endpoint cache already holds every endpoint's candidates
+        // and exclusions, so rotation needs no re-resolution and
+        // does not restart a held TUN. Log carries host:port only.
+        // Degraded escalation rotates even after a long session:
+        // the endpoint answers SSH but does not forward usefully.
+        let failover_connected = if crate::recovery::degraded_escalation(&error) {
+            Duration::ZERO
+        } else {
+            connected
+        };
+        if let Some(next) = failover.failed(
+            category,
+            permanent(&error),
+            failover_connected,
+            std::time::Instant::now(),
+        ) && let Some((next_host, next_port)) = endpoints.get(next).cloned()
+        {
+            r.event(
+                "WARN",
+                "CONNECT",
+                format!(
+                    "Endpoint failover: rotating from {host}:{port} to {next_host}:{next_port} after transport failure (endpoint {}/{})",
+                    next + 1,
+                    endpoints.len()
+                ),
+            );
+            if c.mode() == "ssh" {
+                c.flags.insert("H".into(), next_host.clone());
+                c.flags.insert("P".into(), next_port.to_string());
+                if c.get("S", "").is_empty() {
+                    sni = next_host.clone();
+                }
+            } else {
+                c.flags.insert("v2ray-addr".into(), next_host.clone());
+                c.flags.insert("v2ray-port".into(), next_port.to_string());
+            }
+            host = next_host;
+            port = next_port;
+            // Certificate/host identity is per-endpoint: rediscover
+            // the pin and re-verify exit for the new endpoint. The
+            // TOFU session key is deliberately NOT reset: a backup
+            // presenting a different host key is refused, not
+            // silently trusted.
+            cached_pin = None;
+            compatibility_pin = None;
+            cached_exit = None;
+            {
+                let mut status = r.lock();
+                status.connection["server"] = json!(transport::authority(&host, port));
+                status.connection["sni"] = json!(sni);
+                if c.mode() == "ssh" {
+                    status.connection["sshHost"] = json!(host);
+                    status.connection["sshPort"] = json!(port);
+                }
+            }
+        }
         // A cached auto pin that no longer matches means the certificate
         // rotated (or worse). Rediscover once with full verification against
         // the real hostname instead of stopping permanently; a mismatch on
@@ -349,7 +646,11 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         let delay = if terminal {
             None
         } else if rediscover_pin {
-            Some(Duration::from_secs(2))
+            Some(if connected >= Duration::from_secs(60) {
+                crate::recovery::NEAR_IMMEDIATE_RETRY
+            } else {
+                Duration::from_secs(2)
+            })
         } else if core_restart {
             core_restarts_left -= 1;
             r.event(
@@ -359,8 +660,19 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                     "Core process failure; restarting without consuming the retry budget ({core_restarts_left} core restart(s) left)"
                 ),
             );
-            Some(Duration::from_secs(2))
+            Some(if connected >= Duration::from_secs(60) {
+                crate::recovery::NEAR_IMMEDIATE_RETRY
+            } else {
+                Duration::from_secs(2)
+            })
+        } else if crate::recovery::server_closed_during_kex(&error) {
+            // Server closed during key exchange before presenting
+            // a host key: possible rate limit / max-sessions.
+            // Longer minimum backoff (5s doubling to 60s) instead
+            // of hammering at 2/4/8s.
+            Some(retries.failed_kex_disconnect(connected, rand::random::<f64>()))
         } else {
+            retries.note_non_kex_outcome();
             retries.failed(connected, rand::random::<f64>())
         };
         // In slow-retry mode without a held TUN, drop the endpoint cache so
@@ -375,14 +687,14 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             );
         }
         {
-            let mut status = r.0.lock().unwrap();
+            let mut status = r.lock();
             let reason: String = status
                 .redactor
                 .clean(&format!("{error:#}"))
                 .chars()
                 .take(4000)
                 .collect();
-            status.recovery["lastFailure"] = json!({"reason":reason,"terminal":terminal,"category":category,"troubleshooting":crate::recovery::troubleshooting(category),"at":chrono::Utc::now().to_rfc3339()});
+            status.recovery["lastFailure"] = json!({"reason":reason,"terminal":terminal,"category":category,"errorCode":category.code(),"troubleshooting":crate::recovery::troubleshooting(category),"at":chrono::Utc::now().to_rfc3339()});
             status.recovery["consecutiveFailures"] = json!(retries.failures());
             status.recovery["slowRetry"] = json!(retries.is_slow());
             if status.recovery["recoveryStartedAt"].is_null() {
@@ -405,9 +717,14 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             "WARN",
             "RECONNECT",
             format!(
-                "Retrying in {}ms; consecutive failures={}{}",
+                "Retrying in {}ms; consecutive failures={}{}{}",
                 delay.as_millis(),
                 retries.failures(),
+                if crate::recovery::server_closed_during_kex(&error) {
+                    " (server closed during key exchange; backing off, possible rate limit)"
+                } else {
+                    ""
+                },
                 if retries.is_slow() {
                     " (slow-retry mode, about every 60s until the network recovers; disconnect to stop)"
                 } else {
@@ -417,11 +734,16 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         );
         tokio::select! {
             _ = cancel.cancelled() => break 'session Ok(()),
-            _ = attempt_cancel.cancelled() => { retries = RetryPolicy::default(); },
+            // A network change during backoff wakes the retry
+            // immediately (the new network may work), but must not
+            // reset the failure streak/backoff state.
+            _ = attempt_cancel.cancelled() => {},
             _ = tokio::time::sleep(delay) => ()
         }
     };
 
+    r.failure_summary();
+    r.flush_logs(Duration::from_secs(2));
     // Belt and braces: no exit path may leave a held TUN installed.
     if let Some(hold) = tun_hold.take()
         && let Err(error) = hold.teardown(&r).await
@@ -429,4 +751,55 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         return Err(error);
     }
     result
+}
+
+#[cfg(test)]
+mod endpoint_latency_tests {
+    use super::*;
+    #[test]
+    fn latency_persists_in_app_settings_under_hashed_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("profiles.sqlite3");
+        // Missing DB: load is empty, persist is a no-op and must
+        // not create the file from the connection path.
+        assert!(load_endpoint_latencies(&path, &[("a.example".into(), 443)]).is_empty());
+        assert!(!persist_endpoint_latency(&path, "a.example", 443, 120));
+        assert!(!path.exists());
+        // Existing DB with the store's app_settings table.
+        let db = rusqlite::Connection::open(&path).expect("create db");
+        db.execute_batch("CREATE TABLE app_settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);")
+            .expect("schema");
+        drop(db);
+        assert!(persist_endpoint_latency(&path, "a.example", 443, 120));
+        assert!(persist_endpoint_latency(&path, "b.example", 8443, 45));
+        // Overwrite keeps the last successful value.
+        assert!(persist_endpoint_latency(&path, "a.example", 443, 99));
+        let loaded = load_endpoint_latencies(
+            &path,
+            &[
+                ("a.example".into(), 443),
+                ("b.example".into(), 8443),
+                ("c.example".into(), 443),
+            ],
+        );
+        assert_eq!(loaded.get(&("a.example".to_string(), 443)), Some(&99));
+        assert_eq!(loaded.get(&("b.example".to_string(), 8443)), Some(&45));
+        assert!(!loaded.contains_key(&("c.example".to_string(), 443)));
+        // The hostname itself is never stored (profile args may
+        // be encrypted at rest; app_settings must not leak it).
+        let db = rusqlite::Connection::open(&path).expect("reopen db");
+        let keys: Vec<String> = db
+            .prepare("SELECT key FROM app_settings")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("keys");
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|key| !key.contains("example")));
+        assert!(
+            keys.iter()
+                .all(|key| key.starts_with("endpoint_latency_ms."))
+        );
+    }
 }

@@ -1,0 +1,259 @@
+/* dialogs.css: dialogs, the profile editor, logs, command palette and toasts. */
+
+dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  width: min(600px, calc(100vw - 32px));
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--tn-radius-card);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+dialog[open] { display: flex; flex-direction: column; }
+dialog::backdrop { background: #070d18a6; }
+#connectionView, #settingsDialog { width: min(680px, calc(100vw - 32px)); }
+#logsDialog { width: min(940px, calc(100vw - 32px)); }
+#profileDeleteDialog, #legacyDeleteDialog { width: min(440px, calc(100vw - 32px)); }
+
+.editorBar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--line);
+}
+.editorBar h2 { flex: 1; }
+.editorBody, .importBody, .savedLogsBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  padding: 20px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.editorBody > *, .importBody > *, .savedLogsBody > * { flex: none; }
+.editorBody h3 { margin-top: 12px; padding-top: 16px; border-top: 1px solid var(--line); }
+.actions, .settingsActions, .shareResultActions, .notificationActions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* add connection */
+button.profileDropZone {
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 20px;
+  border: 1px dashed var(--line);
+  background: var(--soft);
+  color: var(--ink);
+}
+.profileDropZone small { font-weight: 400; }
+.isDragging, .profileDropZone.isDragging { outline: 2px dashed var(--accent); outline-offset: 2px; }
+#sharedPasswordRow { display: grid; gap: 6px; }
+.manualAdd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+}
+.manualAdd div { display: flex; gap: 8px; }
+.bulkReport { white-space: pre-line; font-size: 0.93em; }
+
+.actionEyebrow { padding: 6px 10px; font-size: 0.8em; color: var(--muted); }
+button.profileActionItem, .profileActionsMenu button.profileDropZone {
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: start;
+}
+button.profileActionItem:hover, .profileActionsMenu button.profileDropZone:hover { background: var(--soft); filter: none; }
+.actionSymbol { width: 20px; text-align: center; }
+
+/* profile editor */
+.clarityModeBadge { padding: 2px 10px; border-radius: 99px; background: var(--soft); font-size: 0.8em; font-weight: 600; }
+.clarityForm, .clarityBasics, .clarityProtocol, .clarityProtocol > div:not(.row), .clarityForm details, .sessionOnlyPanel, #shareSettings, .keepaliveFields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.clarityForm > *, .clarityForm details > * { flex: none; }
+.clarityForm details:not([open]) { display: block; }
+.clarityType { display: grid; gap: 6px; font-weight: 600; }
+.clarityTypeSwitch { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.clarityTypeSwitch button {
+  justify-content: flex-start;
+  min-width: 0;
+  padding: 10px 12px;
+  border-color: var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  text-align: start;
+}
+.clarityTypeSwitch button.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.clarityTypeSwitch small { font-weight: 400; }
+.clarityModeIcon { display: none; }
+.clarityNativeMode { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+details { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--tn-radius-control); }
+summary { cursor: pointer; font-weight: 600; }
+details[open] > summary { margin-bottom: 4px; }
+.sectiontitle { margin-top: 8px; }
+.sectiontitle span { display: none; }
+.row, .keepaliveGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; align-items: end; }
+.routingBuilder { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; align-items: end; }
+.editorStickyActions {
+  position: sticky;
+  bottom: -20px;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0 -20px -20px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+.editorStickyActions p { flex: 1 1 100%; }
+.editorStickyActions p:empty { display: none; }
+.editorStickyActions > div { display: flex; gap: 8px; }
+.editorDirty { margin-inline-end: auto; font-size: 0.86em; color: var(--amber); }
+
+/* share, settings, updates */
+.shareFormats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.shareFormats button { flex-direction: column; padding: 12px 6px; border-color: var(--line); background: var(--surface); color: var(--ink); }
+.shareFormats button[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.shareQRPanel { display: grid; justify-items: center; gap: 8px; }
+.shareQRPanel canvas { max-width: 100%; height: auto; image-rendering: pixelated; background: #fff; }
+.shortcutList { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.supportBundleRoute { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--tn-radius-control); }
+.supportBundleFiles { margin: 0; padding: 0; list-style: none; }
+pre {
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  border-radius: var(--tn-radius-control);
+  background: var(--soft);
+  font: 0.86em/1.6 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.releaseNotes:empty { display: none; }
+.supportBundlePreview { max-height: 240px; }
+
+/* saved logs */
+.savedLogsToolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.savedLogsToolbar > .customSelect { min-width: 170px; }
+.savedLogsToolbar input[type="search"] { flex: 1 1 200px; width: auto; }
+.savedLogsToolbar label { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+#savedLogsText, .savedLogTimeline { min-height: 220px; max-height: 46vh; overflow: auto; }
+.logTimelineAttempt { margin-bottom: 14px; }
+.logTimelineEvents { margin: 6px 0 0; padding-inline-start: 18px; font: 0.86em var(--mono); overflow-wrap: anywhere; }
+
+/* live connection log */
+#connectionLogDialog { z-index: 950; width: min(860px, calc(100vw - 32px)); height: min(640px, calc(100dvh - 32px)); }
+/* docked in the corner so the app stays usable while connecting */
+#connectionLogDialog:not(.isFullScreen) {
+  inset: auto 16px calc(var(--bar) + 12px) auto;
+  width: min(580px, calc(100vw - 32px));
+  height: min(400px, calc(100dvh - 120px));
+  margin: 0;
+}
+#connectionLogDialog.isFullScreen, #connectionLogDialog.expanded { width: calc(100vw - 16px); height: calc(100dvh - 16px); max-height: none; }
+.activityPanel { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 16px; }
+.activityHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.activityTitleGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#activityActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+.liveTag { font-size: 0.6em; font-weight: 700; color: var(--accent); }
+.connectionLogState { font: 0.8em var(--mono); color: var(--muted); }
+.connectionLogState[data-state="connected"] { color: var(--accent); }
+html[data-theme="dark"] :is(.liveTag, .connectionLogState[data-state="connected"]) { color: var(--mint); }
+.logFilters { display: flex; flex-wrap: wrap; gap: 6px; }
+.logFilters input { flex: 1 1 180px; width: auto; min-height: 36px; }
+.logFilters button { padding: 0 10px; border-color: var(--line); background: var(--surface); color: var(--muted); font-size: 0.82em; }
+.logFilters button.selected { background: var(--ink); color: var(--bg); }
+#logs { flex: 1; min-height: 0; }
+#activityActions .logClose { order: 9; }
+.follow { display: flex; align-items: center; gap: 8px; font-weight: 400; }
+.logBlock { display: flex; align-items: baseline; gap: 2px 10px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.logTime { color: var(--muted); }
+.logLevel { font-weight: 700; }
+.logBlock[data-level="WARN"] .logLevel { color: var(--amber); }
+.logBlock[data-level="ERROR"] .logLevel, .logBlock[data-level="ERROR"] .logText { color: var(--danger); }
+.logComponent { margin-inline-end: 8px; color: var(--muted); }
+.logText { flex: 1; min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+button.logCopy { min-height: 24px; align-self: center; padding: 0 6px; background: transparent; color: var(--muted); }
+
+/* command palette */
+#commandPalette { width: min(560px, calc(100vw - 32px)); margin-top: 12vh; }
+.paletteHead { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.paletteHead input { flex: 1; min-width: 0; border: 0; background: transparent; outline-offset: -2px; }
+.paletteList { max-height: 46vh; margin: 0; padding: 6px; overflow: auto; list-style: none; }
+.paletteItem { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.paletteItem.active kbd { color: inherit; }
+.paletteItem, .paletteEmpty { padding: 9px 12px; border-radius: var(--tn-radius-control); cursor: pointer; }
+.paletteItem.active { background: var(--accent); color: var(--accentInk); }
+.paletteItem.active small { color: inherit; }
+.paletteFoot { display: flex; gap: 16px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 0.82em; color: var(--muted); }
+
+/* toasts */
+.consoleToasts {
+  position: fixed;
+  z-index: 1100;
+  inset: auto 16px calc(var(--bar) + 12px) auto;
+  display: grid;
+  gap: 8px;
+  width: min(360px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.consoleToast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--tn-radius-control);
+  background: var(--ink);
+  color: var(--bg);
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+  animation: toastIn 0.18s ease-out;
+}
+.consoleToast[data-leaving] { opacity: 0; transition: opacity 0.2s; }
+.toastText { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; color: inherit; }
+.consoleToast.toast-error { background: #a61f31; color: #fff; }
+@keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
+
+@media (max-width: 640px) {
+  dialog, #connectionView, #settingsDialog, #logsDialog, #importDialog, #shareDialog, #connectionLogDialog, #connectionLogDialog.isFullScreen {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+  }
+  #profileDeleteDialog, #legacyDeleteDialog, #commandPalette { width: calc(100vw - 24px); height: fit-content; max-height: calc(100dvh - 24px); border: 1px solid var(--line); border-radius: var(--tn-radius-card); }
+  .editorBar { padding: 10px 14px; }
+  .editorBody, .importBody, .savedLogsBody { padding: 14px; }
+  .editorStickyActions { bottom: -14px; margin: 0 -14px -14px; padding: 10px 14px; }
+  #connectionLogDialog:not(.isFullScreen) { inset: auto 0 0; width: 100vw; height: 60dvh; border-top: 1px solid var(--line); }
+}

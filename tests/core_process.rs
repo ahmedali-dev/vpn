@@ -101,7 +101,7 @@ async fn bundled_dns_filters_ipv6_and_https_hints_without_breaking_a_records() {
         let mut c = Config::default();
         c.flags.insert("mode".into(), "ssh".into());
         c.flags.insert("ssh-ipv4-only".into(), ipv4.to_string());
-        let mut config = tun_config(&c, &[], std::env::consts::OS);
+        let mut config = tun_config(&c, &[], std::env::consts::OS).unwrap();
         // Exercise the production DNS policy through an unprivileged inbound.
         config["inbounds"] = serde_json::json!([{"type":"direct","listen":"127.0.0.1","listen_port":port,"network":"udp","override_address":"1.1.1.1","override_port":53}]);
         config["outbounds"][0]["server_port"] = proxy_port.into();
@@ -205,7 +205,8 @@ async fn generated_configs_pass_bundled_core_validation_when_available() {
         let platform = std::env::consts::OS;
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(
-            &serde_json::to_vec(&tun_config(&c, &["192.0.2.1/32".into()], platform)).unwrap(),
+            &serde_json::to_vec(&tun_config(&c, &["192.0.2.1/32".into()], platform).unwrap())
+                .unwrap(),
         )
         .unwrap();
         file.flush().unwrap();

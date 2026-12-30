@@ -17,6 +17,15 @@ impl fmt::Display for PermanentFailure {
     }
 }
 impl std::error::Error for PermanentFailure {}
+/// Permanent = retrying without a user/config change cannot succeed:
+/// authentication, identity (host key / certificate) and configuration
+/// failures, plus a local port already in use or an invalid argument.
+/// `PermissionDenied` and `NotFound` I/O errors are deliberately
+/// *retryable*: a transient firewall/AV block or a briefly-missing
+/// helper/socket must not stop reconnection forever. Callers that know
+/// the cause is really configuration (missing key file, unbindable
+/// privileged port, missing core binary) wrap it in
+/// [`PermanentFailure::Configuration`] explicitly.
 pub fn permanent(error: &anyhow::Error) -> bool {
     error.is::<PermanentFailure>()
         || error.chain().any(|e| {
@@ -24,10 +33,7 @@ pub fn permanent(error: &anyhow::Error) -> bool {
                 || e.downcast_ref::<std::io::Error>().is_some_and(|e| {
                     matches!(
                         e.kind(),
-                        std::io::ErrorKind::PermissionDenied
-                            | std::io::ErrorKind::AddrInUse
-                            | std::io::ErrorKind::InvalidInput
-                            | std::io::ErrorKind::NotFound
+                        std::io::ErrorKind::AddrInUse | std::io::ErrorKind::InvalidInput
                     )
                 })
         })
@@ -40,12 +46,56 @@ pub fn permanent(error: &anyhow::Error) -> bool {
 /// [`permanent`] and stopped by the orchestrator before consulting this
 /// policy, and the orchestrator waits offline instead of spending attempts
 /// while no physical network is present.
+/// Marker: the server closed the connection during SSH key
+/// exchange, before the host key was presented/verified (TLS had
+/// already verified). Live log 2026-12-18: after a reconnect loop,
+/// every attempt died this way in 113-145ms — the signature of a
+/// server-side rate limit / max-sessions / fail2ban triggered by
+/// rapid redials, not a trust failure. Classified transport
+/// (retryable, never permanent, never endpoint-failover-worthy
+/// beyond normal rules) but with a longer minimum backoff so the
+/// client stops feeding the limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerClosedDuringKex;
+impl fmt::Display for ServerClosedDuringKex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("server closed during key exchange; backing off (possible rate limit)")
+    }
+}
+impl std::error::Error for ServerClosedDuringKex {}
+/// Marker: connection restarted after a long DNS/HTTPS-degraded
+/// window while SSH liveness kept passing (degraded escalation).
+/// Endpoint failover may rotate on this even after a >=60s
+/// session, because the current endpoint is demonstrably not
+/// forwarding usefully; a fresh endpoint is the recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DegradedEscalation;
+impl fmt::Display for DegradedEscalation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("degraded escalation: DNS/HTTPS failing while SSH liveness passes")
+    }
+}
+impl std::error::Error for DegradedEscalation {}
+pub fn degraded_escalation(error: &anyhow::Error) -> bool {
+    error.is::<DegradedEscalation>() || error.chain().any(|e| e.is::<DegradedEscalation>())
+}
+pub fn server_closed_during_kex(error: &anyhow::Error) -> bool {
+    error.is::<ServerClosedDuringKex>() || error.chain().any(|e| e.is::<ServerClosedDuringKex>())
+}
+/// Minimum first retry after a kex disconnect; doubles per
+/// consecutive kex disconnect to the cap.
+pub const KEX_DISCONNECT_MIN_BACKOFF: Duration = Duration::from_secs(5);
+pub const KEX_DISCONNECT_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
 pub const FAST_RETRY_BUDGET: u32 = 5;
+/// First retry delay after a session that stayed healthy >=60s.
+pub const NEAR_IMMEDIATE_RETRY: Duration = Duration::from_millis(200);
 pub const SLOW_RETRY_BASE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct RetryPolicy {
     failures: u32,
+    kex_disconnects: u32,
 }
 impl RetryPolicy {
     /// A minute of connected service restores the fast budget.
@@ -54,7 +104,14 @@ impl RetryPolicy {
     /// reconnecting.
     pub fn failed(&mut self, connected: Duration, jitter: f64) -> Option<Duration> {
         if connected >= Duration::from_secs(60) {
-            self.failures = 0;
+            // A long healthy session that just lost transport (network
+            // switch, NAT expiry, server restart) usually recovers on
+            // an immediate redial; waiting the full 2s first backoff
+            // only extends the outage. First retry is near-immediate
+            // (<300ms); if it also fails, `connected` is ~0 next time
+            // and the normal exponential backoff applies from there.
+            self.failures = 1;
+            return Some(NEAR_IMMEDIATE_RETRY);
         }
         self.failures += 1;
         let jitter_factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
@@ -68,6 +125,37 @@ impl RetryPolicy {
     }
     pub fn failures(&self) -> u32 {
         self.failures
+    }
+    /// Failure was a server close during SSH key exchange (before
+    /// host-key verification): count it in the normal budget AND
+    /// apply the kex floor — first retry >=5s, doubling to 60s
+    /// with jitter while it repeats — instead of the normal
+    /// 2/4/8s cadence that keeps a rate limiter tripped. A long
+    /// healthy session still resets the normal budget, but the
+    /// kex floor applies regardless: the server just refused us.
+    pub fn failed_kex_disconnect(&mut self, connected: Duration, jitter: f64) -> Duration {
+        self.kex_disconnects += 1;
+        let normal = self
+            .failed(connected, jitter)
+            .unwrap_or(KEX_DISCONNECT_MIN_BACKOFF);
+        let shift = (self.kex_disconnects - 1).min(4);
+        let floor_base = (KEX_DISCONNECT_MIN_BACKOFF.as_secs() << shift)
+            .min(KEX_DISCONNECT_MAX_BACKOFF.as_secs());
+        let factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
+        // Jitter may only lengthen the floor, never shorten it
+        // below the minimum for this streak.
+        let floor = Duration::from_secs_f64(
+            (floor_base as f64 * factor.max(1.0)).min(KEX_DISCONNECT_MAX_BACKOFF.as_secs_f64()),
+        );
+        normal.max(floor)
+    }
+    /// Any non-kex outcome breaks the kex streak (the server let
+    /// us through key exchange again, or failed differently).
+    pub fn note_non_kex_outcome(&mut self) {
+        self.kex_disconnects = 0;
+    }
+    pub fn kex_disconnects(&self) -> u32 {
+        self.kex_disconnects
     }
     /// True once the fast budget is exhausted and slow (~60s) retries apply.
     pub fn is_slow(&self) -> bool {
@@ -116,6 +204,18 @@ pub enum ProbeFailureDecision {
     /// saturating the pipe queues the probe behind user data). The
     /// tunnel is provably alive; the failure does not count.
     SuppressedUnderLoad,
+    /// Probe failed while upload saturates the pipe, but an
+    /// independent SSH-layer liveness reply (keepalive global
+    /// request) confirmed the server is answering. Upload bytes
+    /// alone never suppress (they are counted on local socket read
+    /// and flow into a black hole); upload + SSH reply does. The
+    /// failure does not count, health stays degraded.
+    SuppressedUploadLiveness,
+    /// Probe (HTTPS/DNS leg) failed but SSH liveness confirmed the
+    /// server is answering: DNS/forwarding degraded, transport
+    /// alive. Suppressed only inside the monitor's bounded
+    /// degraded window; after it expires failures count again.
+    SuppressedLiveness,
 }
 
 #[derive(Default)]
@@ -137,7 +237,13 @@ impl HealthGate {
     /// proof of life than a probe). Restart requires failed probes
     /// *and* stalled traffic, so blackhole detection when idle or
     /// stalled is unchanged. `traffic` is `None` when byte counters
-    /// are unavailable (Xray mode), which keeps the old behaviour.
+    /// are unavailable (Xray mode without a working stats poller),
+    /// which keeps the old behaviour.
+    ///
+    /// Callers must pass **download** bytes only. Upload is counted
+    /// when the local socket is read, so an application uploading into
+    /// a dead tunnel keeps "moving" bytes that never arrive; only
+    /// bytes received from the tunnel prove the path is alive.
     pub fn failed_with_traffic(
         &mut self,
         traffic: Option<(u64, Duration)>,
@@ -154,8 +260,47 @@ impl HealthGate {
             ProbeFailureDecision::Counted
         }
     }
+    /// Upload-load failure handling (speed-test upload fix).
+    ///
+    /// Symmetric to the download gate: during a saturating upload
+    /// (speed-test upload phase) download is ~0 and the HTTPS probe
+    /// queues behind bulk data, so download-only proof counted
+    /// three failures and restarted a healthy tunnel. Upload bytes
+    /// alone must NOT suppress — they are counted when the local
+    /// socket is read and keep flowing into a black-holed tunnel
+    /// until the SSH window fills. Suppression therefore requires
+    /// BOTH saturating upload throughput AND an independent
+    /// SSH-layer proof (`liveness_confirmed`: a keepalive
+    /// global-request reply received from the server after the
+    /// probe failed). Upload + no SSH reply counts toward restart
+    /// exactly like stalled traffic, preserving black-hole
+    /// detection during uploads.
+    pub fn failed_with_upload_liveness(
+        &mut self,
+        upload: Option<(u64, Duration)>,
+        liveness_confirmed: bool,
+    ) -> ProbeFailureDecision {
+        if liveness_confirmed
+            && let Some((bytes_moved, window)) = upload
+            && traffic_proves_liveness(bytes_moved, window)
+        {
+            self.failures = 0;
+            return ProbeFailureDecision::SuppressedUploadLiveness;
+        }
+        if self.failed() {
+            ProbeFailureDecision::Restart
+        } else {
+            ProbeFailureDecision::Counted
+        }
+    }
     pub fn recovered(&mut self) {
         self.failures = 0;
+    }
+    /// Liveness-confirmed degraded failure: reset the count (the
+    /// monitor bounds how long this suppression may continue).
+    pub fn failed_with_liveness(&mut self) -> ProbeFailureDecision {
+        self.failures = 0;
+        ProbeFailureDecision::SuppressedLiveness
     }
     pub fn failures(&self) -> u32 {
         self.failures
@@ -200,10 +345,11 @@ mod tests {
         // Jitter stays within +/-20% of 60s.
         assert_eq!(p.failed(Duration::ZERO, 0.0), Some(Duration::from_secs(48)));
         assert_eq!(p.failed(Duration::ZERO, 1.0), Some(Duration::from_secs(72)));
-        // A minute of service restores the fast budget even from slow mode.
+        // A minute of service restores the fast budget even from slow
+        // mode, and the first retry is near-immediate.
         assert_eq!(
             p.failed(Duration::from_secs(60), 0.5),
-            Some(Duration::from_secs(2))
+            Some(NEAR_IMMEDIATE_RETRY)
         );
         assert!(!p.is_slow());
     }
@@ -228,9 +374,13 @@ mod tests {
         }
         assert_eq!(
             p.failed(Duration::from_secs(60), 0.5),
-            Some(Duration::from_secs(2))
+            Some(NEAR_IMMEDIATE_RETRY)
         );
         assert_eq!(p.failures(), 1);
+        // If the near-immediate retry also fails (no healthy session
+        // since), exponential backoff resumes instead of hammering.
+        assert_eq!(p.failed(Duration::ZERO, 0.5), Some(Duration::from_secs(4)));
+        assert_eq!(p.failed(Duration::ZERO, 0.5), Some(Duration::from_secs(8)));
     }
     #[test]
     fn short_connection_does_not_reset_budget_and_jitter_is_bounded() {
@@ -244,6 +394,53 @@ mod tests {
             Some(Duration::from_millis(4800))
         );
         assert_eq!(p.failures(), 2);
+    }
+    #[test]
+    fn kex_disconnect_backoff_has_floor_and_grows() {
+        let mut p = RetryPolicy::default();
+        // First kex close: >=5s even with minimum jitter, not 2s.
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 0.0),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 0.5),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 0.5),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 0.5),
+            Duration::from_secs(40)
+        );
+        // Cap 60s, jitter never exceeds it.
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 1.0),
+            Duration::from_secs(60)
+        );
+        assert_eq!(p.kex_disconnects(), 5);
+        // Marker detection survives context; not permanent.
+        let error = anyhow::Error::new(ServerClosedDuringKex)
+            .context("SSH key exchange or host-key verification failed");
+        assert!(server_closed_during_kex(&error));
+        assert!(!permanent(&error));
+        // A non-kex outcome breaks the kex streak; the floor
+        // restarts at 5s, though the normal slow-retry budget
+        // (already exhausted here) still dominates the delay.
+        p.note_non_kex_outcome();
+        assert_eq!(p.kex_disconnects(), 0);
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 0.0),
+            Duration::from_secs(48)
+        );
+        // Fresh policy: floor is exactly the 5s minimum.
+        let mut fresh = RetryPolicy::default();
+        assert_eq!(
+            fresh.failed_kex_disconnect(Duration::ZERO, 0.0),
+            Duration::from_secs(5)
+        );
     }
     #[test]
     fn health_requires_three_consecutive_failures() {
@@ -289,6 +486,46 @@ mod tests {
         assert_eq!(x.failed_with_traffic(None), ProbeFailureDecision::Restart);
     }
     #[test]
+    fn upload_suppresses_only_with_ssh_liveness_proof() {
+        let upload = Some((8 * 1024 * 1024, Duration::from_secs(9)));
+        // Saturating upload + SSH reply: suppressed, count resets,
+        // however many probe failures in a row (speed-test upload).
+        let mut h = HealthGate::default();
+        for _ in 0..10 {
+            assert_eq!(
+                h.failed_with_upload_liveness(upload, true),
+                ProbeFailureDecision::SuppressedUploadLiveness
+            );
+            assert_eq!(h.failures(), 0);
+        }
+        // Same upload, no SSH reply (black hole: local reads keep
+        // counting, server never answers): counts and restarts.
+        let mut h = HealthGate::default();
+        assert_eq!(
+            h.failed_with_upload_liveness(upload, false),
+            ProbeFailureDecision::Counted
+        );
+        assert_eq!(
+            h.failed_with_upload_liveness(upload, false),
+            ProbeFailureDecision::Counted
+        );
+        assert_eq!(
+            h.failed_with_upload_liveness(upload, false),
+            ProbeFailureDecision::Restart
+        );
+        // SSH reply but no saturating upload: not suppression
+        // evidence for a failed probe (idle failure still counts).
+        let mut h = HealthGate::default();
+        assert_eq!(
+            h.failed_with_upload_liveness(Some((120, Duration::from_secs(9))), true),
+            ProbeFailureDecision::Counted
+        );
+        assert_eq!(
+            h.failed_with_upload_liveness(None, true),
+            ProbeFailureDecision::Counted
+        );
+    }
+    #[test]
     fn traffic_proof_thresholds_ignore_probe_chatter_and_old_downloads() {
         // Probe's own few KiB through the counters: not proof.
         assert!(!traffic_proves_liveness(4 * 1024, Duration::from_secs(5)));
@@ -316,6 +553,110 @@ mod tests {
         assert!(permanent(
             &std::io::Error::from(std::io::ErrorKind::AddrInUse).into()
         ));
+        assert!(permanent(
+            &std::io::Error::from(std::io::ErrorKind::InvalidInput).into()
+        ));
+        // Transient firewall/AV denial or a briefly missing file/helper
+        // is retryable, not a reason to stop reconnecting forever.
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+        ] {
+            assert!(!permanent(&std::io::Error::from(kind).into()), "{kind:?}");
+            // ...unless the caller knows it is configuration.
+            let config = anyhow::Error::new(std::io::Error::from(kind))
+                .context(PermanentFailure::Configuration);
+            assert!(permanent(&config), "{kind:?}");
+        }
+        // Auth/trust stay permanent.
+        for kind in [PermanentFailure::Authentication, PermanentFailure::Identity] {
+            assert!(permanent(&anyhow::anyhow!("nope").context(kind)));
+        }
+    }
+}
+
+/// Exponential backoff for SSH pool replenishment: 5s doubling to a
+/// 120s cap, jittered +/-20% by a caller-supplied factor (deterministic
+/// in tests, like [`RetryPolicy`]). A server that is refusing extra
+/// sessions (session limit, rate limit) must not be hammered every 5s
+/// for the whole connection, and the log must not WARN on every retry:
+/// [`ReplenishBackoff::log_due`] allows the first failure, then a
+/// periodic summary. Success resets everything.
+#[derive(Default)]
+pub struct ReplenishBackoff {
+    failures: u32,
+}
+pub const REPLENISH_BACKOFF_BASE: Duration = Duration::from_secs(5);
+pub const REPLENISH_BACKOFF_CAP: Duration = Duration::from_secs(120);
+impl ReplenishBackoff {
+    /// Records one failed replenishment attempt and returns the delay
+    /// before the next attempt: 5, 10, 20, 40, 80, 120, 120... seconds
+    /// (before jitter).
+    pub fn failed(&mut self, jitter: f64) -> Duration {
+        self.failures += 1;
+        let shift = (self.failures - 1).min(5);
+        let base = (REPLENISH_BACKOFF_BASE.as_secs() << shift).min(REPLENISH_BACKOFF_CAP.as_secs());
+        let factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
+        Duration::from_secs_f64((base as f64 * factor).min(REPLENISH_BACKOFF_CAP.as_secs_f64()))
+    }
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+    /// Whether this failure should be logged: the first one, then a
+    /// summary every 10 failures or once 120s passed since the last
+    /// log line, whichever the caller observes first.
+    pub fn log_due(&self, since_last_log: Duration) -> bool {
+        self.failures <= 1
+            || self.failures.is_multiple_of(10)
+            || since_last_log >= REPLENISH_BACKOFF_CAP
+    }
+    pub fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
+
+#[cfg(test)]
+mod replenish_tests {
+    use super::*;
+    #[test]
+    fn replenish_backoff_doubles_to_cap_and_resets() {
+        let mut b = ReplenishBackoff::default();
+        let delays: Vec<u64> = (0..8).map(|_| b.failed(0.5).as_secs()).collect();
+        assert_eq!(delays, vec![5, 10, 20, 40, 80, 120, 120, 120]);
+        assert_eq!(b.failures(), 8);
+        // Jitter is bounded and never exceeds the cap.
+        let mut b = ReplenishBackoff::default();
+        for _ in 0..20 {
+            assert!(b.failed(1.0) <= REPLENISH_BACKOFF_CAP);
+        }
+        assert_eq!(
+            ReplenishBackoff::default().failed(0.0),
+            Duration::from_secs(4)
+        );
+        b.reset();
+        assert_eq!(b.failures(), 0);
+        assert_eq!(b.failed(0.5), Duration::from_secs(5));
+    }
+    #[test]
+    fn replenish_log_is_first_then_periodic_summary() {
+        let mut b = ReplenishBackoff::default();
+        b.failed(0.5);
+        assert!(b.log_due(Duration::ZERO), "first failure logs");
+        for _ in 0..8 {
+            b.failed(0.5);
+            assert!(
+                !b.log_due(Duration::from_secs(30)),
+                "failures 2..=9 stay quiet"
+            );
+        }
+        b.failed(0.5);
+        assert_eq!(b.failures(), 10);
+        assert!(b.log_due(Duration::ZERO), "10th failure summarises");
+        b.failed(0.5);
+        assert!(
+            b.log_due(Duration::from_secs(121)),
+            "stale summary logs again"
+        );
     }
 }
 
@@ -337,6 +678,64 @@ pub enum FailureCategory {
 impl fmt::Display for FailureCategory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?} stage failed", self)
+    }
+}
+impl FailureCategory {
+    /// Stable, greppable error code for logs and support reports.
+    /// Codes are part of the log format: never rename one, only add.
+    /// `Identity` covers both SSH host-key and TLS certificate
+    /// identity failures; the log line's component/message says
+    /// which. Authentication covers SSH password/key and core
+    /// credential rejection.
+    pub fn code(self) -> &'static str {
+        match self {
+            FailureCategory::Configuration => "E-CONFIG",
+            FailureCategory::Dns => "E-DNS",
+            FailureCategory::Tls => "E-TLS-TRUST",
+            FailureCategory::Ssh => "E-TRANSPORT",
+            FailureCategory::Authentication => "E-SSH-AUTH",
+            FailureCategory::Identity => "E-HOSTKEY",
+            FailureCategory::Routing => "E-TUN",
+            FailureCategory::Core => "E-CORE",
+            FailureCategory::Connectivity => "E-TRANSPORT",
+            FailureCategory::Cleanup => "E-TUN",
+        }
+    }
+    /// Short remediation paired with [`Self::code`] in failure log
+    /// lines. The longer user-facing text is [`troubleshooting`].
+    pub fn remediation(self) -> &'static str {
+        match self {
+            FailureCategory::Configuration => {
+                "fix the named profile setting; retrying unchanged will fail the same way"
+            }
+            FailureCategory::Dns => {
+                "check the tunnel DNS server or set a secondary; never fall back to the local resolver in TUN mode"
+            }
+            FailureCategory::Tls => {
+                "confirm SNI/certificate pin match the server; never accept an unverified certificate"
+            }
+            FailureCategory::Ssh => {
+                "check the server is reachable on the configured port and no captive portal intercepts it"
+            }
+            FailureCategory::Authentication => {
+                "re-check the username/password, key or UUID; retrying will not fix rejected credentials"
+            }
+            FailureCategory::Identity => {
+                "verify the new host key/certificate out of band before trusting it"
+            }
+            FailureCategory::Routing => {
+                "disconnect to remove TUN routes, check for another VPN owning the default route, confirm admin approval"
+            }
+            FailureCategory::Core => {
+                "check the core log lines above and that the bundled core matches this build"
+            }
+            FailureCategory::Connectivity => {
+                "check the physical network or try another; TunnelNest keeps retrying automatically"
+            }
+            FailureCategory::Cleanup => {
+                "inspect remaining adapters/routes and restart TunnelNest before reconnecting"
+            }
+        }
     }
 }
 impl std::error::Error for FailureCategory {}
@@ -476,6 +875,78 @@ impl FailoverPolicy {
         }
     }
 }
+/// Stall-based TUN MTU suggestion (Phase 3, item 4.4).
+///
+/// Active path-MTU probing (DF ping / MSS observation) is not
+/// portable or safe to run against arbitrary paths from inside a
+/// fail-closed TUN, so TunnelNest infers a possible MTU black hole
+/// from behaviour instead: repeated large transfers that move a
+/// substantial amount of data and then stall (half-close/idle
+/// timeout after >= 1 MiB downloaded on one connection) are the
+/// classic symptom. After [`MtuSuggester::STALLS_TO_SUGGEST`] such
+/// stalls in one session it suggests stepping `tun-mtu` down
+/// 1500 -> 1400 -> 1280. It never changes the MTU by itself: the
+/// caller logs/UI-suggests, and only applies automatically when
+/// the user enabled `-mtu-auto-apply` (next reconnect).
+#[derive(Debug, Clone)]
+pub struct MtuSuggester {
+    current_mtu: u32,
+    stalls: u32,
+    suggested: Option<u32>,
+}
+impl MtuSuggester {
+    pub const STALLS_TO_SUGGEST: u32 = 3;
+    /// A stalled connection only counts when it had already moved
+    /// at least this many downloaded bytes (a large transfer, not
+    /// a small request that timed out for other reasons).
+    pub const MIN_STALL_BYTES: u64 = 1024 * 1024;
+    pub fn new(current_mtu: u32) -> Self {
+        Self {
+            current_mtu,
+            stalls: 0,
+            suggested: None,
+        }
+    }
+    pub fn stalls(&self) -> u32 {
+        self.stalls
+    }
+    pub fn suggested(&self) -> Option<u32> {
+        self.suggested
+    }
+    /// Next lower MTU step, or `None` at/below the 1280 floor.
+    pub fn next_mtu(current: u32) -> Option<u32> {
+        if current > 1400 {
+            Some(1400)
+        } else if current > 1280 {
+            Some(1280)
+        } else {
+            None
+        }
+    }
+    /// Records one forwarded connection ending. `stalled` is true
+    /// for half-close/idle timeouts. Returns the suggested MTU
+    /// exactly once, when the stall threshold is reached.
+    /// Marks a suggestion applied (auto-apply on reconnect): the
+    /// stall counter resets so further stalls can suggest the
+    /// next step down (1400 -> 1280).
+    pub fn applied(&mut self, mtu: u32) {
+        self.current_mtu = mtu;
+        self.stalls = 0;
+        self.suggested = None;
+    }
+    pub fn record(&mut self, downloaded: u64, stalled: bool) -> Option<u32> {
+        if !stalled || downloaded < Self::MIN_STALL_BYTES || self.suggested.is_some() {
+            return None;
+        }
+        self.stalls += 1;
+        if self.stalls < Self::STALLS_TO_SUGGEST {
+            return None;
+        }
+        self.suggested = Self::next_mtu(self.current_mtu);
+        self.suggested
+    }
+}
+
 pub fn stage_category(name: &str) -> FailureCategory {
     if name.starts_with("DNS") {
         FailureCategory::Dns
@@ -585,5 +1056,309 @@ mod failover_tests {
             .context("proxy health check failed");
         assert_eq!(category(&error), FailureCategory::Dns);
         assert!(troubleshooting(FailureCategory::Dns).contains("secondary DNS"));
+    }
+}
+
+/// Order backup endpoints by their last successful
+/// transport-setup time (milliseconds), fastest first. Backups
+/// with no recorded latency keep their configured relative order
+/// after every measured backup (stable sort), and equal
+/// latencies keep configured order too. The primary is not part
+/// of `backups` and always stays first: this only decides which
+/// backup failover tries first, never whether failover happens
+/// (see [`EndpointFailover`] for the rotation rules).
+pub fn order_backups_by_latency(
+    backups: &[(String, u16)],
+    latency_ms: &std::collections::HashMap<(String, u16), u64>,
+) -> Vec<(String, u16)> {
+    let mut ordered = backups.to_vec();
+    // Stable sort: unknown (1, MAX) after known (0, ms); ties and
+    // unknowns retain configured order.
+    ordered.sort_by_key(|endpoint| match latency_ms.get(endpoint) {
+        Some(&ms) => (0u8, ms),
+        None => (1u8, u64::MAX),
+    });
+    ordered
+}
+
+/// How long a backup endpoint must serve before a later transport
+/// failure prefers returning to the primary over advancing further.
+pub const PRIMARY_RETURN_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// Ordered endpoint failover for one profile (`-backup-endpoints`).
+///
+/// Rotation rules (security-critical):
+/// - Rotate ONLY on transport/connect failure: categories
+///   Connectivity, Dns, Ssh and non-permanent Tls (handshake timeout /
+///   reset). Authentication, Identity (host-key / TLS-trust),
+///   Configuration, Routing, Core and Cleanup never rotate: hopping
+///   endpoints must not mask a credential or trust problem, and a
+///   backup presenting a different identity is refused by the normal
+///   verification on that endpoint, not skipped past.
+/// - A session that stayed connected >=60s and then dropped does not
+///   rotate immediately: the near-immediate retry goes to the same
+///   endpoint first (it just worked); rotation happens if that retry
+///   then fails before connecting.
+/// - After a backup serves successfully, it keeps serving (a healthy
+///   connection is never dropped just to probe the primary). Once
+///   [`PRIMARY_RETURN_COOLDOWN`] has passed since the backup success,
+///   the next transport failure returns to the primary instead of
+///   advancing to the next backup.
+#[derive(Debug, Clone)]
+pub struct EndpointFailover {
+    endpoints: usize,
+    current: usize,
+    backup_success_at: Option<std::time::Instant>,
+}
+impl EndpointFailover {
+    pub fn new(endpoints: usize) -> Self {
+        Self {
+            endpoints: endpoints.max(1),
+            current: 0,
+            backup_success_at: None,
+        }
+    }
+    pub fn current(&self) -> usize {
+        self.current
+    }
+    pub fn has_backups(&self) -> bool {
+        self.endpoints > 1
+    }
+    /// Record a verified connection on the current endpoint.
+    pub fn connected(&mut self, now: std::time::Instant) {
+        if self.current > 0 {
+            self.backup_success_at = Some(now);
+        } else {
+            self.backup_success_at = None;
+        }
+    }
+    /// Decide rotation after a failed attempt. Returns the new
+    /// endpoint index when rotating.
+    pub fn failed(
+        &mut self,
+        category: FailureCategory,
+        is_permanent: bool,
+        connected_for: Duration,
+        now: std::time::Instant,
+    ) -> Option<usize> {
+        if !self.has_backups() || is_permanent {
+            return None;
+        }
+        if !matches!(
+            category,
+            FailureCategory::Connectivity
+                | FailureCategory::Dns
+                | FailureCategory::Ssh
+                | FailureCategory::Tls
+        ) {
+            return None;
+        }
+        if connected_for >= Duration::from_secs(60) {
+            return None;
+        }
+        let return_to_primary = self.current > 0
+            && self
+                .backup_success_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= PRIMARY_RETURN_COOLDOWN);
+        self.current = if return_to_primary {
+            0
+        } else {
+            (self.current + 1) % self.endpoints
+        };
+        if self.current == 0 {
+            self.backup_success_at = None;
+        }
+        Some(self.current)
+    }
+}
+
+#[cfg(test)]
+mod endpoint_failover_tests {
+    use super::*;
+    #[test]
+    fn rotates_only_on_transport_failures() {
+        let now = std::time::Instant::now();
+        for category in [
+            FailureCategory::Connectivity,
+            FailureCategory::Dns,
+            FailureCategory::Ssh,
+            FailureCategory::Tls,
+        ] {
+            let mut f = EndpointFailover::new(3);
+            assert_eq!(
+                f.failed(category, false, Duration::ZERO, now),
+                Some(1),
+                "{category:?}"
+            );
+        }
+        for category in [
+            FailureCategory::Authentication,
+            FailureCategory::Identity,
+            FailureCategory::Configuration,
+            FailureCategory::Routing,
+            FailureCategory::Core,
+            FailureCategory::Cleanup,
+        ] {
+            let mut f = EndpointFailover::new(3);
+            assert_eq!(
+                f.failed(category, false, Duration::ZERO, now),
+                None,
+                "{category:?}"
+            );
+            assert_eq!(f.current(), 0);
+        }
+        // Permanent always blocks, even in a transport category.
+        let mut f = EndpointFailover::new(3);
+        assert_eq!(
+            f.failed(FailureCategory::Tls, true, Duration::ZERO, now),
+            None
+        );
+        // No backups: never rotates.
+        let mut f = EndpointFailover::new(1);
+        assert_eq!(
+            f.failed(FailureCategory::Connectivity, false, Duration::ZERO, now),
+            None
+        );
+    }
+    #[test]
+    fn long_healthy_session_retries_same_endpoint_first() {
+        let now = std::time::Instant::now();
+        let mut f = EndpointFailover::new(2);
+        assert_eq!(
+            f.failed(
+                FailureCategory::Connectivity,
+                false,
+                Duration::from_secs(3600),
+                now
+            ),
+            None
+        );
+        // The retry then fails before connecting: now rotate.
+        assert_eq!(
+            f.failed(FailureCategory::Connectivity, false, Duration::ZERO, now),
+            Some(1)
+        );
+    }
+    #[test]
+    fn backup_success_then_cooldown_returns_to_primary() {
+        let now = std::time::Instant::now();
+        let mut f = EndpointFailover::new(3);
+        assert_eq!(
+            f.failed(FailureCategory::Connectivity, false, Duration::ZERO, now),
+            Some(1)
+        );
+        f.connected(now);
+        // Failure soon after backup success: advance to next backup.
+        assert_eq!(
+            f.failed(
+                FailureCategory::Connectivity,
+                false,
+                Duration::ZERO,
+                now + Duration::from_secs(60)
+            ),
+            Some(2)
+        );
+        f.connected(now + Duration::from_secs(60));
+        // Failure after the cooldown: return to primary.
+        assert_eq!(
+            f.failed(
+                FailureCategory::Connectivity,
+                false,
+                Duration::ZERO,
+                now + Duration::from_secs(60) + PRIMARY_RETURN_COOLDOWN
+            ),
+            Some(0)
+        );
+        // Wrap-around without success: 0 -> 1 -> 2 -> 0.
+        let mut f = EndpointFailover::new(3);
+        for expected in [1, 2, 0] {
+            assert_eq!(
+                f.failed(FailureCategory::Connectivity, false, Duration::ZERO, now),
+                Some(expected)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod backup_latency_order_tests {
+    use super::*;
+    fn ep(host: &str) -> (String, u16) {
+        (host.to_string(), 443)
+    }
+    #[test]
+    fn measured_backups_sort_fastest_first_unknown_last_stably() {
+        let backups = vec![ep("a"), ep("b"), ep("c"), ep("d"), ep("e")];
+        let latency = std::collections::HashMap::from([
+            (ep("c"), 300u64),
+            (ep("a"), 900u64),
+            (ep("e"), 300u64),
+        ]);
+        // c/e tie at 300ms: configured order kept (c before e).
+        // b/d unknown: after measured, configured order kept.
+        assert_eq!(
+            order_backups_by_latency(&backups, &latency),
+            vec![ep("c"), ep("e"), ep("a"), ep("b"), ep("d")]
+        );
+    }
+    #[test]
+    fn no_measurements_preserves_configured_order() {
+        let backups = vec![ep("a"), ep("b")];
+        assert_eq!(
+            order_backups_by_latency(&backups, &std::collections::HashMap::new()),
+            backups
+        );
+        assert!(order_backups_by_latency(&[], &std::collections::HashMap::new()).is_empty());
+        // Latency for a different port does not count as measured.
+        let latency = std::collections::HashMap::from([(("a".to_string(), 8443u16), 10u64)]);
+        assert_eq!(order_backups_by_latency(&backups, &latency), backups);
+    }
+}
+
+#[cfg(test)]
+mod phase3_code_and_mtu_tests {
+    use super::*;
+    #[test]
+    fn error_codes_are_stable_and_cover_every_category() {
+        let expected = [
+            (FailureCategory::Configuration, "E-CONFIG"),
+            (FailureCategory::Dns, "E-DNS"),
+            (FailureCategory::Tls, "E-TLS-TRUST"),
+            (FailureCategory::Ssh, "E-TRANSPORT"),
+            (FailureCategory::Authentication, "E-SSH-AUTH"),
+            (FailureCategory::Identity, "E-HOSTKEY"),
+            (FailureCategory::Routing, "E-TUN"),
+            (FailureCategory::Core, "E-CORE"),
+            (FailureCategory::Connectivity, "E-TRANSPORT"),
+            (FailureCategory::Cleanup, "E-TUN"),
+        ];
+        for (category, code) in expected {
+            assert_eq!(category.code(), code);
+            assert!(!category.remediation().is_empty());
+            assert!(!troubleshooting(category).is_empty());
+        }
+    }
+    #[test]
+    fn mtu_suggestion_needs_repeated_large_stalls_and_steps_down() {
+        let mut s = MtuSuggester::new(1500);
+        // Small or clean connections never count.
+        assert_eq!(s.record(10 * 1024 * 1024, false), None);
+        assert_eq!(s.record(1024, true), None);
+        assert_eq!(s.stalls(), 0);
+        assert_eq!(s.record(2 * 1024 * 1024, true), None);
+        assert_eq!(s.record(2 * 1024 * 1024, true), None);
+        assert_eq!(s.record(2 * 1024 * 1024, true), Some(1400));
+        // Suggested exactly once.
+        assert_eq!(s.record(2 * 1024 * 1024, true), None);
+        assert_eq!(s.suggested(), Some(1400));
+        // Steps: 1400 -> 1280 -> floor.
+        assert_eq!(MtuSuggester::next_mtu(1500), Some(1400));
+        assert_eq!(MtuSuggester::next_mtu(1400), Some(1280));
+        assert_eq!(MtuSuggester::next_mtu(1280), None);
+        let mut floor = MtuSuggester::new(1280);
+        for _ in 0..3 {
+            assert_eq!(floor.record(2 * 1024 * 1024, true), None);
+        }
+        assert_eq!(floor.suggested(), None);
     }
 }

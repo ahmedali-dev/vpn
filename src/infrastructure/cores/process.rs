@@ -158,7 +158,13 @@ impl CoreProcess {
         })
     }
     pub fn check_running(&mut self, name: &str) -> Result<()> {
-        if let Some(status) = self.child().try_wait()? {
+        if let Some(status) = self
+            .child
+            .as_mut()
+            .map(|c| c.try_wait())
+            .transpose()?
+            .flatten()
+        {
             return Err(anyhow::anyhow!(
                 "{name} exited: {status}; PID={:?}; uptime={}ms",
                 self.pid,
@@ -190,8 +196,8 @@ impl CoreProcess {
     pub fn pid(&self) -> Option<u32> {
         self.pid
     }
-    pub fn child(&mut self) -> &mut Child {
-        self.child.as_mut().expect("live core child")
+    pub fn child(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
     }
     pub async fn stop(&mut self) {
         if let Some(child) = self.child.take() {

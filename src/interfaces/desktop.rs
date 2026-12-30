@@ -61,8 +61,11 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "diagnostics",
         "logs",
         "prefs",
+        "settings/log-retention",
+        "support-bundle/upload-status",
     ]
-    .contains(&path);
+    .contains(&path)
+        || path.starts_with("support-bundle/file?");
     let post = [
         "start",
         "stop",
@@ -76,6 +79,11 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "profiles/diagnose",
         "profiles/import-shared",
         "profiles/latency",
+        "profiles/benchmark",
+        "profiles/benchmark-group",
+        "settings/log-retention",
+        "support-bundle/preview",
+        "support-bundle/upload",
         "profiles/bulk-import",
         "profiles/record-result",
         "prefs",

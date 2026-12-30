@@ -56,3 +56,30 @@ test('ordered routing text roundtrips without exposing arbitrary core JSON',()=>
   const url=new URL(rewriteLink(link,{serviceName:'new',host:'host.example',path:'/path'}));
   assert.equal(url.searchParams.get('mode'),'multi');assert.equal(url.searchParams.get('extra'),'unrelated');assert.equal(url.searchParams.get('spx'),'/keep');assert.equal(url.searchParams.get('serviceName'),'new');
  });
+
+test('phase 1/2 settings are editor-owned and bool flags do not consume values',()=>{
+ const options=require('./ui/profile-options.js');
+ const original=['-mode','ssh','-backup-endpoints','b.example.com:8443','-conn-idle-timeout','300','-require-exit-ip','-socks-early-reply','-block-doh','-probe-endpoints','https://probe.example.com/health','-health-timeout','35'];
+ const edited=['-mode','ssh','-backup-endpoints','c.example.com','-conn-idle-timeout','600','-health-timeout','20'];
+ const result=options.merge(original,edited);
+ assert.equal(result[result.indexOf('-backup-endpoints')+1],'c.example.com');
+ assert.equal(result[result.indexOf('-conn-idle-timeout')+1],'600');
+ assert.equal(result[result.indexOf('-health-timeout')+1],'20');
+ // Editor-owned flags absent from the edit are removed, not duplicated.
+ assert.ok(!result.includes('-require-exit-ip'));
+ assert.ok(!result.includes('-socks-early-reply'));
+ assert.ok(!result.includes('-probe-endpoints'));
+ assert.equal(result.filter(f=>f==='-backup-endpoints').length,1);
+});
+
+test('phase 3 settings are editor-owned and bool flags do not consume values',()=>{
+ const options=require('./ui/profile-options.js');
+ const original=['-mode','xray','-log-level','debug','-log-format','ndjson','-xray-mux','-xray-fragment-length','50-100','-dns-bootstrap-doh','-mtu-auto-apply=false','-ssh-alpn','h2','-health-timeout','35'];
+ const edited=['-mode','xray','-log-level','warn','-health-timeout','20'];
+ const result=options.merge(original,edited);
+ assert.equal(result[result.indexOf('-log-level')+1],'warn');
+ assert.equal(result[result.indexOf('-health-timeout')+1],'20');
+ for (const flag of ['-log-format','-xray-mux','-xray-fragment-length','-dns-bootstrap-doh','-mtu-auto-apply=false','-ssh-alpn'])
+  assert.ok(!result.includes(flag), flag+' must be editor-owned');
+ assert.equal(result.filter(f=>f==='-log-level').length,1);
+});

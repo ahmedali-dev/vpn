@@ -1,0 +1,39 @@
+name: Lint (fmt + clippy unwrap gate)
+
+# Phase 3 validation: production code must stay free of
+# unwrap/expect. Cargo.toml sets clippy unwrap_used/expect_used
+# to warn (tests exempt via clippy.toml); this job runs clippy
+# with -D warnings, so a new production unwrap fails CI. The
+# macOS/release workflows run the same gate with the desktop
+# feature; this job is the fast, always-on version without it.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: cargo fmt + clippy -D warnings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libdbus-1-dev
+      - name: Install Rust (pinned by rust-toolchain.toml)
+        run: rustup toolchain install --profile minimal --component rustfmt --component clippy --no-self-update
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy (unwrap_used/expect_used denied via -D warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings

@@ -50,7 +50,7 @@ fn generated_rules_preserve_order_and_dns_and_ssh_udp_guards() {
     );
     c.flags.insert("bypass-lan".into(), "true".into());
     for platform in ["linux", "windows", "macos"] {
-        let v = tun_config(&c, &["192.0.2.1/32".into()], platform);
+        let v = tun_config(&c, &["192.0.2.1/32".into()], platform).unwrap();
         let rules = v["route"]["rules"].as_array().unwrap();
         assert_eq!(rules[0]["action"], "hijack-dns");
         assert_eq!(rules[1]["action"], "sniff");
@@ -127,11 +127,9 @@ async fn routing_configuration_passes_the_matching_bundled_core_schema() {
             .insert("mode".into(), if ssh { "ssh" } else { "xray" }.into());
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(
-            &serde_json::to_vec(&tun_config(
-                &c,
-                &["192.0.2.1/32".into()],
-                std::env::consts::OS,
-            ))
+            &serde_json::to_vec(
+                &tun_config(&c, &["192.0.2.1/32".into()], std::env::consts::OS).unwrap(),
+            )
             .unwrap(),
         )
         .unwrap();
@@ -189,7 +187,7 @@ async fn actual_core_enforces_direct_proxy_and_block_rules_without_changing_syst
         let c = config(&json!([{"kind":"ip","value":"127.0.0.1/32","action":action}]).to_string());
         let reserve = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = reserve.local_addr().unwrap().port();
-        let mut v = tun_config(&c, &[], std::env::consts::OS);
+        let mut v = tun_config(&c, &[], std::env::consts::OS).unwrap();
         v["inbounds"] = json!([{"type":"mixed","listen":"127.0.0.1","listen_port":port}]);
         v["outbounds"][0]["server_port"] = json!(proxy_port);
         drop(reserve);

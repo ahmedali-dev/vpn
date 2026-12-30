@@ -1,17 +1,20 @@
 [
   "shared/state.js",
+  "themes.js",
   "features/profile-editor.js",
   "features/profile-library.js",
   "features/profile-arguments.js",
   "features/connection.js",
-  "features/diagnostics.js",
   "features/notifications.js",
   "features/activity.js",
   "features/saved-logs.js",
   "features/sharing.js",
   "features/trust.js",
   "features/dashboard.js",
+  "features/server-status.js",
+  "features/support-bundle.js",
   "features/navigation.js",
   "features/updates.js",
+  "features/command-palette.js",
   "app.js"
 ]

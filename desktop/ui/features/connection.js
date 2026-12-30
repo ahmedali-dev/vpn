@@ -10,8 +10,8 @@ async function startConnection(values) {
   lastStartedArgs = [...values];
   latestStatus = null;
   busy = true;
-  connectionLogDismissed = false;
-  connectionLogCompact = false;
+  connectionLogDismissed = false; // show the log, docked, as connecting starts
+  connectionLogCompact = true;
   connectionState = "connecting";
   lastLogs = "";
   clearOffset = 0;

@@ -3,6 +3,455 @@
 All notable changes to TunnelNest. Versions follow `docs/RELEASE.md`
 (stable `X.Y.Z`, beta `X.Y.Z-beta.N`).
 
+## 10.0.0 — Faster connect, simpler add, new design
+
+- Design rebuilt: eight layered stylesheets replaced by five small ones (tokens, base, shell, dashboard, dialogs) with a new look. The status panel changes colour with the connection state and shows a device-to-server route line.
+- Design polish: larger route diagram and centred status, wide windows list profiles as rows with one highlighted Connect button, calmer header and filters.
+- Server status: "Check servers" shows each server as online (with response time) or unreachable. It runs only when pressed and never delays connecting.
+- The connection log opens again when you connect, docked in a corner; Expand enlarges it.
+- Connection timer, and a button to copy the local proxy address.
+- Releases now include macOS (Apple Silicon and Intel) app downloads.
+- Fix: on narrow windows the sidebar opens as a drawer; the DNS cache
+  panel no longer overlaps the profile list; the sidebar stays in place
+  while scrolling.
+- Fix: opening the sidebar no longer collapses the page into a narrow
+  strip; on narrow screens it stays an icon rail.
+- Fix: connecting no longer shifts the layout, and the activity log no
+  longer opens over the app by itself (use the log button).
+- SSH mode pings your own server even with connection tests off, so a
+  silently dead link reconnects sooner (52s vs 81s in a local test).
+- Connection tests are off by default: no HTTPS, exit-IP or DNS
+  tests before "connected", and no periodic network probes after.
+  Dead links are caught by SSH keepalive, core process exit, route
+  checks (TUN) and network-change detection. TLS, certificate-pin
+  and SSH host-key verification are unchanged.
+  `-require-exit-ip` ("Strict connection tests") restores the tests.
+- Trade-offs: "connected" no longer proves traffic flows; a dead
+  Xray server is not detected while the core keeps running; a
+  silent SSH black hole takes about the keepalive window (90s on
+  Balanced) to be noticed.
+- Removed latency measurement, benchmark, best-server and profile
+  diagnostics from the UI (backend endpoints remain, unused).
+- One "Add connection" dialog for links, share codes, files and QR;
+  shorter SSH/V2Ray editor with advanced options collapsed.
+- Logs: search box, component tags, local time, less noise.
+
+## 5.5.1 — Xray flat config + core pin bumps (v8.9.9)
+
+- Xray-core pin v26.11.9 -> v26.12.22 and sing-box pin
+  v1.14.9 -> v1.14.11 in `scripts/core-pins.json`, all ten
+  per-asset SHA-256 digests refreshed from the pinned GitHub
+  releases; linux-x64 assets downloaded and digest-verified.
+- Generated Xray config migrated to the flat outbound format
+  v26.12.22 requires: VMess/VLESS `settings.vnext[]` and
+  Trojan/Shadowsocks `settings.servers[]` (both removed
+  upstream) become address/port/credentials directly in
+  `settings`. Mux moved from outbound `mux` (now ignored) to
+  `settings.multiplex.maxInnerConns`; freedom `noise` became
+  `noises`. Behaviour and security unchanged.
+- DNS servers are explicit objects with `timeoutMs: 4000`.
+  Upstream regression #7739 (implicit localhost DNS client
+  failing immediately) only affects configs with no explicit
+  servers, which TunnelNest never generated; the explicit
+  timeout pins the core default regardless.
+- Note: a user-supplied custom Xray configuration written in
+  the old nested format will be rejected by the new core;
+  migrate it to flat settings. Blackhole/fragment outbounds
+  are deprecated upstream (warning only) and still work.
+- Verified with the real pinned cores: generated VMess, VLESS,
+  VLESS+REALITY, Trojan, Shadowsocks and mux/noise/block
+  configs pass `xray run -test` on 26.12.22 (the old nested
+  config fails with the upstream removal error), and the
+  generated TUN config runs under sing-box 1.14.11.
+
+## 5.5.0 — Warp-inspired modern redesign (v8.9.8)
+
+- Full UI redesign in Warp terminal's design language (original
+  implementation, no copied assets/branding): dark-first charcoal
+  glass surfaces, block-based layout, slim sidebar (Tunnel /
+  Profiles / Logs / Settings, collapsible, hover-expand), hairline
+  borders, crisp type, bottom status bar with real state/profile/
+  proxy/TUN only. New `warp.css` layer loaded last, zero
+  important-flags; the two console.css flags that hid the sidebar
+  on small screens were removed (budget 85 -> 83). Emerald/Ocean/
+  Sunset + custom themes and light/dark keep working; theme accent
+  drives the Warp surfaces.
+- Command palette: Ctrl/Cmd+K (or the header search field) with
+  fuzzy search over real actions only — connect/disconnect, TUN
+  toggle, switch profile, logs, settings, theme, benchmark,
+  best-server, support-bundle preview, add/import, search,
+  updates. Arrow keys + Enter + Esc, aria listbox/combobox.
+  Existing C / / T / ? shortcuts unchanged.
+- Connection log is now Warp-style blocks: one card per line with
+  timestamp, level chip, text and a per-line copy button; level
+  filter chips and copy-all unchanged.
+- UX fixes found in the deep audit: benchmark panel is reachable
+  before connecting (it was hidden with the quality panel),
+  toasts move bottom-right, hover lift / press / focus-ring
+  micro-interactions, state-coloured connect control
+  (green/amber/red), reduced-motion respected, responsive
+  1920-320px with no horizontal overflow, sidebar present at
+  every width.
+- No behaviour/security changes: same handlers, same backend,
+  TLS/host-key/credential rules, session-only handling and
+  DNS-through-tunnel unchanged. Offline, strict CSP, no external
+  fonts/scripts.
+
+## 5.4.2 — TUN DNS FATAL, second fix (v8.9.7)
+
+- 5.4.1's fix was insufficient: the user's Mac still FATALed on
+  every TUN attempt with the identical sing-box error ("detour
+  to an empty direct outbound makes no sense"), even though the
+  same generated config starts under Linux sing-box 1.14.9 in
+  the sandbox (reproduced both ways: detour-to-empty-direct
+  FATALs, 5.4.1 config starts). The DNS dialer is now pinned
+  explicitly: a dedicated non-empty `loopback` direct outbound
+  (`bind_interface` lo0 on macOS / lo on Linux, `connect_timeout`
+  5s), the DNS server detours to it, and the 127.0.0.1/32 route
+  rule points at it. The generic `direct` outbound (LAN bypass /
+  user rules) is unchanged and no longer referenced by DNS.
+  DNS still only reaches the loopback forwarder, which races
+  resolvers through the tunnel; never the local resolver.
+- TUN startup now logs the generated sing-box config SHA-256
+  (first 12 hex), DNS servers and outbound tags, so a live log
+  proves exactly which config ran.
+- The SING_BOX_BIN-gated test now also RUNS sing-box briefly on
+  the generated macOS/Linux configs (TUN inbound swapped for a
+  loopback SOCKS inbound; dns/outbounds/route identical), not
+  only `check`, which passes the broken config.
+
+## 5.4.1 — TUN DNS FATAL + macOS warning fix (v8.9.6)
+
+- TUN DNS: the loopback DNS forwarder server no longer sets
+  `"detour": "direct"`. sing-box 1.14 FATALs on detour to an
+  empty direct outbound ("detour to an empty direct outbound
+  makes no sense", live Mac log on 5.4.0, every TUN attempt
+  failed). Without detour the default dialer connects to
+  127.0.0.1 directly, and an explicit `127.0.0.1/32 -> direct`
+  route rule (after the port-53 hijack) keeps loopback out of
+  the TUN/proxy. The forwarder still races resolvers through
+  the tunnel; queries never touch the local resolver. A
+  `SING_BOX_BIN`-gated test now runs the real sing-box
+  `check` on generated macOS/Linux configs.
+- "last TUN core output" lines are deduped and drained, so a
+  repeated core FATAL is printed once, not on every attempt.
+
+- `TunExclusions::owned_devices` in
+  `src/infrastructure/network.rs` is now gated
+  `#[cfg(any(target_os = "linux", test))]`, matching its only
+  caller `linux_proc_snapshot`. On macOS/Windows the method was
+  dead and produced a `dead_code` warning; Linux behaviour is
+  unchanged. No other ungated platform-specific helpers were
+  found in the module.
+
+## 5.4.0 — Stability, speed, logs and design plan (v8.9.5)
+
+Implements the uploaded Desktop Stability/Speed/Logs/Design plan
+on 5.3.4. Partial/deferred items are named at the end.
+
+- Keepalive presets in the profile editor: Balanced 15s x5 /
+  inactivity 90s (default), Aggressive 10s x3 / 45s,
+  Battery-saver 30s x4 / 180s, plus Custom. Validation keeps
+  inactivity greater than the keepalive window.
+- One socket layer: TCP keepalive (15s idle, 5s probes, 3
+  retries) now uses socket2 on Linux/macOS/Windows; the unsafe
+  libc setsockopt block is gone.
+- Proactive suspect-session replacement: a pool session marked
+  suspect (channel-open timeout) is replaced in the background
+  — replacement opens first, new channels move to it, the old
+  session disconnects only after its channels drain (120s
+  grace). Works at pool size 1.
+- Backup endpoints are ordered by stored per-endpoint latency
+  (primary stays first; unknown endpoints keep configured
+  order). Latency is recorded after a verified connection;
+  keys are hashed so hostnames are not stored in plaintext.
+- CPU-aware SSH cipher order: AES-GCM first with hardware AES,
+  ChaCha20-Poly1305 first without; legacy fallbacks unchanged;
+  SSH compression explicitly off.
+- Built-in benchmark (no prior user speed test existed):
+  repeated RTT probes with p50/p95/jitter/loss, download/upload
+  through SOCKS when connected and a URL is supplied, p50 saved
+  via record_latency, shown on the dashboard. Best-server
+  benchmarks a group and ranks it; it never switches a live
+  session — Connect on the winner is a manual click.
+- DNS forwarder cache statistics on the dashboard (queries,
+  hits, hit rate, stale answers, SERVFAIL) from real counters.
+- Support bundle: preview builds a double-redacted zip (manual
+  zip writer over flate2; the zip crate is not vendored) of
+  recent logs, diagnostics and recovery metadata, capped at
+  about 10 MiB, never including the profile database. Files
+  and sizes are listed and each redacted file can be opened
+  before anything leaves the device. Upload is explicit-click
+  only to a user HTTPS endpoint (http only for localhost
+  tests), token in the OS keyring and never logged, via-tunnel
+  or direct with queued retry when direct is blocked by the
+  fail-closed TUN. A unit test proves planted secrets never
+  appear in bundle bytes.
+- Saved-logs session timeline grouped by session/attempt with
+  durations; raw view kept. Log retention settings (file size
+  and count, defaults 2 MiB x 20).
+- Design: tokens.css variables loaded first, three built-in
+  themes (accent/radius/density/font scale/light-dark) with
+  JSON import/export in Settings, custom themes load without
+  code changes. CSS !important reduced 91 -> 56 and the budget
+  lowered; the six layers are not yet merged into one
+  theme.css, so zero !important remains future work.
+- Tuning experiments recorded in
+  docs/tuning-experiments-5.4.0.md (loopback pool 1-4). No
+  default changed: pool 3 was about 12% faster in one loopback
+  run, inside noise and server session limits matter more.
+- Deferred: QUIC/Hysteria2/TUIC profile type (needs server
+  support; optional and last in the plan), 8-hour soak and
+  fault-lab acceptance, live Windows/macOS/Arch acceptance.
+
+## 5.3.4 — DNS + slow-server resilience (v8.9.4)
+
+Live Linux log (2026-12-18 18:40-18:45 +03, attempts 14-16,
+server 141.11.5.132): the server/link itself was severely
+degraded — TCP connect 3.3-4.2s, TLS handshake 8.4-13.4s,
+SSH kex 5.6-8.1s, auth 4.8-11s, transport ready 22-36s per
+session, throughput ~3 KiB/s. No client change fixes that
+server; this release makes TunnelNest degrade gracefully on
+such a link instead of restart-looping, hanging DNS for 10s
+per query, and flooding the log.
+
+- DNS resilience by default: `tun-dns-server-2` now defaults
+  to 9.9.9.9 when never configured (explicit value kept;
+  explicit blank disables). sing-box has no DNS failover
+  (`dns.final` is a default, not a fallback), so TunnelNest
+  runs a loopback DNS forwarder: sing-box points at it, and
+  it races both resolvers *through the tunnel SOCKS proxy*
+  (secondary staggered 800ms, 4s total budget vs sing-box's
+  10s), caches answers (TTL clamped 5-300s), serves stale
+  answers up to 10 min past expiry when both resolvers fail,
+  and returns fast SERVFAIL instead of a 10s hang — including
+  during the fail-closed TUN hold, so apps fail fast rather
+  than stall. DNS never falls back to a local/direct
+  resolver. Xray mode lists both resolvers in its DNS config.
+  If the forwarder cannot start, sing-box falls back to the
+  primary resolver through the tunnel (logged).
+- Health gate: HTTPS/DNS-leg probe failure while SSH
+  liveness answers is now *degraded*, not a restart reason
+  (suspect cycles confirm liveness before counting; routing
+  and core failures are never excused by liveness). Bounded:
+  after 5 minutes continuously degraded, failures count
+  toward restart again and endpoint failover is allowed even
+  after a long session, with a clear escalation log.
+  Liveness failure + stalled traffic still restarts
+  (black-hole detection preserved).
+- Probe cycle classification: a slow DNS/routes leg no longer
+  discards a completed HTTPS success as a 5s-budget tunnel
+  failure; outcomes name the failed/timed-out leg
+  (https vs dns vs routes).
+- Slow-handshake budgets: new `-tls-handshake-timeout`
+  (default 15s, range 5-60) caps the TLS handshake;
+  `ssh-handshake-timeout` default 30s -> 20s for kex and
+  auth. Both exceed the log's successful-but-slow values
+  (TLS 13.4s, kex 8.1s, auth 11s) so slow-but-working links
+  still connect, while a stalled stage fails the attempt in
+  bounded time for retry/backup failover. Stages beyond
+  healthy thresholds log `server very slow: stage X took Ys`
+  plus a once-per-session suggestion to configure backup
+  endpoints or switch server/profile.
+- Log sampling: sing-box DNS exchange-failed and
+  proxy-connection-refused ERRORs and SOCKS
+  client-closed-during-handshake WARNs are counted/sampled
+  (summary at 1, 100, 200, ...); core-log tail retains the
+  lines. Tunnel-level fatal errors are never sampled.
+
+## 5.3.3 — Speed-test upload fix (v8.9.3)
+
+Live Linux log (2026-12-18, v8.9.2): speed-test download at
+~3050 KiB/s, probe failure under load correctly suppressed,
+health recovered — then the tunnel reconnected during the
+speed test, presumably in the upload phase (log ended before
+the reconnect line). Root cause: since 5.3.0 only download
+bytes prove liveness (upload is counted on local socket read
+and flows into a black hole), so during a saturating upload —
+download ~0, HTTPS probe queued behind bulk data — three
+probe failures counted as "traffic stalled" and restarted a
+healthy tunnel. Symmetric to the original large-download bug.
+
+- Upload saturation + failed probe now triggers an independent
+  SSH-liveness confirmation: keepalive global request,
+  least-loaded session first, first reply wins, 3s deadline.
+  Reply received: failure suppressed, health degraded, log
+  `probe failed under upload load ... SSH liveness confirmed,
+  not counting toward restart`. No reply: failure counts,
+  log `upload flowing but SSH liveness failed; counting
+  toward restart (possible black hole)` — black-hole
+  detection during uploads is preserved; upload bytes alone
+  still never suppress anything.
+- SSH ping returns on the first session reply instead of
+  waiting for every session: one upload-saturated session
+  (ping queued behind channel data in russh's FIFO sender
+  queue) no longer delays a healthy verdict to the full
+  probe budget.
+- Download-load suppression and idle/stalled detection are
+  unchanged. Xray mode unchanged (no SSH liveness channel).
+
+## 5.3.2 — IPv6 route-flap fix (v8.9.2)
+
+Live Linux log (2026-12-18, v8.9.1): the TUN self-trigger loop
+is fixed — connected 148s at ~2.8 MiB/s, heartbeat pool 2/2,
+load-aware gate suppressing probe failures under load. Remaining
+teardown: the only identity element removed was the IPv6 default
+route via wlp1s0 (RA/strict_route/NetworkManager flap); the IPv4
+default/gateway/addresses carrying the IPv4 SSH transport were
+unchanged, yet the tunnel was torn down, and fired again 3s later
+when the v6 default reappeared, aborting the next attempt mid-TLS.
+
+- Network changes are classified major/minor. Minor — baseline
+  updated, logged, no teardown: IPv6 default route
+  add/remove/nexthop change alone (only when every transport
+  endpoint — server, backups, upstream proxy — is an IPv4
+  literal; IPv6/hostname endpoints keep it major), loopback
+  elements (also excluded from the Linux identity at parse time),
+  link-local address churn alone. Major unchanged: online loss,
+  IPv4 default device/gateway, physical v4/global-v6 address
+  change, real Wi-Fi switch/roam.
+- Minor log line: `Minor network change ignored (IPv6 default
+  route flap; IPv4 transport unchanged): [old] -> [new]`.
+- Heartbeat probeRtt now samples only the tunnel leg's real
+  duration. Previously the whole probe cycle was sampled, so a
+  slow DNS/route leg stretching a healthy cycle to the 5s budget
+  reported p50=p95=5000ms. No successful probe yet:
+  `probeRtt n/a (no successful probe yet; N failed)`.
+- Per-connection peer-reset lines (`SSH data forwarding
+  interrupted: Broken pipe`) are sampled (first + every 100th
+  with count); WARN/tunnel errors unsampled.
+
+## 5.3.1 — Network-watcher self-trigger fix (v8.9.1)
+
+Live Linux log (2026-12-18, SSH+TUN): ~1s after full-device
+routing verified, the network watcher reported a physical
+network change and tore the tunnel down, looping reconnects;
+rapid redials then tripped server-side key-exchange refusals.
+Root cause: sing-box `auto_route`/`strict_route` can install a
+true default route (0.0.0.0/0, ::/0) via the TunnelNest TUN
+device, and the Linux watcher accepted any default row in
+`/proc/net/route` / `/proc/net/ipv6_route` as physical-network
+identity — it was watching its own TUN come up and go down.
+
+- Physical identity now excludes our own TUN on every platform:
+  routes via the owned device (by name or by holding a TUN
+  address, so renamed utun/tun devices count), gateways/nexthops
+  inside the configured TUN subnets (`tun-address4/6`), and
+  addresses inside those subnets. The physical default
+  (Wi-Fi/Ethernet via the LAN gateway) is unchanged. macOS falls
+  back to the physical default in `netstat -rn` if `route get
+  default` ever returns the TUN, and keeps the previous identity
+  if none is visible. Windows already excluded the TunnelNest
+  alias and now also filters TUN-subnet gateway/address rows.
+- Network-change log lines carry the actual diff:
+  `Physical network changed: [v4:wlp1s0:10.151.166.208|...] ->
+  [...]` (and the equivalent for upstream DNS), so one line
+  identifies what flipped.
+- A network-change recovery no longer resets the retry
+  policy/consecutive-failure count; only a >=60s healthy session
+  restores the fast budget.
+- Server closing during SSH key exchange before presenting a
+  host key (TLS already verified) is classified as transport
+  with a longer minimum backoff — 5s doubling to 60s, jittered,
+  logged as "server closed during key exchange; backing off
+  (possible rate limit)" — instead of 2/4/8s redials feeding a
+  rate limiter. Host-key/identity refusals are unchanged and
+  still permanent.
+- Pool teardown disconnects sessions again after background
+  jobs stop, and a replenishment session that finishes
+  authenticating during teardown is closed instead of installed,
+  so old sessions do not linger server-side across attempts.
+- sing-box per-DNS-query INFO lines (inbound DNS packet,
+  exchanged/cached records, redirect connections) are sampled
+  like per-connection lines; errors/warnings are never sampled.
+
+## 5.3.0 — Connection improvements (v8.9)
+
+Three-phase reliability/speed/logging/tunneling plan on top of
+5.2.1. New settings are opt-in and off by default unless noted;
+verified-TLS default, host-key and credential protections are
+unchanged, and session-only credentials still never persist.
+
+**Recovery (Phase 1).** The health gate is download-aware: probe
+failures no longer restart a tunnel that is verifiably
+downloading (upload alone never counts). Forwarded connections
+get idle (600s) and half-close (30s) bounds; a timed-out channel
+open retries once on another pool session and marks the slow
+session suspect; the first retry after ≥60s healthy is
+near-immediate (200ms); pool replenishment backs off with
+summarised logging. Exit-IP lookup failure now proceeds in a
+clearly logged unverified/degraded state when HTTPS, DNS and
+route checks pass (`-require-exit-ip` restores strict failure; a
+mismatched exit still always fails). Lock poisoning no longer
+cascades, and log redaction/file I/O moved off the status lock.
+Auth-failure messages name the actual method (password vs key).
+
+**Speed (Phase 2).** Backup endpoints (`-backup-endpoints`)
+rotate only on transport failure, never on auth/host-key/
+TLS-trust/config failure. Lazy SSH pool (first session carries
+traffic while the rest fill), parallel TUN startup and exit
+lookups, raced probe endpoints (`-probe-endpoints`), SSH
+keepalive liveness probes with HTTPS fallback, cached TLS
+connector setup, per-address connect timeouts with Happy
+Eyeballs, faster network-change polling (~2–3s Linux, ~5–6s
+elsewhere; native event watchers deferred), parallel DNS with
+persisted last-known-good endpoint addresses, and opt-in early
+SOCKS reply (`-socks-early-reply`). Pool default stays 2:
+loopback benchmarks showed no meaningful gain at 3–4. The
+intermittent benchmark stall was traced to the test echo
+fixture (alternating 4 KiB read/write wedging the session task)
+and fixed there; it was not a forwarding regression.
+
+**Logging (Phase 3).** Bounded queue to a dedicated writer
+thread (overflow drops counted in status/heartbeat, producers
+never block), session/attempt/connection correlation ids,
+sampled per-target failure warnings with top-destination
+summaries (ERROR reserved for tunnel faults), 60s heartbeat
+with measured probe RTT p50/p95, pool channels and real
+throughput rates, `-log-level` filter, optional NDJSON log
+file (`-log-format`), stable error codes (`E-SSH-AUTH`,
+`E-TLS-TRUST`, `E-HOSTKEY`, `E-TRANSPORT`, `E-DNS`, `E-TUN`,
+`E-CORE`, `E-CONFIG`) with remediation in logs and the UI error
+area, redaction golden tests, and a panic hook writing to the
+session log.
+
+**Tunneling (Phase 3, all opt-in).** Xray mux, sockopt
+(TCP Fast Open, keepalive interval; MPTCP/BBR on Linux only),
+TLS fragment/noise; SSH ALPN (`-ssh-alpn`) and first-flight
+write splitting (`-tls-record-fragment`), research-grade with
+no evasion promise and unchanged verification. UDP in SSH mode
+remains rejected/never leaked (use Xray for UDP; UDP-over-TCP
+relay evaluated and deferred — no cooperating server protocol).
+Stall-based MTU suggestion with opt-in `-mtu-auto-apply`
+(never a silent MTU change). DoH endpoint bootstrap
+(`-dns-bootstrap-doh`, off by default; pre-tunnel query reveals
+the endpoint hostname to the resolver).
+
+**Deferred, honestly:** live Xray stats gRPC client (config and
+poller plumbing are in; counters stay unavailable and are never
+fabricated), TLS session resumption (could not be proven clean
+against the benchmark flake), native network-change event
+watchers, UDP relay for SSH, and soak/multi-platform live
+acceptance. Windows TCP keepalive and the Linux-only sockopt
+fields are inspection/structure-verified, not live-verified.
+
+## 5.2.1 — Security dependency bumps (v8.8)
+
+Lockfile-only security release on top of 5.2.0; no UI or behaviour
+change, so the large-download retest can run on this build directly.
+
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649/-0650/-0659:
+  RawValue validation skip and stack overflow parsing untrusted
+  `Value` JSON — reachable through VMess share-link import).
+- `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592) with
+  `form_urlencoded` 1.2.2 → 1.2.3.
+- `openssl` 0.10.81 → 0.10.82 with `openssl-sys` 0.9.117 → 0.9.118.
+- Yanked entries refreshed: `serde`/`serde_core`/`serde_derive`
+  1.0.229 → 1.0.230, `pin-project-lite` 0.2.17 → 0.2.19.
+- Still scheduled, not in this release: rusqlite/libsqlite3-sys major
+  jump (RUSTSEC-2026-0459, low reachability) and the chrono
+  unmaintained warning, with the leak/data-safety release.
+
 ## 5.2.0 — Large-download stability (v8.7)
 
 Fix for the tunnel reconnecting during large file downloads. Root

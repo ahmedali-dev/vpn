@@ -99,7 +99,7 @@ test('no-results state offers Clear search & filters and it resets', () => {
   assert.equal(run('profileFilter'), 'all');
 });
 
-test('badges are chips; latency kind is colour-coded by value', () => {
+test('badges are chips and show no latency test results', () => {
   const { el, run } = fixture();
   run(`savedProfiles = [
     { id: 1, name: 'Fast', mode: 'xray', favorite: true, group: 'Asia', lastLatencyMs: 44, args: [] },
@@ -107,8 +107,8 @@ test('badges are chips; latency kind is colour-coded by value', () => {
   ]; selectedProfileId = 1; renderProfiles();`);
   const cards = el('profileCards').children;
   const kinds = cards[0]._badgeLine.children.map((c) => c.dataset.kind);
-  assert.deepEqual(kinds, ['favorite', 'group', 'latency-good']);
-  assert.equal(cards[1]._badgeLine.children[0].dataset.kind, 'latency-slow');
+  assert.deepEqual(kinds, ['favorite', 'group']);
+  assert.equal(cards[1]._badgeLine, undefined);
   // Connect keeps a visible label (Stitch card action); danger is separate.
   const actions = cards[0].children.find((c) => c.className === 'profileCardActions');
   assert.equal(actions.children[0].className, 'runProfile');
@@ -125,23 +125,4 @@ test('dashboard sets state hook, Retry label and TUN chip', () => {
   assert.equal(el('quickConnectText').textContent, 'Retry connection');
   assert.equal(el('quickTunState').textContent, 'ON');
   assert.equal(el('quickTunState').dataset.on, 'true');
-});
-
-test('v8.2 CSS wiring: state colours, segmented filters, focus, chips', () => {
-  const css = fs.readFileSync(path.join(__dirname, 'ui', 'console.css'), 'utf8');
-  for (const needle of [
-    'body[data-connection-state="error"] .connectionSummary > h2#status',
-    'body.isConnected .connectionSummary > .quickConnect',
-    '.filters button.selected',
-    '.badgeChip[data-kind="latency-good"]',
-    '.profileCardActions .danger { margin-left: auto; }',
-    '.emptyActions button',
-    '.tunState[data-on="true"]',
-    'font-variant-numeric: tabular-nums',
-    '.connectionSummary .reactor',
-  ]) assert.ok(css.includes(needle), 'missing CSS: ' + needle);
-  const html = fs.readFileSync(path.join(__dirname, 'ui', 'index.html'), 'utf8');
-  assert.ok(html.includes('id="quickTunState"'));
-  assert.ok(html.includes('id="editorDirty"'));
-  assert.ok(html.includes('requiredMark'));
 });

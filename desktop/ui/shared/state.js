@@ -92,12 +92,39 @@ async function api(path, body) {
   return data;
 }
 
+/* Text variant for endpoints that return plain text (support-bundle
+ * file preview). Path may carry a query string. Through the desktop
+ * bridge the backend may answer with a string or {text}. */
+async function apiText(path) {
+  if (typeof window !== "undefined" && window.tunnelDesktop?.request) {
+    const data = await window.tunnelDesktop.request(path, undefined);
+    if (typeof data === "string") return data;
+    if (data && typeof data.text === "string") return data.text;
+    throw new Error("Invalid text response from the control server.");
+  }
+  if (!token)
+    throw new Error(
+      "Control session is missing. Open the complete CONTROL_URL printed by tunnel -ui.",
+    );
+  const response = await fetch("/api/" + path, {
+    method: "GET",
+    headers: { "X-Tunnel-Token": token },
+  });
+  const text = await response.text();
+  if (!response.ok) {
+    let message = "";
+    try { message = JSON.parse(text)?.error || ""; } catch {}
+    throw new Error(message || "Control request failed (HTTP " + response.status + ").");
+  }
+  return text;
+}
+
 /* ---------- Phase 8 UI: preferences, focus, formatting helpers ----------
  * Preferences persist via GET/POST /api/prefs {key,value} when the
  * backend supports it, with localStorage as fallback and a one-way
  * migration of pre-existing local values into the backend. Every
  * helper degrades gracefully when fields/endpoints are absent. */
-const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled"];
+const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled", "uiTheme"];
 const PREF_LOCAL_KEYS = {
   theme: "tunnelnest.theme",
   sidebar: "tunnelnest-sidebar",
@@ -105,6 +132,7 @@ const PREF_LOCAL_KEYS = {
   shortcutsEnabled: "tunnelnest.shortcutsEnabled",
   failoverEnabled: "tunnelnest.failoverEnabled",
   autostartEnabled: "tunnelnest.autostartEnabled",
+  uiTheme: "tunnelnest.uiTheme",
 };
 function normalizePref(key, value) {
   if (value === undefined || value === null || value === "") return undefined;
@@ -119,6 +147,16 @@ function normalizePref(key, value) {
     if (["minimize", "hide", "tray", "background"].includes(value)) return "minimize";
     if (["disconnect", "quit", "exit", "close"].includes(value)) return "disconnect";
     return undefined;
+  }
+  if (key === "uiTheme") {
+    // Stored as a JSON string; full field validation lives in themes.js.
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    if (!text || text.length > 4096) return undefined;
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === "object" && parsed.name && parsed.accent
+        ? text : undefined;
+    } catch { return undefined; }
   }
   if (key === "shortcutsEnabled" || key === "failoverEnabled" || key === "autostartEnabled") {
     if (typeof value === "boolean") return value;
@@ -140,6 +178,7 @@ let uiPrefs = {
   shortcutsEnabled: localPref("shortcutsEnabled") !== false,
   failoverEnabled: localPref("failoverEnabled") === true,
   autostartEnabled: localPref("autostartEnabled") === true,
+  uiTheme: localPref("uiTheme"),
 };
 let prefsBackendAvailable = null;
 let applySidebarPref = null; // null unknown, true/false after probe
@@ -168,6 +207,8 @@ function applyThemePref() {
   }
   const select = typeof document !== "undefined" && document.getElementById?.("themePref");
   if (select && select.value !== uiPrefs.theme) select.value = uiPrefs.theme;
+  // UI theme accent variant follows the effective light/dark mode.
+  try { globalThis.TunnelNestThemes?.reapply?.(); } catch {}
   return effective;
 }
 function syncPrefControls() {

@@ -20,7 +20,8 @@ pub(super) async fn pipe_log<S: AsyncRead + Unpin + Send + 'static>(
     // Per-connection INFO lines (sing-box inbound/outbound) are sampled:
     // they flooded the live log (hundreds of lines, raw ANSI) and hid
     // the lines that matter. Errors/warnings are never sampled.
-    let mut suppressed_connections: u64 = 0;
+    let mut suppressed: std::collections::HashMap<&'static str, u64> =
+        std::collections::HashMap::new();
     loop {
         let chunk = match reader.fill_buf().await {
             Ok(chunk) => chunk,
@@ -48,15 +49,14 @@ pub(super) async fn pipe_log<S: AsyncRead + Unpin + Send + 'static>(
         }
         reader.consume(consumed);
         if complete {
-            if core_line(&r, source, &pending, oversized) {
-                suppressed_connections += 1;
-                if suppressed_connections.is_multiple_of(100) {
+            if let Some(category) = core_line(&r, source, &pending, oversized) {
+                let count = suppressed.entry(category).or_insert(0);
+                *count += 1;
+                if *count == 1 || count.is_multiple_of(100) {
                     r.event(
                         "INFO",
                         source,
-                        format!(
-                            "core connection lines sampled: {suppressed_connections} suppressed so far"
-                        ),
+                        format!("core {category} lines sampled: {count} suppressed so far"),
                     );
                 }
             }
@@ -91,23 +91,57 @@ pub(super) fn strip_ansi(text: &str) -> String {
 }
 
 fn is_connection_spam(lower: &str) -> bool {
+    // Per-connection and per-DNS-query INFO lines. The DNS lines
+    // flooded the 2026-12-18 live log (inbound DNS packet + every
+    // exchanged/cached record) and buried the NETWORK/RECONNECT
+    // lines that mattered. Errors/warnings are never sampled:
+    // the level check in core_line already requires INFO, and the
+    // explicit error/warn/fatal guard stays as belt-and-braces.
     (lower.contains("inbound connection from")
         || lower.contains("inbound connection to")
-        || lower.contains("outbound connection to"))
+        || lower.contains("outbound connection to")
+        || lower.contains("inbound dns packet")
+        || lower.contains("dns: exchanged")
+        || lower.contains("dns: cached")
+        || lower.contains("inbound redirect connection"))
         && !lower.contains("error")
         && !lower.contains("warn")
         && !lower.contains("fatal")
 }
 
-/// Returns true when the line was sampled/suppressed.
-pub(super) fn core_line(r: &Reporter, source: &str, data: &[u8], oversized: bool) -> bool {
+/// Per-query/per-connection core ERROR lines that flood the log
+/// on a degraded server (live log 2026-12-18: dozens of DNS
+/// exchange failures + SOCKS-refused during the fail-closed
+/// hold). Sampled with counts; the first occurrence is shown in
+/// full by the caller summary cadence. Tunnel-level fatals
+/// (panic/fatal/start failures) never match these patterns.
+fn sampled_error_category(lower: &str) -> Option<&'static str> {
+    if lower.contains("panic") || lower.contains("fatal") {
+        return None;
+    }
+    if lower.contains("dns: exchange failed") || lower.contains("router: process dns packet") {
+        Some("dns-error")
+    } else if lower.contains("connection refused") && lower.contains("127.0.0.1:") {
+        Some("proxy-refused")
+    } else {
+        None
+    }
+}
+
+/// Returns the sampling category when the line was suppressed.
+pub(super) fn core_line(
+    r: &Reporter,
+    source: &str,
+    data: &[u8],
+    oversized: bool,
+) -> Option<&'static str> {
     if oversized {
         r.event(
             "WARN",
             source,
             "Oversized core log line omitted (limit 16000 bytes)",
         );
-        return false;
+        return None;
     }
     let line = strip_ansi(&String::from_utf8_lossy(data));
     let line = line.as_str();
@@ -143,9 +177,11 @@ pub(super) fn core_line(r: &Reporter, source: &str, data: &[u8], oversized: bool
     } else {
         "INFO"
     };
-    let level = if severity == "INFO"
-        && failure.is_some_and(|kind| kind != crate::traffic::Failure::ClientClosed)
-    {
+    // Per-stream core failures (reset/timeout/websocket close to
+    // one destination) are target problems, not tunnel faults:
+    // WARN, never ERROR. ERROR stays for core/tunnel faults
+    // (panic/fatal lines carry no traffic-failure classification).
+    let level = if failure.is_some_and(|kind| kind != crate::traffic::Failure::ClientClosed) {
         "WARN"
     } else {
         severity
@@ -155,15 +191,50 @@ pub(super) fn core_line(r: &Reporter, source: &str, data: &[u8], oversized: bool
         r.record_core_line(source, trimmed);
     }
     if level == "INFO" && is_connection_spam(&lower) {
-        return true;
+        return Some("connection");
+    }
+    if let Some(category) = sampled_error_category(&lower) {
+        // Tail already recorded above; count-only from here.
+        return Some(category);
     }
     r.event(level, source, trimmed);
-    false
+    None
+}
+
+pub(super) fn capture(
+    core: &mut CoreProcess,
+    r: &Reporter,
+    jobs: &mut JoinSet<()>,
+    source: &'static str,
+) {
+    if let Some(out) = core.child().and_then(|child| child.stdout.take()) {
+        jobs.spawn(pipe_log(
+            out,
+            r.clone(),
+            if source == "TUN" {
+                "TUN/STDOUT"
+            } else {
+                "CORE/STDOUT"
+            },
+        ));
+    }
+    if let Some(err) = core.child().and_then(|child| child.stderr.take()) {
+        jobs.spawn(pipe_log(
+            err,
+            r.clone(),
+            if source == "TUN" {
+                "TUN/STDERR"
+            } else {
+                "CORE/STDERR"
+            },
+        ));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::is_connection_spam;
+    use super::sampled_error_category;
     use super::strip_ansi;
 
     #[test]
@@ -190,35 +261,42 @@ mod tests {
             "error outbound connection to 1.2.3.4:443 failed"
         ));
         assert!(!is_connection_spam("info sing-box started (0.04s)"));
-    }
-}
-
-pub(super) fn capture(
-    core: &mut CoreProcess,
-    r: &Reporter,
-    jobs: &mut JoinSet<()>,
-    source: &'static str,
-) {
-    if let Some(out) = core.child().stdout.take() {
-        jobs.spawn(pipe_log(
-            out,
-            r.clone(),
-            if source == "TUN" {
-                "TUN/STDOUT"
-            } else {
-                "CORE/STDOUT"
-            },
+        // DNS packet/record flood (live log 2026-12-18) is sampled.
+        assert!(is_connection_spam(
+            "info [123 0ms] inbound/tun[device]: inbound dns packet from 172.30.111.1:48141"
         ));
-    }
-    if let Some(err) = core.child().stderr.take() {
-        jobs.spawn(pipe_log(
-            err,
-            r.clone(),
-            if source == "TUN" {
-                "TUN/STDERR"
-            } else {
-                "CORE/STDERR"
-            },
+        assert!(is_connection_spam(
+            "info [123 295ms] dns: exchanged a www.cloudflare.com. 141 in a 104.16.123.96"
         ));
+        assert!(is_connection_spam(
+            "info [123 0ms] dns: cached a api.ipify.org. 293 in a 104.26.12.205"
+        ));
+        assert!(is_connection_spam(
+            "info [123 0ms] inbound/tun[device]: inbound redirect connection from 10.151.166.184:46314"
+        ));
+        // DNS INFO spam guard still excludes errors (they are
+        // sampled by category instead, below).
+        assert!(!is_connection_spam(
+            "error dns: exchanged a example.org failed"
+        ));
+        assert_eq!(
+            sampled_error_category(
+                "error [123 10.0s] dns: exchange failed for example.org. in a: context deadline exceeded"
+            ),
+            Some("dns-error")
+        );
+        assert_eq!(
+            sampled_error_category(
+                "error connection: open connection to 1.2.3.4:443 using outbound/socks[proxy]: dial tcp 127.0.0.1:1082: connect: connection refused"
+            ),
+            Some("proxy-refused")
+        );
+        // Tunnel-level fatals are never sampled.
+        assert_eq!(
+            sampled_error_category("fatal: start inbound/tun[device]: operation not permitted"),
+            None
+        );
+        assert_eq!(sampled_error_category("error sing-box exited"), None);
+        assert!(!is_connection_spam("warn inbound dns packet dropped"));
     }
 }

@@ -17,6 +17,10 @@ pub(super) fn asset(path: &str) -> Response {
             )),
             "text/html; charset=utf-8",
         ),
+        "/themes.js" => (
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/themes.js")),
+            "text/javascript; charset=utf-8",
+        ),
         "/shared/state.js" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -49,13 +53,6 @@ pub(super) fn asset(path: &str) -> Response {
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/desktop/ui/features/connection.js"
-            )),
-            "text/javascript; charset=utf-8",
-        ),
-        "/features/diagnostics.js" => (
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/desktop/ui/features/diagnostics.js"
             )),
             "text/javascript; charset=utf-8",
         ),
@@ -98,6 +95,13 @@ pub(super) fn asset(path: &str) -> Response {
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/desktop/ui/features/dashboard.js"
+            )),
+            "text/javascript; charset=utf-8",
+        ),
+        "/features/support-bundle.js" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/features/support-bundle.js"
             )),
             "text/javascript; charset=utf-8",
         ),
@@ -158,37 +162,47 @@ pub(super) fn asset(path: &str) -> Response {
             include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/qrcode.js")),
             "text/javascript; charset=utf-8",
         ),
-        "/orbit.css" => (
-            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/orbit.css")),
-            "text/css; charset=utf-8",
-        ),
-        "/console.css" => (
+        "/features/server-status.js" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/desktop/ui/console.css"
+                "/desktop/ui/features/server-status.js"
+            )),
+            "text/javascript; charset=utf-8",
+        ),
+        "/features/command-palette.js" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/features/command-palette.js"
+            )),
+            "text/javascript; charset=utf-8",
+        ),
+        "/tokens.css" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/tokens.css"
             )),
             "text/css; charset=utf-8",
         ),
-        "/nest.css" => (
-            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/nest.css")),
+        "/base.css" => (
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/base.css")),
             "text/css; charset=utf-8",
         ),
-        "/stitch.css" => (
+        "/shell.css" => (
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/shell.css")),
+            "text/css; charset=utf-8",
+        ),
+        "/dashboard.css" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/desktop/ui/stitch.css"
+                "/desktop/ui/dashboard.css"
             )),
             "text/css; charset=utf-8",
         ),
-        "/polish.css" => (
+        "/dialogs.css" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/desktop/ui/polish.css"
+                "/desktop/ui/dialogs.css"
             )),
-            "text/css; charset=utf-8",
-        ),
-        "/style.css" => (
-            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/desktop/ui/style.css")),
             "text/css; charset=utf-8",
         ),
         "/tunnelnest-mark.png" => (
@@ -200,10 +214,13 @@ pub(super) fn asset(path: &str) -> Response {
         ),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    Response::builder()
+    match Response::builder()
         .header(header::CONTENT_TYPE, mime)
         .body(Body::from(bytes))
-        .unwrap()
+    {
+        Ok(response) => response,
+        Err(_) => Response::new(Body::empty()),
+    }
 }
 
 #[cfg(test)]

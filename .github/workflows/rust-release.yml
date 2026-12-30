@@ -2,6 +2,16 @@ name: TunnelNest Rust Release
 
 on:
   workflow_dispatch:
+    inputs:
+      require_signing:
+        description: "Fail closed unless signing secrets are configured (stable channel path; see docs/RELEASE.md)"
+        type: boolean
+        default: false
+      channel:
+        description: "Release channel for this manual run"
+        type: choice
+        options: [dev, beta, stable]
+        default: dev
   pull_request:
   push:
     branches: ['**']
@@ -47,12 +57,19 @@ jobs:
             target: linux-x64
             runner: ubuntu-24.04
             image: archlinux:base-devel
+          # Phase 10: native Linux ARM64 (Ubuntu 24.04 only, matching
+          # scripts/package_linux.py). Same container flow as x64.
+          - distro: ubuntu-24.04
+            target: linux-arm64
+            runner: ubuntu-24.04-arm
+            image: ubuntu:24.04
     defaults:
       run:
         shell: bash
         working-directory: .
     env:
       TUNNELNEST_REQUIRE_CORES: '1'
+      TUNNEL_REQUIRE_CORE_PINS: '1'
       CARGO_TERM_COLOR: always
       CARGO_HOME: /opt/tunnelnest/cargo
       RUSTUP_HOME: /opt/tunnelnest/rustup
@@ -160,6 +177,8 @@ jobs:
           tunnelnest --help
           /usr/lib/tunnelnest/cores/sing-box version
           /usr/lib/tunnelnest/cores/xray version
+      - name: Generate SBOM (CycloneDX)
+        run: python3 scripts/generate_sbom.py --output dist/release/sbom-${{ matrix.distro }}-${{ matrix.target }}.cdx.json
       - uses: actions/upload-artifact@v4
         with:
           name: rust-${{ matrix.distro }}-${{ matrix.target }}
@@ -177,6 +196,7 @@ jobs:
         working-directory: .
     env:
       TUNNELNEST_REQUIRE_CORES: '1'
+      TUNNEL_REQUIRE_CORE_PINS: '1'
       CARGO_TERM_COLOR: always
       TUNNEL_PACKAGE_TARGET: win32-x64
       GH_TOKEN: ${{ github.token }}
@@ -292,6 +312,20 @@ jobs:
           dist/runtime/win32-x64/cores/xray.exe version
       - name: Package native application and networking cores
         run: python3 scripts/archive.py --target "$TUNNEL_PACKAGE_TARGET" --version "$RELEASE_VERSION"
+      - name: Generate SBOM (CycloneDX)
+        run: python3 scripts/generate_sbom.py --output dist/release/sbom-win32-x64.cdx.json
+      - name: GUI launch smoke (best-effort)
+        # Hosted Windows runners have no interactive desktop session, so a
+        # GUI launch can fail for session reasons unrelated to the build.
+        # Best-effort with a timeout; the --help smoke above stays blocking.
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $proc = Start-Process dist/runtime/win32-x64/tunnel.exe -ArgumentList '--desktop' -PassThru
+          Start-Sleep -Seconds 10
+          if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force; Write-Host 'GUI stayed up for 10s; killed smoke instance.' }
+          else { Write-Host "GUI exited early with code $($proc.ExitCode) (best-effort smoke)." }
       - uses: actions/upload-artifact@v4
         with:
           name: rust-win32-x64
@@ -299,18 +333,124 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-macos:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            target: darwin-arm64
+          - runner: macos-15-intel
+            target: darwin-x64
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    env:
+      TUNNEL_PACKAGE_TARGET: ${{ matrix.target }}
+      TUNNELNEST_REQUIRE_CORES: '1'
+      TUNNEL_REQUIRE_CORE_PINS: '1'
+      CARGO_TERM_COLOR: always
+      OPENSSL_STATIC: '1'
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Validate release version before building
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/rust-v* ]]; then
+            version="${GITHUB_REF_NAME#rust-v}"
+          else
+            version="$(python3 -c 'from scripts.version import package_version; from pathlib import Path; print(package_version(Path("Cargo.toml").read_text()))')"
+          fi
+          python3 scripts/version.py "$version" --check
+      - name: Native dependencies
+        run: |
+          brew install openssl@3 pkg-config
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+      - name: Cache verified core download archives
+        uses: actions/cache@v4
+        with:
+          path: dist/core-downloads
+          key: cores-${{ runner.os }}-${{ env.TUNNEL_PACKAGE_TARGET }}-${{ hashFiles('scripts/fetch-cores.py') }}
+          restore-keys: cores-${{ runner.os }}-${{ env.TUNNEL_PACKAGE_TARGET }}-
+      - name: Fetch latest checksum-verified networking cores
+        run: python3 scripts/fetch-cores.py
+      - name: Test Rust engine and shared interface
+        run: |
+          cargo clippy --profile ci --locked --all-targets --features desktop -- -D warnings
+          cargo test --profile ci --locked --features desktop
+          npm ci --prefix desktop --ignore-scripts --no-audit --no-fund
+          node --test desktop/*.test.cjs
+      - name: Build TunnelNest.app
+        run: |
+          bash scripts/build_for_macos.sh
+          dist/macos/TunnelNest.app/Contents/MacOS/tunnel --help
+          python3 scripts/generate_sbom.py --output dist/macos/sbom-${{ matrix.target }}.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-${{ matrix.target }}
+          path: |
+            dist/macos/*.zip
+            dist/macos/*.sha256
+            dist/macos/sbom-*.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
   publish:
     name: Publish GitHub release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write       # build-provenance attestation
+      attestations: write   # build-provenance attestation
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
+      - name: Signing gate (fail closed when required)
+        # Default off so the existing unsigned draft flow keeps working.
+        # Set the workflow input require_signing=true, or the repository
+        # variable TUNNEL_REQUIRE_SIGNING=1, for the stable channel once
+        # Developer ID / Authenticode secrets exist (docs/RELEASE.md).
+        # TUNNEL_REQUIRE_SIGNING=1 is also honoured by desktop/signing.cjs.
+        env:
+          REQUIRE_SIGNING: ${{ inputs.require_signing || vars.TUNNEL_REQUIRE_SIGNING == '1' }}
+          CHANNEL: ${{ inputs.channel || 'stable' }}
+          HAS_MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY != '' }}
+          HAS_APPLE_API_KEY: ${{ secrets.APPLE_API_KEY_ID != '' }}
+          HAS_WIN_CERT: ${{ secrets.WIN_CERT_PATH != '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUIRE_SIGNING" == "true" ]]; then
+            missing=()
+            [[ "$HAS_MAC_SIGN_IDENTITY" == "true" ]] || missing+=(MAC_SIGN_IDENTITY)
+            [[ "$HAS_APPLE_API_KEY" == "true" ]] || missing+=(APPLE_API_KEY_ID)
+            [[ "$HAS_WIN_CERT" == "true" ]] || missing+=(WIN_CERT_PATH)
+            if [[ "${#missing[@]}" -gt 0 ]]; then
+              echo "::error::Signing is required (channel=$CHANNEL) but these secrets are absent: ${missing[*]}. Configure them or run with require_signing=false for an unsigned dev/beta build. See docs/RELEASE.md." >&2
+              exit 1
+            fi
+            echo "Signing secrets present; TUNNEL_REQUIRE_SIGNING=1 path satisfied."
+          else
+            echo "Signing not required for this run (unsigned build). Stable releases must set require_signing=true; see docs/RELEASE.md."
+          fi
       - uses: actions/download-artifact@v4
         with:
           pattern: rust-*
@@ -322,10 +462,24 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           checksums=(*.sha256)
-          test "${#checksums[@]}" -eq 9
+          # 5 Linux builds (incl. linux-arm64) x (native pkg + tarball)
+          # + 1 Windows zip + 2 macOS zips = 13 archive checksums. SBOMs are checksummed
+          # into SHA256SUMS below rather than carrying sidecars.
+          test "${#checksums[@]}" -eq 13
           for checksum in "${checksums[@]}"; do sha256sum --check "$checksum"; done
           cat "${checksums[@]}" > SHA256SUMS.txt
           rm -- "${checksums[@]}"
+          for sbom in sbom-*.cdx.json; do
+            [[ -e "$sbom" ]] && sha256sum "$sbom" >> SHA256SUMS.txt
+          done
+          sort -k2 SHA256SUMS.txt -o SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        # Major-version pin; exact SHA could not be verified offline and
+        # must not be invented. Dependabot keeps actions current.
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: 'release-assets/*'
       - name: Create draft, upload all files, then publish
         shell: bash
         run: |
@@ -337,18 +491,75 @@ jobs:
             cat > "$notes" <<NOTES
           TunnelNest Rust $version
 
-          Native Rust desktop and CLI builds: Windows x64 ZIP, Ubuntu 24.04 x64 DEB, Fedora 44/45 x64 RPM, and Arch Linux x64 pkg.tar.zst. Portable Linux tarballs are also included. Every package includes Xray and sing-box plus their licenses. Verify downloads against SHA256SUMS.txt. All release packages target x86_64; ARM and 32-bit builds are excluded.
+          Native Rust desktop and CLI builds: macOS Apple Silicon and Intel app ZIPs, Windows x64 ZIP, Ubuntu 24.04 x64 DEB, Fedora 44/45 x64 RPM, and Arch Linux x64 pkg.tar.zst. Portable Linux tarballs are also included. Every package includes Xray and sing-box plus their licenses. Verify downloads against SHA256SUMS.txt. Packages target x86_64 plus Ubuntu 24.04 ARM64; 32-bit builds are excluded. A CycloneDX SBOM (sbom-*.cdx.json) and build-provenance attestation accompany the release.
 
-          Builds are unsigned. Windows requires WebView2. Each Linux archive is built inside its named distribution and needs that distribution's GTK 3, WebKitGTK 4.1, OpenSSL, and D-Bus runtime libraries. Arch builds target the rolling release at build time. Live VPN connections, native authorization, and actual TUN routing require platform testing. Existing Go profiles can be transferred using shared profile codes/files.
+          Builds are unsigned (macOS is ad-hoc signed and not notarized: right-click the app and choose Open the first time). Windows requires WebView2. Each Linux archive is built inside its named distribution and needs that distribution's GTK 3, WebKitGTK 4.1, OpenSSL, and D-Bus runtime libraries. Arch builds target the rolling release at build time. Live VPN connections, native authorization, and actual TUN routing require platform testing. Existing Go profiles can be transferred using shared profile codes/files.
           NOTES
           fi
           # A failed upload leaves a draft. A rerun resumes it; published releases
           # are never overwritten or replaced.
+          prerelease=()
+          # Beta/rc tags (rust-vX.Y.Z-beta.N) publish as GitHub prereleases
+          # so the stable update check never offers them (docs/RELEASE.md).
+          [[ "$version" == *-* ]] && prerelease=(--prerelease)
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)"
             [[ "$draft" == true ]] || { echo 'Release is already published; refusing to overwrite it.' >&2; exit 1; }
           else
-            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "TunnelNest Rust $version" --notes-file "$notes"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft "${prerelease[@]}" --title "TunnelNest Rust $version" --notes-file "$notes"
           fi
           gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
           gh release edit "$GITHUB_REF_NAME" --title "TunnelNest Rust $version" --notes-file "$notes" --draft=false
+
+  gui-smoke-linux:
+    name: GUI smoke (Linux, Xvfb)
+    # Phase 10: launch the desktop build headlessly under Xvfb, screenshot,
+    # quit. Needs the Ubuntu x64 artifact; screenshot is evidence, and a
+    # launch failure here is blocking for PRs because Xvfb is deterministic
+    # in a way hosted macOS/Windows desktops are not.
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/')
+    needs: [build-linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-ubuntu-24.04-linux-x64
+          path: gui-smoke
+      - name: Install runtime + Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libgtk-3-0t64 libwebkit2gtk-4.1-0 libssl3t64 libdbus-1-3 imagemagick x11-apps
+          tar -xzf gui-smoke/*ubuntu-24.04-x64*.tar.gz -C gui-smoke || tar -xzf gui-smoke/*.tar.gz -C gui-smoke
+          find gui-smoke -maxdepth 3 -type f -name tunnel | head
+      - name: Launch under Xvfb, screenshot, quit
+        run: |
+          set -euo pipefail
+          bin="$(find gui-smoke -type f -name tunnel | head -1)"
+          test -n "$bin"
+          chmod +x "$bin"
+          Xvfb :99 -screen 0 1280x900x24 &
+          export DISPLAY=:99
+          sleep 2
+          "$bin" --desktop &
+          pid=$!
+          sleep 12
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "GUI exited during smoke window" >&2
+            wait "$pid" || true
+            exit 1
+          fi
+          import -window root gui-smoke-screenshot.png || xwd -root -silent -out gui-smoke-screenshot.xwd || true
+          kill "$pid" || true
+          sleep 3
+          kill -9 "$pid" 2>/dev/null || true
+          echo "GUI stayed up under Xvfb and was quit by the smoke harness."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-smoke-linux-screenshot
+          path: |
+            gui-smoke-screenshot.png
+            gui-smoke-screenshot.xwd
+          if-no-files-found: warn
+          retention-days: 14

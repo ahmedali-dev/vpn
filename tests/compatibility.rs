@@ -102,14 +102,14 @@ fn config_generation_preserves_security_and_routes() {
         "/abc"
     );
     let c = Config::parse(&ssh().args).unwrap();
-    let v = tun_config(&c, &["192.0.2.1/32".into()], "linux");
+    let v = tun_config(&c, &["192.0.2.1/32".into()], "linux").unwrap();
     assert_eq!(v["inbounds"][0]["auto_redirect"], true);
     assert_eq!(v["inbounds"][0]["route_exclude_address"][0], "192.0.2.1/32");
     assert_eq!(v["outbounds"][0]["network"], "tcp");
     assert_eq!(v["route"]["rules"][1]["action"], "reject");
     assert_eq!(v["dns"]["servers"][0]["detour"], "proxy");
     assert!(
-        tun_config(&c, &[], "macos")["inbounds"][0]
+        tun_config(&c, &[], "macos").unwrap()["inbounds"][0]
             .get("auto_redirect")
             .is_none()
     );
@@ -119,9 +119,12 @@ fn config_generation_preserves_security_and_routes() {
 fn ipv4_dns_filters_aaaa_and_service_hints_only_for_ssh_compatibility() {
     for platform in ["linux", "macos", "windows"] {
         let mut c = Config::parse(&ssh().args).unwrap();
-        assert_eq!(tun_config(&c, &[], platform)["dns"]["rules"], json!([]));
+        assert_eq!(
+            tun_config(&c, &[], platform).unwrap()["dns"]["rules"],
+            json!([])
+        );
         c.flags.insert("ssh-ipv4-only".into(), "true".into());
-        let v = tun_config(&c, &[], platform);
+        let v = tun_config(&c, &[], platform).unwrap();
         assert_eq!(v["dns"]["strategy"], "ipv4_only");
         assert_eq!(
             v["dns"]["rules"][0],
@@ -130,7 +133,10 @@ fn ipv4_dns_filters_aaaa_and_service_hints_only_for_ssh_compatibility() {
         // IPv6 remains captured: unsupported traffic must not escape directly.
         assert_eq!(v["inbounds"][0]["address"].as_array().unwrap().len(), 2);
         c.flags.insert("mode".into(), "xray".into());
-        assert_eq!(tun_config(&c, &[], platform)["dns"]["rules"], json!([]));
+        assert_eq!(
+            tun_config(&c, &[], platform).unwrap()["dns"]["rules"],
+            json!([])
+        );
     }
 }
 #[test]

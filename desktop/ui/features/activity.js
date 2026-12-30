@@ -63,7 +63,6 @@ async function poll() {
             : "Import a profile or configure SSH to begin.";
     $("summaryState").textContent = s.state === "disconnected" ? "READY" : s.state.toUpperCase();
     $("summaryDisconnect").hidden = !active;
-    $("runProfileDiagnostics").hidden = active;
     const selected = savedProfiles.find((p) => p.id === activeProfileId);
     if (selected) {
       const d = profileDetails(selected);
@@ -97,8 +96,10 @@ async function poll() {
       ? "Administrator privileges available for full-device VPN."
       : "Full-device VPN will request system administrator authorization when you connect.";
     if (s.error) {
-      $("error").textContent = s.error;
-      $("pageError").textContent = s.error;
+      const code = s.errorCode || s.recovery?.lastFailure?.errorCode;
+      const text = code ? s.error + " [" + code + "]" : s.error;
+      $("error").textContent = text;
+      $("pageError").textContent = text;
     }
     if (s.logs !== lastLogs) {
       if (s.logs.length < lastLogs.length) clearOffset = 0;
@@ -152,7 +153,7 @@ async function maybeFailover(s) {
     if (!active?.group) return;
     const members = savedProfiles
       .filter((p) => p.group === active.group && !p.locked && !p.needsCredentials)
-      .sort((a, b) => (a.lastLatencyMs ?? 1e9) - (b.lastLatencyMs ?? 1e9));
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
     if (members.length < 2) return;
     const idx = members.findIndex((p) => p.id === active.id);
     const next = members[(idx + 1) % members.length];

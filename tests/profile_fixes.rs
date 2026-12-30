@@ -72,10 +72,7 @@ fn shadowsocks_sip002_and_legacy_links_generate_the_requested_cipher() {
         assert_eq!(p.cipher, "aes-256-gcm");
         assert_eq!(p.address, "example.com");
         let v = xray_config(&Config::default(), &p, None);
-        assert_eq!(
-            v["outbounds"][0]["settings"]["servers"][0]["method"],
-            "aes-256-gcm"
-        );
+        assert_eq!(v["outbounds"][0]["settings"]["method"], "aes-256-gcm");
     }
     assert!(
         Protocol::parse(&format!(
@@ -93,7 +90,7 @@ fn custom_tun_settings_own_their_addresses_and_detect_overlapping_lans() {
         .insert("tun-address6".into(), "fd23:4567::1/126".into());
     c.flags.insert("tun-stack".into(), "gvisor".into());
     let settings = Settings::from_config(&c).unwrap();
-    let v = tun_config(&c, &[], "macos");
+    let v = tun_config(&c, &[], "macos").unwrap();
     assert_eq!(v["inbounds"][0]["address"][0], "10.83.0.1/30");
     assert_eq!(v["inbounds"][0]["stack"], "gvisor");
     assert_eq!(

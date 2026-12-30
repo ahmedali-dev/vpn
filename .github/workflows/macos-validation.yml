@@ -18,12 +18,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Phase 10: Apple Silicon is a supported tier, not an afterthought.
+          - runner: macos-14
+            target: darwin-arm64
           - runner: macos-15-intel
             target: darwin-x64
     env:
       TUNNEL_CLOUD_URL: ${{ vars.CLOUD_API_URL }}
       TUNNEL_PACKAGE_TARGET: ${{ matrix.target }}
       TUNNELNEST_REQUIRE_CORES: '1'
+      TUNNEL_REQUIRE_CORE_PINS: '1'
       GH_TOKEN: ${{ github.token }}
       OPENSSL_STATIC: '1'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -73,15 +77,37 @@ jobs:
           npm ci --prefix desktop --ignore-scripts --no-audit --no-fund
           node --test desktop/*.test.cjs
           python3 -m unittest discover -s scripts -p 'test_*.py' -v
-      - name: Build local candidate and smoke-test CLI
+      - name: Build release-profile .app and smoke-test CLI
         run: |
-          bash scripts/build_for_macos.sh --debug
+          bash scripts/build_for_macos.sh
           dist/macos/TunnelNest.app/Contents/MacOS/tunnel --help
+          python3 scripts/generate_sbom.py --output dist/macos/sbom-${{ matrix.target }}.cdx.json
+      - name: GUI launch smoke (best-effort)
+        # Hosted macOS runners have a GUI session but no interactive user;
+        # first-launch prompts can block. Best-effort with screenshot
+        # evidence; the blocking gates are the build/tests/CLI smoke above.
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          open dist/macos/TunnelNest.app
+          sleep 12
+          screencapture -x gui-smoke-macos.png || true
+          osascript -e 'tell application "TunnelNest" to quit' || pkill -f TunnelNest.app || true
+          sleep 3
+          echo "macOS GUI smoke attempted; see screenshot artifact."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gui-smoke-${{ matrix.target }}
+          path: gui-smoke-macos.png
+          if-no-files-found: warn
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         with:
           name: validation-${{ matrix.target }}
           path: |
             dist/macos/*.zip
             dist/macos/*.sha256
+            dist/macos/sbom-*.cdx.json
           if-no-files-found: error
           retention-days: 14

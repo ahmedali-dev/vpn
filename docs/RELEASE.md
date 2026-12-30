@@ -70,6 +70,13 @@ Secrets to configure (names already referenced by the workflows/scripts):
   Dependabot (`.github/dependabot.yml`) covers cargo, npm and actions.
 - Every build emits a CycloneDX SBOM (`scripts/generate_sbom.py`) and the
   publish job attests provenance for all release assets.
+- Lint gate (`.github/workflows/lint.yml`) runs `cargo fmt
+  --check` and clippy with `-D warnings` on pull requests and
+  pushes; `[lints.clippy] unwrap_used/expect_used = "warn"` in
+  `Cargo.toml` (tests exempt via `clippy.toml`) is therefore
+  effectively denying in CI, and production code currently has
+  zero unwrap/expect. The macOS and release workflows run the
+  same clippy gate with the desktop feature.
 - Dependency audit (`.github/workflows/audit.yml`) is scheduled and
   **non-blocking** until the advisory baseline is triaged clean; then
   remove `continue-on-error` to make it a gate. Coverage

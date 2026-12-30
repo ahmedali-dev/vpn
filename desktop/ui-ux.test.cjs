@@ -165,31 +165,20 @@ test('prefs degrade to localStorage when backend has no /api/prefs', async () =>
   assert.equal(f.storage.get('tunnelnest.closePolicy'), 'minimize');
 });
 
-test('favorite/group/latency render on cards and sort by latency/name', async () => {
+test('favorite/group render on cards and sort by name', async () => {
   const { created, run } = fixture();
   await run('loadProfiles()');
   const texts = created.map((n) => n.textContent).join(' | ');
   assert.match(texts, /★ Favorite/);
   assert.match(texts, /Group: EU/);
-  assert.match(texts, /Latency 42 ms/);
-  assert.match(texts, /Quality 88/);
+  assert.doesNotMatch(texts, /Latency|Quality/);
   assert.match(texts, /⚠ Trust: SSH trust-on-first-use/);
-  const byLatency = run('sortProfiles(savedProfiles, "latency").map(p => p.name).join(",")');
-  assert.equal(byLatency, 'Alpha,Zulu,Mid'); // unmeasured last
   const byName = run('sortProfiles(savedProfiles, "name").map(p => p.name).join(",")');
   assert.equal(byName, 'Alpha,Mid,Zulu');
   const favoritesFirst = run('sortProfiles(savedProfiles, "favorite").map(p => p.name).join(",")');
   assert.equal(favoritesFirst.split(',')[0], 'Alpha');
 });
 
-test('measure latency posts id and applies the result', async () => {
-  const { calls, run } = fixture();
-  await run('loadProfiles()');
-  await run('measureProfileLatency(savedProfiles[2])');
-  const call = calls.find((c) => c.path === 'profiles/latency');
-  assert.deepEqual(call.body, { id: 3 });
-  assert.equal(run('savedProfiles[2].lastLatencyMs'), 33);
-});
 
 test('dirty guard blocks editor close until confirmed', () => {
   const f = fixture();
@@ -286,8 +275,8 @@ test('password fields are type=password with show/hide toggles in HTML', () => {
     assert.ok(html.includes(`data-password-for="${id}"`), id + ' toggle');
   }
   for (const id of ['sessionOnly', 'importSessionOnly', 'settingsDialog',
-                    'qualityPanel', 'qualitySparkline', 'groupFilter',
-                    'profileSort', 'measureAllLatency', 'clearProfileSearch',
+                    'groupFilter',
+                    'profileSort', 'clearProfileSearch',
                     'importBulkReport', 'editorTrustWarning'])
     assert.ok(html.includes(`id="${id}"`), id + ' missing');
   assert.match(html, /role="tablist"/);

@@ -171,9 +171,9 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
     {
         return error("helper endpoint is restricted", StatusCode::FORBIDDEN);
     }
-    // GET endpoints; everything else is POST. `/api/prefs` is the one
-    // dual-method endpoint: GET reads the preferences object, POST sets
-    // one allowlisted key.
+    // GET endpoints; everything else is POST. `/api/prefs` and
+    // `/api/settings/log-retention` are dual-method: GET reads,
+    // POST writes.
     let get = [
         "/api/status",
         "/api/profiles",
@@ -181,9 +181,11 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
         "/api/profiles/last",
         "/api/diagnostics",
         "/api/logs",
+        "/api/support-bundle/file",
+        "/api/support-bundle/upload-status",
     ]
     .contains(&path.as_str());
-    let method_ok = if path == "/api/prefs" {
+    let method_ok = if path == "/api/prefs" || path == "/api/settings/log-retention" {
         req.method() == Method::GET || req.method() == Method::POST
     } else {
         req.method() == if get { Method::GET } else { Method::POST }

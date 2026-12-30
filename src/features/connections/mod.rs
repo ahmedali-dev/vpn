@@ -4,6 +4,7 @@
 
 mod attempt;
 mod core_logs;
+mod dns_forwarder;
 mod forwarding;
 mod health;
 mod orchestrator;
@@ -25,5 +26,6 @@ pub use pac::pac_script;
 pub use session::Session;
 pub use status::Reporter;
 pub use status::Status;
+pub use status::{lock_poison_tolerant, read_poison_tolerant, write_poison_tolerant};
 #[cfg(test)]
 mod tests;
