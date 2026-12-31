@@ -3,6 +3,66 @@
 All notable changes to TunnelNest. Versions follow `docs/RELEASE.md`
 (stable `X.Y.Z`, beta `X.Y.Z-beta.N`).
 
+## 11.0.3 — Starts without a tray library
+
+Fixes
+- TunnelNest closed at start on Linux systems without an AppIndicator library.
+  It now runs without a tray icon there. The DEB and RPM packages recommend
+  the library, so a normal install gets the icon.
+
+## 11.0.2 — A clearer Connection activity window
+
+Design
+- Expanded, the log has aligned time, level, source and message columns, a
+  heading per attempt, and coloured edges for warnings and errors. The server,
+  time connected, data used, delay and last check are shown above it.
+- It can be expanded while connecting, reconnecting or after a failure, not
+  only once connected. Esc returns to the small panel before closing it.
+- Each level filter shows its number of lines.
+- The small panel keeps only what helps at a glance, leaving more room for
+  lines, and opens at the newest one.
+
+Logs
+- Scrolling up pauses auto-scroll; Jump to latest, or the end, resumes it.
+- Connections cut together by the server or network become one line with a
+  count instead of a warning for each.
+- Notices that Xray prints as warnings at every start are routine output, and
+  its second timestamp is no longer shown.
+
+## 11.0.1 — Reconnect settings that stick, readable logs
+
+Fixes
+- Settings were not saved for anyone using a colour theme other than the
+  default: the refused theme stopped every later save, while the window still
+  said "Saved". Each change is now sent on its own, and a failed save is shown.
+- The reconnect limit also counts attempts ended by a network change or a core
+  restart, so neither can keep a limited connection retrying forever.
+- A fixed wait no longer grows when a server refuses new connections; it is
+  only raised to the 5-second minimum.
+- A server port that does not use TLS is named as such instead of being
+  reported as a certificate problem.
+- The saved-log timeline no longer shows failures and disconnects as
+  "Connected".
+
+Reconnecting
+- Settings use seconds and a Save button, with a sentence that says what will
+  happen. Choose the same wait every time, or longer waits up to a maximum
+  (`-reconnect-max-delay-ms`).
+- Changes apply to the current connection at once, also during a wait.
+- The status panel shows the attempt, a countdown with progress, Retry now and
+  Stop reconnecting. After the limit it says whether the VPN still protects
+  this device.
+
+Logs
+- Routine core output is hidden unless Show details is on; repeated failures
+  become one line with a count, a plain reason and what to do.
+- Lines from the administrator helper keep their own time and level instead of
+  being wrapped in a second header.
+
+Design
+- Settings are grouped into Connection, Appearance, Notifications, Shortcuts,
+  and Logs and support.
+
 ## 11.0.0 — Safer network changes, steadier tunnel, Hysteria2 and TUIC
 
 Fixed

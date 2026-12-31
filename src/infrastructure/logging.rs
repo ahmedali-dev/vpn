@@ -660,6 +660,43 @@ impl LogRecord {
             self.message
         )
     }
+    /// Reads a line written by `to_text`. Anything else is kept whole as the
+    /// message.
+    pub fn from_text(line: &str, level: LogLevel) -> Self {
+        let parts = || {
+            let (timestamp, rest) = line.split_once(" [")?;
+            let (_, rest) = rest.split_once("] [")?;
+            let (component, rest) = rest.split_once("] [session=")?;
+            let (ids, message) = rest.split_once("] ")?;
+            Some((timestamp, component, ids, message))
+        };
+        let Some((timestamp, component, ids, message)) = parts() else {
+            return Self {
+                timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                level,
+                component: "HELPER".into(),
+                session: String::new(),
+                attempt: None,
+                conn_id: None,
+                code: None,
+                message: line.into(),
+            };
+        };
+        let id = |name: &str| {
+            ids.split(' ')
+                .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+        };
+        Self {
+            timestamp: timestamp.into(),
+            level,
+            component: component.into(),
+            session: ids.split(' ').next().unwrap_or_default().into(),
+            attempt: id("attempt").and_then(|n| n.parse().ok()),
+            conn_id: id("conn").and_then(|n| n.parse().ok()),
+            code: id("code").map(Into::into),
+            message: message.into(),
+        }
+    }
     /// One JSON object per line for log tooling. Field names are
     /// stable; absent correlation fields are omitted, not null.
     pub fn to_ndjson(&self) -> String {
@@ -802,6 +839,21 @@ mod phase3_logging_tests {
         assert_eq!(LogLevel::parse("bogus"), LogLevel::Info);
         assert_eq!(LogFormat::parse("ndjson"), LogFormat::Ndjson);
         assert_eq!(LogFormat::parse("bogus"), LogFormat::Text);
+    }
+    #[test]
+    fn a_text_line_reads_back_as_the_same_record() {
+        let mut original = record("Attempt 2 failed: [odd] text");
+        original.attempt = Some(2);
+        original.code = Some("E-DNS".into());
+        let text = original.to_text();
+        let back = LogRecord::from_text(text.trim_end(), original.level);
+        assert_eq!(back.to_text(), text);
+        assert_eq!(back.to_ndjson(), original.to_ndjson());
+        let odd = LogRecord::from_text("no structure", LogLevel::Warn);
+        assert_eq!(
+            (odd.component.as_str(), odd.message.as_str()),
+            ("HELPER", "no structure")
+        );
     }
     #[test]
     fn text_and_ndjson_records_carry_correlation_ids() {

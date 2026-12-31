@@ -90,6 +90,14 @@ pub(super) struct Pref {
     pub(super) key: String,
     pub(super) value: Value,
 }
+/// Reconnect settings; 0 = unlimited / automatic.
+#[derive(Clone, Copy, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Reconnect {
+    pub(super) max_attempts: u32,
+    pub(super) interval_ms: u32,
+    pub(super) max_delay_ms: u32,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BulkImport {
@@ -173,6 +181,7 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
             "/api/lease",
             "/api/diagnostics",
             "/api/nudge",
+            "/api/reconnect",
         ]
         .contains(&path.as_str())
     {

@@ -181,16 +181,25 @@ pre {
 .activityHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .activityTitleGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #activityActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-.liveTag { font-size: 0.6em; font-weight: 700; color: var(--accent); }
-.connectionLogState { font: 0.8em var(--mono); color: var(--muted); }
+.liveTag { display: none; } /* the state beside the title says it */
+.connectionLogState { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font-size: 0.79em; font-weight: 600; }
+.connectionLogState::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .connectionLogState[data-state="connected"] { color: var(--accent); }
-html[data-theme="dark"] :is(.liveTag, .connectionLogState[data-state="connected"]) { color: var(--mint); }
+.connectionLogState:is([data-state="connecting"], [data-state="verifying"], [data-state="reconnecting"], [data-state="degraded"]) { color: var(--amber); }
+.connectionLogState[data-state="error"] { color: var(--danger); }
+html[data-theme="dark"] .connectionLogState[data-state="connected"] { color: var(--mint); }
 .logFilters { display: flex; flex-wrap: wrap; gap: 6px; }
-.logFilters input { flex: 1 1 180px; width: auto; min-height: 36px; }
+.logFilters input[type="search"] { flex: 1 1 180px; width: auto; min-height: 36px; }
 .logFilters button { padding: 0 10px; border-color: var(--line); background: var(--surface); color: var(--muted); font-size: 0.86em; }
+.logFilters [data-count]::after { content: attr(data-count); margin-inline-start: 6px; opacity: 0.7; font-weight: 400; }
 .logFilters button.selected { background: var(--ink); color: var(--bg); }
 #logs { flex: 1; min-height: 0; }
+#activityActions { align-items: center; }
+#activityActions .logExpand { order: 8; margin-inline-start: 8px; }
 #activityActions .logClose { order: 9; }
+#activityActions :is(.logExpand, .logClose) { width: 36px; min-height: 36px; padding: 0; }
+.logExpand span { display: grid; place-items: center; }
+.logExpand[aria-expanded="false"] .whenExpanded, .logExpand[aria-expanded="true"] .whenDocked { display: none; }
 .follow { display: flex; align-items: center; gap: 8px; font-weight: 400; }
 .logBlock { display: flex; align-items: baseline; gap: 2px 10px; padding: 6px 0; border-bottom: 1px solid var(--line); }
 .logTime { color: var(--muted); }
@@ -198,6 +207,44 @@ html[data-theme="dark"] :is(.liveTag, .connectionLogState[data-state="connected"
 .logBlock[data-level="WARN"] .logLevel { color: var(--amber); }
 .logBlock[data-level="ERROR"] .logLevel, .logBlock[data-level="ERROR"] .logText { color: var(--danger); }
 .logComponent { margin-inline-end: 8px; color: var(--muted); }
+.logAttempt { padding: 12px 0 4px; color: var(--muted); font: 600 1em var(--sans); }
+.logAttempt:first-child { padding-top: 0; }
+.logBlock[data-success] .logMessage { color: var(--accent); font-weight: 700; }
+html[data-theme="dark"] .logBlock[data-success] .logMessage { color: var(--mint); }
+.logFooter .textbutton { margin-inline-start: auto; }
+.logOverview { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 24px; margin: 0; padding: 12px 16px; border: 1px solid var(--line); border-radius: var(--tn-radius-control); }
+.logOverview dt { color: var(--muted); font-size: 0.86em; }
+.logOverview dd { margin: 0; overflow: hidden; font-weight: 600; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+
+/* docked: only what helps while glancing; the rest is one click away */
+#connectionLogDialog:not(.isFullScreen) :is(#exportDiagnostics, #clear, #copyLog) { display: none; }
+#connectionLogDialog:is([data-state="connected"], [data-state="degraded"]) #admin { display: none; }
+#connectionLogDialog:not(.isFullScreen) .logFilters { align-items: center; }
+#connectionLogDialog:not(.isFullScreen) .logFilters input[type="search"] { flex-basis: 110px; min-width: 0; }
+#connectionLogDialog:not(.isFullScreen) [data-count]::after { content: none; }
+#activityActions { margin-inline-start: auto; }
+#activityActions :is(#reconnectConnection, #summaryDisconnect) { min-height: 36px; padding: 0 10px; font-size: 0.93em; }
+#activityActions .textbutton { padding-inline: 8px; }
+
+/* expanded: a page of its own, with real columns */
+#connectionLogDialog.isFullScreen .activityPanel { gap: 14px; padding: 20px 24px 16px; }
+#connectionLogDialog.isFullScreen #admin { display: none; }
+#connectionLogDialog.isFullScreen .logFilters input[type="search"] { max-width: 420px; }
+#connectionLogDialog.isFullScreen .logFilters .follow { margin-inline-start: auto; }
+#connectionLogDialog.isFullScreen #copyLog { order: 2; }
+#connectionLogDialog.isFullScreen #logs { padding: 0; }
+.isFullScreen .logAttempt { position: sticky; z-index: 1; top: 0; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--soft); }
+.isFullScreen .logBlock { gap: 0 16px; padding: 5px 16px; border-inline-start: 3px solid transparent; border-bottom-color: color-mix(in srgb, var(--line) 50%, transparent); }
+.isFullScreen .logBlock:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.isFullScreen .logBlock[data-level="WARN"] { border-inline-start-color: var(--amber); }
+.isFullScreen .logBlock[data-level="ERROR"] { border-inline-start-color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+.isFullScreen .logLevel { flex: 0 0 46px; }
+.isFullScreen .logBlock[data-level="INFO"] .logLevel { color: var(--muted); font-weight: 400; }
+.isFullScreen .logText { display: grid; grid-template-columns: 92px minmax(0, 110ch); }
+.isFullScreen .logComponent { margin: 0; }
+.isFullScreen .logMessage { grid-column: 2; }
+.isFullScreen button.logCopy { min-height: 20px; opacity: 0; }
+.isFullScreen .logBlock:hover .logCopy, .isFullScreen button.logCopy:focus-visible { opacity: 1; }
 .logText { flex: 1; min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; }
 button.logCopy { min-height: 24px; align-self: center; padding: 0 6px; background: transparent; color: var(--muted); }
 
@@ -255,6 +302,9 @@ button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; c
   .editorBar { padding: 10px 14px; }
   .editorBody, .importBody, .savedLogsBody { padding: 14px; }
   .editorStickyActions { bottom: -14px; margin: 0 -14px -14px; padding: 10px 14px; }
+  #connectionLogDialog.isFullScreen .activityPanel { padding: 14px; }
+  .isFullScreen .logText { display: block; }
+  .isFullScreen .logComponent { margin-inline-end: 8px; }
   #connectionLogDialog:not(.isFullScreen) { inset: auto 0 0; width: 100vw; height: 60dvh; border-top: 1px solid var(--line); }
 }
 
@@ -273,4 +323,22 @@ button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; c
 
 .reconnectSettings { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--tn-radius-control); }
 .reconnectSettings legend { padding: 0 6px; font-weight: 600; }
-.reconnectSettings .notice { margin-top: 8px; }
+.reconnectSettings .notice { margin-block: 8px; }
+.reconnectSettings .settingsActions .notice { margin: 0; }
+
+/* settings sections */
+.settingsTabs { display: flex; flex-wrap: wrap; gap: 4px; padding-bottom: 8px; border-bottom: 1px solid var(--line); }
+.settingsTabs button { padding: 0 12px; background: transparent; color: var(--muted); }
+.settingsTabs button:hover { background: var(--soft); filter: none; }
+.settingsTabs button[aria-selected="true"] { background: var(--soft); color: var(--ink); box-shadow: inset 0 -2px 0 var(--accent); }
+.settingsPanel { display: grid; gap: 14px; align-content: start; min-width: 0; }
+.settingsPanel .settingsActions { align-items: center; }
+.fieldName { font-weight: inherit; }
+
+/* readable log rows */
+.logSummary, .logFix, .logDetail { display: block; }
+.logSummary { font-family: var(--sans); }
+.logFix { color: var(--ink); }
+.logDetail { margin-top: 2px; color: var(--muted); font-size: 0.93em; }
+.logFooter { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
+.settingsPanel > h3:first-child { margin-top: 0; padding-top: 0; border-top: 0; }

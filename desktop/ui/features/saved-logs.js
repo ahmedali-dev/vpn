@@ -26,6 +26,10 @@ function parseLogTimestamp(line) {
 }
 function classifyLogEvent(line) {
   const text = line.toLowerCase();
+  // "Attempt 1 failed …; connected=0ms" and "disconnected" both contain
+  // "connected", so failures and disconnects are recognised first.
+  if (/attempt \d+ failed/.test(text)) return "failed";
+  if (/connection state: (stopping|disconnected)/.test(text)) return "disconnected";
   if (/reconnect/.test(text)) return "reconnecting";
   if (/degraded|needs attention/.test(text)) return "degraded";
   if (/connected|verified|authenticated/.test(text)) return "connected";
@@ -111,18 +115,23 @@ function renderSavedLogTimeline(lines) {
 function renderSavedLog() {
   const query = $("searchSavedLogs").value.toLowerCase(),
     level = $("savedLogLevel").value;
-  const lines = savedLogText
-    .split("\n")
-    .filter(
-      (line) =>
-        (!query || line.toLowerCase().includes(query)) &&
-        (level === "all" || line.includes("[" + level + "]")),
-    );
+  const { rows, hidden } = logRows(savedLogText, {
+    query,
+    level: level === "all" ? "ALL" : level,
+    details: document.getElementById?.("savedLogDetails")?.checked === true,
+  });
+  const lines = rows.map((row) => {
+    const failure = describeLogFailure(row);
+    return failure && row.count > 1
+      ? `${row.line}\n    ↳ ${failure.title}: ${failure.reason}`
+      : row.line;
+  });
+  if (hidden) lines.push(`(${hidden} line${hidden === 1 ? "" : "s"} hidden; turn on Show details to see all)`);
   $("savedLogsText").textContent =
-    lines.join("\n") || "No matching log messages.";
+    rows.length ? lines.join("\n") : "No matching log messages.";
   const view = document.getElementById?.("savedLogView")?.value || "timeline";
   let attempts = 0;
-  try { attempts = renderSavedLogTimeline(lines); } catch { attempts = 0; }
+  try { attempts = renderSavedLogTimeline(rows.map((row) => row.line)); } catch { attempts = 0; }
   const timeline = document.getElementById?.("savedLogTimeline");
   const showTimeline = view === "timeline" && attempts > 0;
   if (timeline) timeline.hidden = !showTimeline;
@@ -207,6 +216,8 @@ $("savedLogFiles").onchange = async () => {
 };
 $("searchSavedLogs").oninput = renderSavedLog;
 $("savedLogLevel").onchange = renderSavedLog;
+if (document.getElementById?.("savedLogDetails"))
+  $("savedLogDetails").onchange = renderSavedLog;
 $("downloadSavedLog").onclick = () => {
   if (savedLogName)
     downloadShareBlob(

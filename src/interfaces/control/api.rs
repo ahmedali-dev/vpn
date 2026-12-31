@@ -14,6 +14,7 @@ use super::http::Import;
 use super::http::Link;
 use super::http::LogFile;
 use super::http::Pref;
+use super::http::Reconnect;
 use super::http::RecordResult;
 use super::http::Server;
 use super::http::Share;
@@ -99,6 +100,10 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
                 session.report.nudge();
             }
         }
+        // Saves the reconnect settings and applies them to a running session.
+        "/api/settings/reconnect" => return c.save_reconnect(read::<Reconnect>(req).await?).await,
+        // Helper side of the same change; nothing is stored there.
+        "/api/reconnect" => c.apply_reconnect(read::<Reconnect>(req).await?).await?,
         "/api/profiles/test" => {
             let args = read::<Args>(req).await?.args;
             let _guard = c

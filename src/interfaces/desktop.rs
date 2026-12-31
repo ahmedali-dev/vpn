@@ -82,6 +82,7 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "profiles/benchmark",
         "profiles/benchmark-group",
         "settings/log-retention",
+        "settings/reconnect",
         "support-bundle/preview",
         "support-bundle/upload",
         "profiles/bulk-import",
@@ -475,6 +476,24 @@ fn tray_menu(
         .text("quit", "Quit TunnelNest")
         .build()
 }
+/// The names libappindicator-sys tries, in its order.
+#[cfg(target_os = "linux")]
+const TRAY_LIBRARIES: [&std::ffi::CStr; 4] = [
+    c"libayatana-appindicator3.so.1",
+    c"libappindicator3.so.1",
+    c"libayatana-appindicator3.so",
+    c"libappindicator3.so",
+];
+/// libappindicator-sys panics, ending the whole app, when none of its
+/// libraries can be loaded. Minimal systems do not have one, so look first.
+#[cfg(target_os = "linux")]
+fn any_library_loads(names: &[&std::ffi::CStr]) -> bool {
+    names.iter().any(|name| {
+        // SAFETY: `name` is a valid C string. A library that loads stays
+        // loaded on purpose: the tray uses it for the life of the app.
+        !unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY) }.is_null()
+    })
+}
 /// System tray. Failure is non-fatal: the window and the default close
 /// behaviour keep working without a tray.
 fn build_tray(
@@ -483,6 +502,13 @@ fn build_tray(
     quitting: Arc<AtomicBool>,
 ) -> bool {
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    #[cfg(target_os = "linux")]
+    if !any_library_loads(&TRAY_LIBRARIES) {
+        eprintln!(
+            "TunnelNest: no tray icon, because libayatana-appindicator3 is not installed; the window works as usual"
+        );
+        return false;
+    }
     let Ok(menu) = tray_menu(app, TrayState::Off, &[]) else {
         return false;
     };
@@ -994,6 +1020,15 @@ async fn connect_privileged(control: url::Url, value: Value) -> Result<Value> {
 #[cfg(test)]
 mod tray_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_tray_library_is_reported_instead_of_panicking() {
+        assert!(!any_library_loads(&[c"libtunnelnest-does-not-exist.so.1"]));
+        assert!(any_library_loads(&[
+            c"libtunnelnest-does-not-exist.so.1",
+            c"libc.so.6"
+        ]));
+    }
     #[test]
     fn green_requires_a_proven_connection() {
         let state = |state: &str, health: &str| {

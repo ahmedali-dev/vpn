@@ -49,9 +49,43 @@ document.querySelectorAll("[data-section]").forEach(
     }),
 );
 
-function describeReconnect({ reconnectMaxAttempts: max, reconnectIntervalMs: ms }) {
-  const pace = ms ? `every ${ms >= 1000 ? `${ms / 1000} s` : `${ms} ms`}` : "with automatic delays";
-  return max ? `Saved: up to ${max} attempt${max === 1 ? "" : "s"}, ${pace}.` : `Saved: keeps trying, ${pace}.`;
+/* Settings sections. */
+function showSettingsTab(name, focus = false) {
+  for (const tab of document.querySelectorAll("[data-settings-tab]")) {
+    const active = tab.dataset.settingsTab === name;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $("settingsPanel-" + tab.dataset.settingsTab).hidden = !active;
+    if (active && focus) tab.focus();
+  }
+}
+function openSettings(name) {
+  syncPrefControls();
+  if (name) showSettingsTab(name);
+  const active = [...document.querySelectorAll("[data-settings-tab]")]
+    .find((tab) => tab.getAttribute("aria-selected") === "true");
+  openDialog($("settingsDialog"), active?.id || "closeSettings");
+}
+function setupSettingsTabs() {
+  const tabs = [...document.querySelectorAll("[data-settings-tab]")];
+  tabs.forEach((tab, index) => {
+    tab.onclick = () => showSettingsTab(tab.dataset.settingsTab);
+    tab.onkeydown = (event) => {
+      const forward = getComputedStyle(tab).direction === "rtl" ? "ArrowLeft" : "ArrowRight";
+      const step = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      const next = event.key === "Home" ? 0
+        : event.key === "End" ? tabs.length - 1
+          : step ? (index + (event.key === forward ? 1 : -1) + tabs.length) % tabs.length : null;
+      if (next === null) return;
+      event.preventDefault();
+      showSettingsTab(tabs[next].dataset.settingsTab, true);
+    };
+  });
+  const notifications = $("openNotificationSettings");
+  if (notifications) notifications.onclick = () => {
+    closeDialog($("settingsDialog"));
+    $("notificationsNav").click();
+  };
 }
 function closeProfileActions() {
   $("profileActionsMenu").hidden = true;
@@ -94,10 +128,8 @@ function setupWorkspaceControls() {
     setPref("theme", next);
   };
   const settingsNav = $("settingsNav");
-  if (settingsNav) settingsNav.onclick = () => {
-    syncPrefControls();
-    openDialog($("settingsDialog"), "themePref");
-  };
+  if (settingsNav) settingsNav.onclick = () => openSettings();
+  setupSettingsTabs();
   const closeSettings = $("closeSettings");
   if (closeSettings) closeSettings.onclick = () => closeDialog($("settingsDialog"));
   const themePref = $("themePref");
@@ -116,26 +148,6 @@ function setupWorkspaceControls() {
   const autostartPref = $("autostartEnabledPref");
   if (autostartPref) autostartPref.onchange = () =>
     setPref("autostartEnabled", !!autostartPref.checked);
-  for (const [id, key, name] of [
-    ["reconnectMaxPref", "reconnectMaxAttempts", "Maximum attempts"],
-    ["reconnectIntervalPref", "reconnectIntervalMs", "Interval"],
-  ]) {
-    const input = $(id);
-    if (input) input.onchange = async () => {
-      const [min, max] = RECONNECT_LIMITS[key];
-      const status = $("reconnectStatus");
-      const value = normalizePref(key, input.value.trim());
-      input.setAttribute("aria-invalid", String(value === undefined));
-      if (value === undefined) {
-        status.className = "notice error";
-        status.textContent = `${name}: enter 0, or a whole number from ${min} to ${max}. Not saved.`;
-        return;
-      }
-      await setPref(key, value);
-      status.className = "notice success";
-      status.textContent = describeReconnect(uiPrefs) + (isRunning() ? " Applies from the next connection." : "");
-    };
-  }
   const shortcutsPref = $("shortcutsEnabledPref");
   if (shortcutsPref) shortcutsPref.onchange = () =>
     setPref("shortcutsEnabled", !!shortcutsPref.checked);
@@ -153,6 +165,7 @@ function setupWorkspaceControls() {
   };
   $("connectionLogDialog").addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !$("connectionLogDialog").matches?.(":modal")) {
+      if (!connectionLogCompact) { event.preventDefault(); setLogExpanded(false); return; }
       connectionLogDismissed = true;
       $("connectionLogDialog").close();
       updateDashboard();
@@ -160,7 +173,7 @@ function setupWorkspaceControls() {
   });
   $("connectionLogDialog").addEventListener("cancel", () => { connectionLogDismissed = true; updateDashboard(); });
   $("reconnectConnection").onclick = async () => { const args = [...lastStartedArgs]; if (!args.length || busy) return; await stopConnection(); await startConnection(args); };
-  $("expandLog").onclick = () => { connectionLogCompact = !connectionLogCompact; $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize"; $("expandLog").setAttribute("aria-expanded", String(!connectionLogCompact)); updateDashboard(); };
+  $("expandLog").onclick = () => setLogExpanded(connectionLogCompact);
   trigger.addEventListener("keydown", (event) => {
     if (menu.hidden && ["ArrowDown", "ArrowUp"].includes(event.key)) {
       event.preventDefault();

@@ -85,12 +85,12 @@ test('palette fuzzy search ranks real actions', () => {
 
 test('log blocks parse real lines and copy per line', () => {
   const dash = ui('features','dashboard.js');
-  assert.match(dash, /function parseLogLine/);
+  assert.match(ui('features','log-view.js'), /function parseLogLine/);
   assert.match(dash, /logBlock/); assert.match(dash, /logCopy/);
   assert.match(dash, /Copy this log line/);
 });
 
-test('version 11.0.0 everywhere', () => {
-  assert.match(fs.readFileSync(path.join(__dirname,'..','Cargo.toml'),'utf8'), /version = "11\.0\.0"/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname,'package.json'),'utf8')).version, '11.0.0');
+test('the desktop package and the engine have the same version', () => {
+  const cargo = fs.readFileSync(path.join(__dirname,'..','Cargo.toml'),'utf8').match(/^version = "([^"]+)"/m)[1];
+  assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname,'package.json'),'utf8')).version, cargo);
 });

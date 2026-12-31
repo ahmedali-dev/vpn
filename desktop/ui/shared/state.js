@@ -128,7 +128,7 @@ async function apiText(path) {
  * backend supports it, with localStorage as fallback and a one-way
  * migration of pre-existing local values into the backend. Every
  * helper degrades gracefully when fields/endpoints are absent. */
-const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled", "reconnectMaxAttempts", "reconnectIntervalMs", "uiTheme"];
+const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled", "reconnectMaxAttempts", "reconnectIntervalMs", "reconnectMaxDelayMs"];
 const PREF_LOCAL_KEYS = {
   theme: "tunnelnest.theme",
   sidebar: "tunnelnest-sidebar",
@@ -138,12 +138,14 @@ const PREF_LOCAL_KEYS = {
   autostartEnabled: "tunnelnest.autostartEnabled",
   reconnectMaxAttempts: "tunnelnest.reconnectMaxAttempts",
   reconnectIntervalMs: "tunnelnest.reconnectIntervalMs",
+  reconnectMaxDelayMs: "tunnelnest.reconnectMaxDelayMs",
   uiTheme: "tunnelnest.uiTheme",
 };
 /* Reconnect limits, same as the backend. 0 = unlimited / automatic. */
 const RECONNECT_LIMITS = {
   reconnectMaxAttempts: [1, 1000],
   reconnectIntervalMs: [500, 600000],
+  reconnectMaxDelayMs: [2000, 600000],
 };
 function normalizePref(key, value) {
   if (value === undefined || value === null || value === "") return undefined;
@@ -195,6 +197,7 @@ let uiPrefs = {
   autostartEnabled: localPref("autostartEnabled") === true,
   reconnectMaxAttempts: localPref("reconnectMaxAttempts") ?? 0,
   reconnectIntervalMs: localPref("reconnectIntervalMs") ?? 0,
+  reconnectMaxDelayMs: localPref("reconnectMaxDelayMs") ?? 0,
   uiTheme: localPref("uiTheme"),
 };
 let prefsBackendAvailable = null;
@@ -241,10 +244,7 @@ function syncPrefControls() {
   if (failover) failover.checked = uiPrefs.failoverEnabled === true;
   const autostart = document.getElementById?.("autostartEnabledPref");
   if (autostart) autostart.checked = uiPrefs.autostartEnabled === true;
-  for (const [id, value] of [["reconnectMaxPref", uiPrefs.reconnectMaxAttempts], ["reconnectIntervalPref", uiPrefs.reconnectIntervalMs]]) {
-    const input = document.getElementById?.(id);
-    if (input && document.activeElement !== input) input.value = String(value ?? 0);
-  }
+  if (typeof syncReconnectForm === "function") syncReconnectForm();
   const hint = document.getElementById?.("sbHint");
   if (hint) hint.hidden = uiPrefs.shortcutsEnabled === false;
   try { globalThis.TunnelNestDropdowns?.refresh(); } catch {}
@@ -261,15 +261,17 @@ async function setPref(key, value) {
   } catch {}
   if (key === "theme") applyThemePref();
   syncPrefControls();
-  if (prefsBackendAvailable !== false) {
-    try {
-      await api("prefs", { key, value: normalized });
-      prefsBackendAvailable = true;
-    } catch {
-      // The UI theme is kept in this window only; its refusal says nothing
-      // about the other settings.
-      if (key !== "uiTheme") prefsBackendAvailable = false;
-    }
+  // The colour theme lives in this window only (themes.js stores it).
+  if (key === "uiTheme") return normalized;
+  // Every change is sent, whatever happened to earlier ones: one refused or
+  // failed save must never stop the following ones.
+  try {
+    await api("prefs", { key, value: normalized });
+    prefsBackendAvailable = true;
+  } catch (error) {
+    prefsBackendAvailable = false;
+    if (typeof showOperationMessage === "function")
+      showOperationMessage(`This setting could not be saved and will be lost when the app closes: ${error.message}`, "error");
   }
   return normalized;
 }
@@ -300,7 +302,7 @@ async function loadPrefs() {
       const local = localPref(key);
       if (local !== undefined) {
         uiPrefs[key] = local;
-        try { await api("prefs", { key, value: local }); } catch { prefsBackendAvailable = false; }
+        try { await api("prefs", { key, value: local }); } catch {}
       }
     }
   }

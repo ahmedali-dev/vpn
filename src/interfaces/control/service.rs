@@ -9,6 +9,7 @@ use super::helper::close_helper;
 use super::helper::helper_request;
 use super::helper::mirror_logs;
 use super::helper::valid_helper;
+use super::http::Reconnect;
 use crate::config::Config;
 use crate::logging;
 use crate::runtime::Reporter;
@@ -29,6 +30,13 @@ use std::time::Instant;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+/// Command-line option and app-wide setting for each reconnect value.
+const RECONNECT_OPTIONS: [(&str, &str); 3] = [
+    ("reconnect-max-attempts", "reconnectMaxAttempts"),
+    ("reconnect-interval-ms", "reconnectIntervalMs"),
+    ("reconnect-max-delay-ms", "reconnectMaxDelayMs"),
+];
+
 impl Control {
     pub fn new(
         host: String,
@@ -47,6 +55,7 @@ impl Control {
             store: Mutex::new(store),
             helper: AsyncMutex::new(None),
             helper_failure: Mutex::new(None),
+            profile_reconnect: Mutex::new([None; 3]),
             last_lease: AtomicU64::new(0),
             epoch: Instant::now(),
             log_dir: Mutex::new(logging::default_dir().ok()),
@@ -163,6 +172,54 @@ impl Control {
             let _ = store.remember_host_key(host, port as u16, key);
         }
     }
+    pub(super) async fn save_reconnect(&self, wanted: Reconnect) -> Result<Value> {
+        let Reconnect {
+            max_attempts,
+            interval_ms,
+            max_delay_ms,
+        } = wanted;
+        crate::recovery::RetrySettings::from_numbers(max_attempts, interval_ms, max_delay_ms)?;
+        let values = [max_attempts, interval_ms, max_delay_ms];
+        let mut index = 0;
+        let prefs = crate::runtime::lock_poison_tolerant(&self.store)
+            .as_mut()
+            .context("settings storage unavailable")?
+            .set_reconnect_prefs(RECONNECT_OPTIONS.map(|(_, key)| {
+                index += 1;
+                (key, values[index - 1])
+            }))?;
+        let own = *crate::runtime::lock_poison_tolerant(&self.profile_reconnect);
+        let effective = Reconnect {
+            max_attempts: own[0].unwrap_or(max_attempts),
+            interval_ms: own[1].unwrap_or(interval_ms),
+            max_delay_ms: own[2].unwrap_or(max_delay_ms),
+        };
+        // Saving succeeded either way; say whether the running connection
+        // took the change too.
+        let applied = match self.helper_url().await {
+            Some(url) => helper_request(&url, "reconnect", Some(json!(effective)))
+                .await
+                .is_ok(),
+            None => self.apply_reconnect(effective).await.is_ok(),
+        };
+        Ok(json!({
+            "prefs": prefs,
+            "applied": applied,
+            "profileOverrides": own.iter().any(Option::is_some),
+        }))
+    }
+    /// Hands the settings to the session running in this process, if any.
+    pub(super) async fn apply_reconnect(&self, wanted: Reconnect) -> Result<()> {
+        let settings = crate::recovery::RetrySettings::from_numbers(
+            wanted.max_attempts,
+            wanted.interval_ms,
+            wanted.max_delay_ms,
+        )?;
+        if let Some(session) = self.session.lock().await.as_ref() {
+            session.report.set_retry_settings(settings);
+        }
+        Ok(())
+    }
     pub(super) async fn start(&self, mut args: Vec<String>) -> Result<()> {
         let mut c = Config::parse(&args)?;
         // App-wide reconnect settings; a value set on the profile wins.
@@ -171,10 +228,13 @@ impl Control {
                 .as_ref()
                 .and_then(|store| store.prefs().ok())
                 .unwrap_or_default();
-            for (flag, key) in [
-                ("reconnect-max-attempts", "reconnectMaxAttempts"),
-                ("reconnect-interval-ms", "reconnectIntervalMs"),
-            ] {
+            let own = RECONNECT_OPTIONS.map(|(flag, _)| {
+                c.flags
+                    .contains_key(flag)
+                    .then(|| c.number(flag, 0).unwrap_or(0))
+            });
+            *crate::runtime::lock_poison_tolerant(&self.profile_reconnect) = own;
+            for (flag, key) in RECONNECT_OPTIONS {
                 if let Some(value) = prefs[key].as_u64().filter(|n| *n > 0)
                     && !c.flags.contains_key(flag)
                 {

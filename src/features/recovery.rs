@@ -92,26 +92,87 @@ pub const FAST_RETRY_BUDGET: u32 = 5;
 pub const NEAR_IMMEDIATE_RETRY: Duration = Duration::from_millis(200);
 pub const SLOW_RETRY_BASE: Duration = Duration::from_secs(60);
 
+/// The user's reconnect settings. None = unlimited attempts / automatic
+/// delays / the automatic longest delay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RetrySettings {
+    pub max_attempts: Option<u32>,
+    /// The same wait before every attempt.
+    pub interval: Option<Duration>,
+    /// Longest wait when the delays grow; unused with `interval`.
+    pub max_delay: Option<Duration>,
+}
+impl RetrySettings {
+    /// From stored numbers, where 0 means automatic.
+    pub fn from_numbers(
+        attempts: u32,
+        interval_ms: u32,
+        max_delay_ms: u32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            attempts <= 1000,
+            "invalid reconnect-max-attempts: expected 0 (unlimited) to 1000"
+        );
+        anyhow::ensure!(
+            interval_ms == 0 || (500..=600_000).contains(&interval_ms),
+            "invalid reconnect-interval-ms: expected 0 (automatic) or 500..=600000"
+        );
+        anyhow::ensure!(
+            max_delay_ms == 0 || (2000..=600_000).contains(&max_delay_ms),
+            "invalid reconnect-max-delay-ms: expected 0 (automatic) or 2000..=600000"
+        );
+        let duration = |ms: u32| (ms > 0).then(|| Duration::from_millis(ms.into()));
+        Ok(Self {
+            max_attempts: (attempts > 0).then_some(attempts),
+            interval: duration(interval_ms),
+            max_delay: duration(max_delay_ms),
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct RetryPolicy {
     failures: u32,
     kex_disconnects: u32,
-    /// User settings; None = unlimited attempts / automatic backoff.
-    max_attempts: Option<u32>,
-    interval: Option<Duration>,
+    /// Attempts since the last healthy minute, whatever ended them. Only the
+    /// user's limit uses this; the delays follow `failures`.
+    used: u32,
+    settings: RetrySettings,
 }
 impl RetryPolicy {
-    pub fn configured(max_attempts: Option<u32>, interval: Option<Duration>) -> Self {
+    pub fn configured(settings: RetrySettings) -> Self {
         Self {
-            max_attempts,
-            interval,
+            settings,
             ..Self::default()
         }
+    }
+    /// Settings changed while running. The attempts already used still count.
+    pub fn apply(&mut self, settings: RetrySettings) {
+        self.settings = settings;
+    }
+    pub fn settings(&self) -> RetrySettings {
+        self.settings
+    }
+    /// Counts an ended attempt toward the user's limit. Core restarts and
+    /// interruptions by a network change count too, so neither can keep a
+    /// limited session retrying forever. Losing a connection that was healthy
+    /// for a minute to a network change is not a failed attempt.
+    pub fn count_attempt(&mut self, connected: Duration, network_changed: bool) {
+        if connected >= Duration::from_secs(60) {
+            self.used = u32::from(!network_changed);
+        } else {
+            self.used = self.used.saturating_add(1);
+        }
+    }
+    pub fn used(&self) -> u32 {
+        self.used
     }
     /// The first failure starts the count, so `max_attempts` reconnects may
     /// follow it before this is true.
     pub fn exhausted(&self) -> bool {
-        self.max_attempts.is_some_and(|max| self.failures > max)
+        self.settings
+            .max_attempts
+            .is_some_and(|max| self.used > max)
     }
     /// A minute of connected service restores the fast budget.
     /// Jitter is supplied by the caller to make policy tests deterministic.
@@ -126,20 +187,36 @@ impl RetryPolicy {
             // (<300ms); if it also fails, `connected` is ~0 next time
             // and the normal exponential backoff applies from there.
             self.failures = 1;
-            return Some(self.interval.unwrap_or(NEAR_IMMEDIATE_RETRY));
+            return Some(self.settings.interval.unwrap_or(NEAR_IMMEDIATE_RETRY));
         }
         self.failures += 1;
-        if self.interval.is_some() {
-            return self.interval;
+        Some(self.scheduled(jitter))
+    }
+    /// The wait that follows the failures so far.
+    fn scheduled(&self, jitter: f64) -> Duration {
+        if let Some(interval) = self.settings.interval {
+            return interval;
         }
         let jitter_factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
-        if self.is_slow() {
-            return Some(Duration::from_secs_f64(
-                SLOW_RETRY_BASE.as_secs_f64() * jitter_factor,
-            ));
+        let doubled = (2u64 << self.failures.saturating_sub(1).min(20)) as f64;
+        if let Some(longest) = self.settings.max_delay {
+            let longest = longest.as_secs_f64();
+            return Duration::from_secs_f64((doubled.min(longest) * jitter_factor).min(longest));
         }
-        let base = (2u64 << (self.failures - 1)).min(30) as f64;
-        Some(Duration::from_secs_f64((base * jitter_factor).min(30.0)))
+        if self.is_slow() {
+            return Duration::from_secs_f64(SLOW_RETRY_BASE.as_secs_f64() * jitter_factor);
+        }
+        Duration::from_secs_f64((doubled.min(30.0) * jitter_factor).min(30.0))
+    }
+    /// The wait recomputed after a settings change, without counting another
+    /// failure.
+    pub fn rescheduled(&self, jitter: f64) -> Duration {
+        let normal = self.scheduled(jitter);
+        if self.kex_disconnects > 0 {
+            normal.max(self.kex_floor(jitter))
+        } else {
+            normal
+        }
     }
     pub fn failures(&self) -> u32 {
         self.failures
@@ -156,7 +233,10 @@ impl RetryPolicy {
         let normal = self
             .failed(connected, jitter)
             .unwrap_or(KEX_DISCONNECT_MIN_BACKOFF);
-        let shift = (self.kex_disconnects - 1).min(4);
+        normal.max(self.kex_floor(jitter))
+    }
+    fn kex_floor(&self, jitter: f64) -> Duration {
+        let shift = self.kex_disconnects.saturating_sub(1).min(4);
         let floor_base = (KEX_DISCONNECT_MIN_BACKOFF.as_secs() << shift)
             .min(KEX_DISCONNECT_MAX_BACKOFF.as_secs());
         let factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
@@ -165,7 +245,12 @@ impl RetryPolicy {
         let floor = Duration::from_secs_f64(
             (floor_base as f64 * factor.max(1.0)).min(KEX_DISCONNECT_MAX_BACKOFF.as_secs_f64()),
         );
-        normal.max(floor)
+        // A wait the user chose keeps the minimum pause but does not grow
+        // past their setting.
+        match self.settings.interval.or(self.settings.max_delay) {
+            Some(chosen) => floor.min(chosen.max(KEX_DISCONNECT_MIN_BACKOFF)),
+            None => floor,
+        }
     }
     /// Any non-kex outcome breaks the kex streak (the server let
     /// us through key exchange again, or failed differently).
@@ -343,23 +428,83 @@ mod tests {
     #[test]
     fn user_limits_replace_the_automatic_schedule() {
         let every = Duration::from_millis(1500);
-        let mut p = RetryPolicy::configured(Some(3), Some(every));
+        let settings = RetrySettings::from_numbers(3, 1500, 0).unwrap();
+        let mut p = RetryPolicy::configured(settings);
+        let fail = |p: &mut RetryPolicy, connected| {
+            p.count_attempt(connected, false);
+            p.failed(connected, 0.9)
+        };
         for _ in 0..3 {
-            assert_eq!(p.failed(Duration::ZERO, 0.9), Some(every));
+            assert_eq!(fail(&mut p, Duration::ZERO), Some(every));
             assert!(!p.exhausted());
         }
-        p.failed(Duration::ZERO, 0.5);
+        fail(&mut p, Duration::ZERO);
         assert!(p.exhausted(), "three reconnects were allowed");
         // A healthy minute restores the full number of attempts.
-        assert_eq!(p.failed(Duration::from_secs(60), 0.5), Some(every));
+        assert_eq!(fail(&mut p, Duration::from_secs(60)), Some(every));
         assert!(!p.exhausted());
-        // A server that is refusing us still gets its minimum pause.
-        assert!(p.failed_kex_disconnect(Duration::ZERO, 0.5) >= KEX_DISCONNECT_MIN_BACKOFF);
+        // A server that is refusing us still gets its minimum pause, but the
+        // chosen wait no longer grows behind the user's back.
+        for _ in 0..6 {
+            assert_eq!(
+                p.failed_kex_disconnect(Duration::ZERO, 0.9),
+                KEX_DISCONNECT_MIN_BACKOFF
+            );
+        }
         let mut unlimited = RetryPolicy::default();
         for _ in 0..500 {
-            unlimited.failed(Duration::ZERO, 0.5);
+            fail(&mut unlimited, Duration::ZERO);
         }
         assert!(!unlimited.exhausted());
+    }
+    #[test]
+    fn growing_delays_stop_at_the_longest_wait() {
+        let delays = |max_delay_ms| {
+            let settings = RetrySettings::from_numbers(0, 0, max_delay_ms).unwrap();
+            let mut p = RetryPolicy::configured(settings);
+            (0..9)
+                .map(|_| p.failed(Duration::ZERO, 0.5).unwrap().as_secs())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(delays(10_000), [2, 4, 8, 10, 10, 10, 10, 10, 10]);
+        assert_eq!(delays(300_000), [2, 4, 8, 16, 32, 64, 128, 256, 300]);
+        let mut p = RetryPolicy::configured(RetrySettings::from_numbers(0, 0, 10_000).unwrap());
+        for _ in 0..100 {
+            assert!(p.failed(Duration::ZERO, 1.0).unwrap() <= Duration::from_secs(10));
+        }
+    }
+    #[test]
+    fn network_changes_and_core_restarts_cannot_bypass_the_limit() {
+        let mut p = RetryPolicy::configured(RetrySettings::from_numbers(2, 0, 0).unwrap());
+        // Moving a healthy connection to another network costs nothing.
+        p.count_attempt(Duration::from_secs(600), true);
+        assert_eq!(p.used(), 0);
+        for _ in 0..2 {
+            p.count_attempt(Duration::ZERO, true);
+            assert!(!p.exhausted());
+        }
+        // A core restart does not call `failed`, and still counts.
+        p.count_attempt(Duration::from_secs(5), false);
+        assert!(p.exhausted());
+        assert_eq!(p.failures(), 0, "the delays are not affected");
+    }
+    #[test]
+    fn settings_changed_during_a_wait_apply_at_once() {
+        let mut p = RetryPolicy::default();
+        for _ in 0..8 {
+            p.count_attempt(Duration::ZERO, false);
+            p.failed(Duration::ZERO, 0.5);
+        }
+        assert_eq!(p.rescheduled(0.5), Duration::from_secs(60));
+        p.apply(RetrySettings::from_numbers(20, 3000, 0).unwrap());
+        assert_eq!(p.rescheduled(0.5), Duration::from_secs(3));
+        assert_eq!(p.failures(), 8, "looking at the wait is not a failure");
+        assert!(!p.exhausted());
+        p.apply(RetrySettings::from_numbers(5, 3000, 0).unwrap());
+        assert!(p.exhausted(), "attempts already used count");
+        for bad in [(1001, 0, 0), (0, 499, 0), (0, 600_001, 0), (0, 0, 1999)] {
+            assert!(RetrySettings::from_numbers(bad.0, bad.1, bad.2).is_err());
+        }
     }
     #[test]
     fn retry_budget_backoff_and_cap() {

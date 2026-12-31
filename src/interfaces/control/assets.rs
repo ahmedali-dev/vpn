@@ -169,6 +169,20 @@ pub(super) fn asset(path: &str) -> Response {
             )),
             "text/javascript; charset=utf-8",
         ),
+        "/features/log-view.js" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/features/log-view.js"
+            )),
+            "text/javascript; charset=utf-8",
+        ),
+        "/features/reconnect-settings.js" => (
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/desktop/ui/features/reconnect-settings.js"
+            )),
+            "text/javascript; charset=utf-8",
+        ),
         "/features/tunnel-panel.js" => (
             include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),

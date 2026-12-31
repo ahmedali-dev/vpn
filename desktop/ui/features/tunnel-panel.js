@@ -19,15 +19,21 @@ const PANEL_TEXT = {
 
 /* What went wrong and the one thing to do about it, by backend error code. */
 const FAILURE_ADVICE = {
-  "E-SSH-AUTH": { text: "The server rejected your username, password or key.", action: "edit", label: "Edit sign-in details", field: "password", step: 2 },
-  "E-HOSTKEY": { text: "The server's identity is not the one you trust. Do not continue unless you know why it changed.", action: "edit", label: "Review server key", field: "hostKey", step: 1 },
-  "E-TLS-TRUST": { text: "The server's certificate could not be verified.", action: "edit", label: "Review security settings", field: "sshSNI", step: 1 },
+  "E-SSH-AUTH": { text: "The server rejected your username, password or key.", fix: "Check the username, password or key in the profile.", action: "edit", label: "Edit sign-in details", field: "password", step: 2 },
+  "E-HOSTKEY": { text: "The server's identity is not the one you trust. Do not continue unless you know why it changed.", fix: "Ask the server owner whether the key was changed.", action: "edit", label: "Review server key", field: "hostKey", step: 1 },
+  "E-TLS-TRUST": { text: "The server's certificate could not be verified.", fix: "Check the server name (SNI) and the certificate setting in the profile.", action: "edit", label: "Review security settings", field: "sshSNI", step: 1 },
   "E-DNS": { text: "The server's address could not be found. Check the server name and your internet connection.", action: "retry", label: "Try again", step: 0 },
-  "E-TRANSPORT": { text: "The server did not answer. It may be down, or this network may block it.", action: "retry", label: "Try again", step: 0 },
-  "E-TUN": { text: "Full-device routing could not be set up.", action: "log", label: "Show log", step: 3 },
-  "E-CORE": { text: "The networking core stopped.", action: "log", label: "Show log", step: 0 },
-  "E-CONFIG": { text: "This profile has a setting that does not work.", action: "edit", label: "Edit profile", field: "profileName", step: 0 },
+  "E-TRANSPORT": { text: "The server did not answer. It may be down, or this network may block it.", fix: "Check your internet connection, or try another server or network.", action: "retry", label: "Try again", step: 0 },
+  "E-TUN": { text: "Full-device routing could not be set up.", fix: "Turn off other VPNs, then connect again.", action: "log", label: "Show log", step: 3 },
+  "E-CORE": { text: "The networking core stopped.", fix: "Turn on Show details to see the core's messages.", action: "log", label: "Show log", step: 0 },
+  "E-CONFIG": { text: "This profile has a setting that does not work.", fix: "Open the profile and correct the setting named in this line.", action: "edit", label: "Edit profile", field: "profileName", step: 0 },
 };
+// The server answered, but not with TLS.
+const NOT_TLS = { text: "This server port does not use TLS.", fix: "Turn TLS off in the profile, or check the port number.", action: "edit", label: "Edit profile", field: "profileName", step: 1 };
+function failureAdvice(code, reason) {
+  if (/wrong version number|tls_validate_record_header/i.test(reason || "")) return NOT_TLS;
+  return FAILURE_ADVICE[code] || null;
+}
 const REMEMBERED_KEY_CHANGED = /different key than the one remembered/i;
 
 function panelState(status, running = connectionState) {
@@ -49,12 +55,41 @@ function failureOf(status) {
   const last = status?.recovery?.lastFailure;
   const code = status?.errorCode || last?.errorCode || "";
   const reason = status?.error || last?.reason || "";
-  return { code, reason, advice: FAILURE_ADVICE[code] || null };
+  return { code, reason, advice: failureAdvice(code, reason) };
 }
 
 function secondsUntil(stamp, now = Date.now()) {
   const at = Date.parse(stamp || "");
   return Number.isFinite(at) ? Math.max(0, Math.ceil((at - now) / 1000)) : null;
+}
+
+/* The current reconnect attempt and the wait before it. */
+function retryProgress(status, now) {
+  const recovery = status?.recovery || {};
+  const wait = secondsUntil(recovery.nextRetryAt, now);
+  const limit = Number(recovery.maxAttempts || 0);
+  const number = limit
+    ? Math.min(Math.max(Number(recovery.attemptsUsed ?? recovery.consecutiveFailures) || 0, 1), limit)
+    : Number(recovery.attempt || 0) + (wait ? 1 : 0);
+  const total = Date.parse(recovery.nextRetryAt || "") - Date.parse(recovery.waitStartedAt || "");
+  return {
+    count: limit ? `Attempt ${number} of ${limit}` : number ? `Attempt ${number}` : "Reconnecting",
+    wait: wait ? `Next try in ${formatWait(wait)}` : "Trying now…",
+    waiting: !!wait,
+    progress: wait && total > 0
+      ? Math.min(1, Math.max(0, 1 - (Date.parse(recovery.nextRetryAt) - now) / total)) : null,
+  };
+}
+function formatWait(seconds) {
+  return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+}
+/* Whether anything still protects this device after the tunnel ended. */
+function trafficAfterStop(status) {
+  if (!status) return "";
+  if (!status?.tunActive) return "Apps that use the local proxy have no connection now.";
+  return status.recovery?.tunCleanupVerified === false
+    ? "TunnelNest could not confirm that its routes were removed, so your internet may not work until you restart the app."
+    : "The VPN is off: this device now uses its normal connection, unprotected.";
 }
 
 /* {state, title, tag, hint, action: {kind, label, field?} | null} */
@@ -74,16 +109,9 @@ function describePanel(status, running, hasProfiles, now = Date.now()) {
     copy.detail = status?.health?.error || "";
     copy.action = { kind: "check", label: "Check now" };
   } else if (state === "reconnecting") {
-    const attempt = Number(status?.recovery?.attempt || 0);
-    const wait = secondsUntil(status?.recovery?.nextRetryAt, now);
-    const limit = Number(status?.recovery?.maxAttempts || 0);
-    const failures = Number(status?.recovery?.consecutiveFailures || 0);
-    const count = (n) => (limit ? `${Math.min(n, limit)} of ${limit}` : `${n}`);
+    copy.retry = retryProgress(status, now);
     const parts = [failure.advice?.text || "The connection was interrupted."];
-    if (wait) {
-      parts.push(`Attempt ${limit ? count(failures) : attempt + 1} in ${wait}s.`);
-      copy.action = { kind: "nudge", label: "Retry now" };
-    } else if (attempt) parts.push(`Attempt ${limit ? count(failures) : attempt}…`);
+    if (copy.retry.waiting) copy.action = { kind: "nudge", label: "Retry now" };
     if (status?.recovery?.tunHeldFailClosed && status?.tunActive)
       parts.push("Traffic is blocked until it reconnects.");
     copy.hint = parts.join(" ");
@@ -98,8 +126,14 @@ function describePanel(status, running, hasProfiles, now = Date.now()) {
         ? { kind: advice.action, label: advice.label, field: advice.field }
         : { kind: "retry", label: "Try again" };
     }
-    if (status?.recovery?.gaveUp)
-      copy.hint += ` Stopped after ${status.recovery.maxAttempts} reconnect attempt${status.recovery.maxAttempts === 1 ? "" : "s"}.`;
+    if (status?.recovery?.gaveUp) {
+      const limit = Number(status.recovery.maxAttempts);
+      copy.title = "Stopped reconnecting";
+      copy.tag = "STOPPED";
+      copy.hint = `${limit} attempt${limit === 1 ? "" : "s"} failed. ${copy.hint}`;
+      copy.action = { kind: "retry", label: "Try again" };
+    }
+    copy.hint = `${copy.hint} ${trafficAfterStop(status)}`.trim();
   }
   return copy;
 }
@@ -212,6 +246,17 @@ function renderTunnelPanel(selected, fullDevice) {
     button.hidden = !copy.action;
     if (copy.action) set("panelAction", copy.action.label);
   }
+  const retry = document.getElementById("retryStatus");
+  if (retry) {
+    retry.hidden = !copy.retry;
+    if (copy.retry) {
+      set("retryCount", copy.retry.count);
+      set("retryWait", copy.retry.wait);
+      const bar = document.getElementById("retryProgress");
+      if (copy.retry.progress === null) bar?.removeAttribute?.("value");
+      else if (bar) bar.value = copy.retry.progress;
+    }
+  }
   const speed = sampleSpeed(status, copy.state);
   const show = (id, visible) => {
     const el = document.getElementById(id);
@@ -277,7 +322,7 @@ async function runPanelAction() {
   }
 }
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { panelState, describePanel, connectionSteps, sampleSpeed, formatSpeed, formatAgo, speedPath };
+  module.exports = { panelState, describePanel, failureAdvice, connectionSteps, sampleSpeed, formatSpeed, formatAgo, speedPath };
 } else {
   const button = document.getElementById("panelAction");
   if (button) button.onclick = runPanelAction;

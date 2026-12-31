@@ -92,46 +92,46 @@ function updateConsoleChrome(selected, tun) {
 
 /* Log level filter: real lines are "timestamp [LEVEL] [COMPONENT] msg". */
 let logLevelFilter = "ALL";
-function filteredLogText() {
-  const text = lastLogs.slice(clearOffset);
-  const query = (document.getElementById("logSearch")?.value || "").trim().toLowerCase();
-  if (logLevelFilter === "ALL" && !query) return text;
-  const tag = logLevelFilter === "ALL" ? "" : "[" + logLevelFilter + "]";
-  return text
-    .split("\n")
-    .filter((line) => line.includes(tag) && line.toLowerCase().includes(query))
-    .join("\n");
+/* What the log shows now, after folding, level and search. */
+function visibleLog() {
+  return logRows(lastLogs.slice(clearOffset), {
+    level: logLevelFilter,
+    query: document.getElementById("logSearch")?.value || "",
+    details: document.getElementById("logDetails")?.checked === true,
+  });
 }
-function parseLogLine(line) {
-  const m = String(line).match(/^(\S+)\s+\[(INFO|WARN|ERROR|DEBUG)\]\s*(.*)$/);
-  if (!m) return { time: "", level: "", component: "", text: String(line) };
-  let time = m[1];
-  if (time.includes("T")) {
-    const date = new Date(time);
-    time = Number.isNaN(date.getTime())
-      ? time.slice(11, 19)
-      : date.toTimeString().slice(0, 8);
-  }
-  let text = m[3], component = "";
-  // "[COMPONENT] [session=… attempt=… code=…] message"
-  const tagged = text.match(/^\[([A-Z0-9_-]+)\]\s*(?:\[session=[0-9a-f]+([^\]]*)\]\s*)?(.*)$/);
-  if (tagged) {
-    component = tagged[1];
-    const attempt = tagged[2]?.match(/attempt=(\d+)/)?.[1];
-    text = (Number(attempt) > 1 ? "(try " + attempt + ") " : "") + tagged[3];
-  }
-  return { time, level: m[2], component, text };
+function filteredLogText() {
+  return visibleLog().rows.map((row) => row.line).join("\n");
+}
+/* "Failed 4 times: the server did not answer" above the technical line. */
+function appendLogFailure(body, row) {
+  const failure = describeLogFailure(row);
+  if (!failure) return false;
+  const summary = document.createElement("strong");
+  summary.className = "logSummary";
+  summary.textContent = `${failure.title}: ${failure.reason}`;
+  const fix = document.createElement("span");
+  fix.className = "logFix"; fix.textContent = failure.fix;
+  const detail = document.createElement("span");
+  detail.className = "logDetail"; detail.textContent = row.entry.text;
+  body.append(summary, ...(failure.fix ? [fix] : []), detail);
+  return true;
 }
 function renderLogs() {
   const box = document.getElementById("logs");
   if (!box) return;
-  const text = filteredLogText();
+  const { rows, hidden, counts } = visibleLog();
+  document.querySelectorAll("[data-log-level]").forEach((chip) => {
+    if (chip.dataset) chip.dataset.count = counts[chip.dataset.logLevel] ?? "";
+  });
+  const text = rows.map((row) => row.line).join("\n");
+  const note = document.getElementById("logHidden");
+  if (note) note.textContent = hidden ? `${hidden} line${hidden === 1 ? "" : "s"} hidden` : "";
   const fallback = text
     ? text
     : lastLogs.slice(clearOffset)
       ? "No matching lines in the current log."
       : "Waiting for core output…";
-  // Warp-style blocks: one card per line (time / level / text / copy).
   // Guarded so stub-DOM tests keep the plain-text behaviour.
   if (!text || typeof document.createElement !== "function" || typeof document.createDocumentFragment !== "function" || !box.replaceChildren) {
     box.textContent = fallback;
@@ -141,23 +141,35 @@ function renderLogs() {
     ? document.createDocumentFragment() : null;
   const host = fragment || box;
   if (!fragment) box.replaceChildren();
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    const parsed = parseLogLine(line);
+  const previous = { key: "" };
+  for (const row of rows) {
+    const { line, entry: parsed } = row;
+    const headingText = attemptHeading(parsed, previous);
+    if (headingText) {
+      const heading = document.createElement("div");
+      heading.className = "logAttempt"; heading.textContent = headingText;
+      host.append(heading);
+    }
     const block = document.createElement("div");
     block.className = "logBlock";
     block.dataset.level = parsed.level;
+    block.dataset.component = parsed.component;
+    if (/^Connected in /.test(parsed.text)) block.dataset.success = "true";
     const time = document.createElement("span");
     time.className = "logTime"; time.textContent = parsed.time;
     const level = document.createElement("span");
     level.className = "logLevel"; level.textContent = parsed.level || "LOG";
     const body = document.createElement("span");
-    body.className = "logText"; body.textContent = parsed.text;
+    body.className = "logText";
+    const message = document.createElement("span");
+    message.className = "logMessage";
+    if (!appendLogFailure(message, row)) message.textContent = parsed.text;
     if (parsed.component) {
       const tag = document.createElement("span");
       tag.className = "logComponent"; tag.textContent = parsed.component;
-      body.prepend?.(tag);
+      body.append(tag);
     }
+    body.append(message);
     const copy = document.createElement("button");
     copy.type = "button"; copy.className = "logCopy"; copy.textContent = "⧉";
     copy.title = "Copy this log line";
@@ -177,6 +189,51 @@ function renderLogs() {
   }
   if (fragment) box.replaceChildren(fragment);
 }
+function scrollLogToEnd() {
+  const box = document.getElementById("logs");
+  if (box) box.scrollTop = box.scrollHeight;
+}
+function setLogFollowing(on) {
+  const follow = document.getElementById("followLogs");
+  if (follow) follow.checked = on;
+  const jump = document.getElementById("jumpToLatest");
+  if (jump) jump.hidden = on;
+  if (on) scrollLogToEnd();
+}
+{
+  const box = document.getElementById("logs");
+  const measure = () => ({ top: box.scrollTop, height: box.scrollHeight, view: box.clientHeight });
+  let before = { top: 0, height: 0, view: 0 };
+  box?.addEventListener?.("scroll", () => {
+    const now = measure();
+    const following = document.getElementById("followLogs")?.checked === true;
+    const next = followAfterScroll(before, now, following);
+    before = now;
+    if (next !== following) setLogFollowing(next);
+  });
+  const follow = document.getElementById("followLogs");
+  follow?.addEventListener?.("change", () => setLogFollowing(follow.checked));
+  document.getElementById("jumpToLatest")?.addEventListener?.("click", () => setLogFollowing(true));
+}
+/* Expanding fills the window; the reader stays at the end if they were there. */
+function setLogExpanded(expanded) {
+  connectionLogCompact = !expanded;
+  updateDashboard();
+  if (document.getElementById("followLogs")?.checked) scrollLogToEnd();
+}
+function renderLogOverview() {
+  const list = document.getElementById("logOverview");
+  if (!list?.replaceChildren || typeof document.createElement !== "function") return;
+  const items = connectionLogCompact ? [] : logOverviewItems(latestStatus, connectionState);
+  list.hidden = !items.length;
+  list.replaceChildren(...items.map(([label, value]) => {
+    const cell = document.createElement("div");
+    const name = document.createElement("dt"), text = document.createElement("dd");
+    name.textContent = label; text.textContent = value; text.title = value;
+    cell.append(name, text);
+    return cell;
+  }));
+}
 document.querySelectorAll("[data-log-level]").forEach((chip) => {
   chip.onclick = () => {
     logLevelFilter = chip.dataset.logLevel || "ALL";
@@ -192,6 +249,7 @@ document.querySelectorAll("[data-log-level]").forEach((chip) => {
   };
 });
 document.getElementById("logSearch")?.addEventListener?.("input", renderLogs);
+document.getElementById("logDetails")?.addEventListener?.("change", renderLogs);
 {
   const copy = document.getElementById("copyLog");
   if (copy) copy.onclick = async () => {
@@ -237,7 +295,7 @@ document.addEventListener("keydown", (event) => {
   } else if (action === "theme") {
     document.getElementById("themeToggle")?.click();
   } else if (action === "help") {
-    document.getElementById("settingsNav")?.click();
+    openSettings("shortcuts");
   } else if (typeof quickConnect === "function") {
     quickConnect();
   }
@@ -291,7 +349,7 @@ function updateDashboard() {
       flag("-tls-version") || "auto"
     ] || flag("-tls-version");
   $("quickConnectText").textContent = running
-    ? "Disconnect"
+    ? connectionState === "reconnecting" ? "Stop reconnecting" : "Disconnect"
     : connectionState === "error" && selected
       ? "Retry connection"
       : selected
@@ -354,10 +412,14 @@ function updateDashboard() {
   // A modal dialog (editor/delete/share/…) always wins over the log:
   // poll must never reopen the fullscreen log over it.
   if (modalOpen && logDialog.open) { try { logDialog.close(); } catch {} }
-  logDialog.classList.toggle("isFullScreen", connected && !connectionLogCompact);
-  $("expandLog").hidden = !connected;
-  $("expandLog").textContent = connectionLogCompact ? "Expand" : "Minimize";
-  $("expandLog").setAttribute("aria-expanded", String(connected && !connectionLogCompact));
+  const logExpanded = showConnectionLog && !connectionLogCompact;
+  logDialog.classList.toggle("isFullScreen", logExpanded);
+  if (logDialog.dataset) logDialog.dataset.state = connectionState;
+  const expandLabel = logExpanded ? "Collapse (Esc)" : "Expand";
+  $("expandLog").title = expandLabel;
+  $("expandLog").setAttribute("aria-label", expandLabel);
+  $("expandLog").setAttribute("aria-expanded", String(logExpanded));
+  renderLogOverview();
   $("reconnectConnection").hidden = !connected;
   // Keep its space when unused so the header does not shift on connect.
   $("reopenConnectionLog").classList.toggle("isUnused", !(showConnectionLog && connectionLogDismissed));
@@ -372,6 +434,7 @@ function updateDashboard() {
     // reopen moves focus in.
     const focusBeforeLog = document.activeElement;
     try { logDialog.show(); } catch { logDialog.showModal(); }
+    if (document.getElementById("followLogs")?.checked) scrollLogToEnd();
     if (!focusLogOnOpen && focusBeforeLog && focusBeforeLog !== document.body &&
         document.activeElement !== focusBeforeLog)
       focusBeforeLog.focus?.({ preventScroll: true });

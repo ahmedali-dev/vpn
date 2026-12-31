@@ -96,6 +96,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     // 0 (default) = automatic, growing delays.
     "reconnect-max-attempts",
     "reconnect-interval-ms",
+    "reconnect-max-delay-ms",
     // Light check through the tunnel for cores that give no other proof of
     // life: "on" (default) or "off".
     "idle-check",
@@ -292,8 +293,6 @@ impl Config {
             ("ssh-keepalive-max", 5, 1, 10),
             ("ssh-pool-size", 2, 1, 4),
             ("ssh-window-kib", 0, 0, 32768),
-            ("reconnect-max-attempts", 0, 0, 1000),
-            ("reconnect-interval-ms", 0, 0, 600_000),
             ("quic-up-mbps", 0, 0, 10000),
             ("quic-down-mbps", 0, 0, 10000),
             ("ssh-inactivity-timeout", 90, 0, 3600),
@@ -309,11 +308,7 @@ impl Config {
                 "invalid {key}: expected {minimum}..={maximum}"
             );
         }
-        let interval = c.number("reconnect-interval-ms", 0)?;
-        ensure!(
-            interval == 0 || interval >= 500,
-            "invalid reconnect-interval-ms: expected 0 (automatic) or 500..=600000"
-        );
+        c.retry_settings()?;
         let window = c.number("ssh-window-kib", 0)?;
         ensure!(
             window == 0 || window >= 256,
@@ -630,18 +625,13 @@ impl Config {
     pub fn require_exit_ip(&self) -> bool {
         self.boolean("require-exit-ip")
     }
-    /// Reconnect attempts allowed after a failure; None = unlimited.
-    pub fn reconnect_max_attempts(&self) -> Option<u32> {
-        self.number("reconnect-max-attempts", 0)
-            .ok()
-            .filter(|n| *n > 0)
-    }
-    /// Fixed wait between reconnect attempts; None = automatic backoff.
-    pub fn reconnect_interval(&self) -> Option<std::time::Duration> {
-        self.number("reconnect-interval-ms", 0)
-            .ok()
-            .filter(|ms| *ms > 0)
-            .map(|ms| std::time::Duration::from_millis(ms.into()))
+    /// Reconnect limit and delays (0 or absent = automatic).
+    pub fn retry_settings(&self) -> Result<crate::recovery::RetrySettings> {
+        crate::recovery::RetrySettings::from_numbers(
+            self.number("reconnect-max-attempts", 0)?,
+            self.number("reconnect-interval-ms", 0)?,
+            self.number("reconnect-max-delay-ms", 0)?,
+        )
     }
     /// Light post-connect check through the tunnel (default on).
     pub fn idle_check(&self) -> bool {

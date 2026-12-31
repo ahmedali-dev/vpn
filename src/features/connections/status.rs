@@ -103,6 +103,8 @@ pub struct Status {
     pub probe_requested: Arc<tokio::sync::Notify>,
     /// Ends a reconnect wait early ("Retry now").
     pub retry_requested: Arc<tokio::sync::Notify>,
+    /// Reconnect settings changed while the session runs; None until then.
+    pub retry_settings: tokio::sync::watch::Sender<Option<crate::recovery::RetrySettings>>,
     pub log_error: String,
     /// Session log file name (the writer thread owns the file).
     pub log_file_name: Option<String>,
@@ -145,6 +147,8 @@ enum LogMsg {
         code: Option<String>,
         message: String,
     },
+    /// A line another process already formatted (the administrator helper).
+    Copied { level: LogLevel, line: String },
     /// Barrier: writer replies after every prior record is in the
     /// file and the in-memory log.
     Flush(std::sync::mpsc::Sender<()>),
@@ -268,6 +272,22 @@ fn spawn_log_writer(
                     LogMsg::Flush(reply) => {
                         emit_drop_note(&mut file, format, &mut reported_drops);
                         let _ = reply.send(());
+                    }
+                    LogMsg::Copied { level, line } => {
+                        let line = redactor.clean(&line);
+                        let text = format!("{}\n", line.trim_end());
+                        let file_record = match format {
+                            LogFormat::Text => text.clone(),
+                            LogFormat::Ndjson => LogRecord::from_text(&line, level).to_ndjson(),
+                        };
+                        let mut file_error = None;
+                        if let Some(session_file) = file.as_mut()
+                            && let Err(e) = session_file.append(&file_record)
+                        {
+                            file_error = Some(format!("Could not save logs: {e}"));
+                            file = None;
+                        }
+                        append_to_status(&status, &text, file_error);
                     }
                     LogMsg::Record {
                         level,
@@ -472,6 +492,21 @@ impl Reporter {
             None,
             message.as_ref(),
         );
+    }
+    /// Adds a line the administrator helper already formatted, keeping its own
+    /// time, severity and component.
+    pub fn copy_line(&self, level: &str, line: &str) {
+        let level = LogLevel::parse(level);
+        if line.trim().is_empty() || !level.passes(self.pipeline.min_level()) {
+            return;
+        }
+        let msg = LogMsg::Copied {
+            level,
+            line: line.to_string(),
+        };
+        if self.pipeline.sender.try_send(msg).is_err() {
+            self.pipeline.drops.fetch_add(1, Ordering::Relaxed);
+        }
     }
     /// Event with a forwarding connection id.
     pub fn event_conn(&self, level: &str, component: &str, conn_id: u64, message: impl AsRef<str>) {
@@ -810,6 +845,11 @@ impl Reporter {
             // No stored permit: outside a wait the request means nothing.
             status.retry_requested.notify_waiters();
         }
+    }
+    /// Applies changed reconnect settings to the running session, also in the
+    /// middle of a wait.
+    pub fn set_retry_settings(&self, settings: crate::recovery::RetrySettings) {
+        self.lock().retry_settings.send_replace(Some(settings));
     }
     /// True once after a burst of upstream failures.
     pub(super) fn take_upstream_suspect(&self) -> bool {

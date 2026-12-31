@@ -28,15 +28,35 @@ test('reconnecting shows the countdown, the block and a way to hurry', () => {
     recovery: { attempt: 3, nextRetryAt: '2026-12-30T12:00:08Z', tunHeldFailClosed: true, lastFailure: { errorCode: 'E-TRANSPORT' } },
   };
   const copy = describe(status, 'reconnecting', now);
-  assert.match(copy.hint, /did not answer.*Attempt 4 in 8s\. Traffic is blocked until it reconnects\./);
+  assert.match(copy.hint, /did not answer.*Traffic is blocked until it reconnects\./);
+  assert.deepEqual([copy.retry.count, copy.retry.wait], ['Attempt 4', 'Next try in 8s']);
   assert.equal(copy.action.kind, 'nudge');
   assert.equal(describe(status, 'reconnecting', now + 9000).action, null);
 });
 
 test('a reconnect limit is shown while trying and after giving up', () => {
-  const recovery = { attempt: 9, consecutiveFailures: 2, maxAttempts: 5, nextRetryAt: '2026-12-30T12:00:02Z' };
-  assert.match(describe({ recovery }, 'reconnecting', Date.parse('2026-12-30T12:00:00Z')).hint, /Attempt 2 of 5 in 2s/);
-  assert.match(describe({ errorCode: 'E-TRANSPORT', recovery: { maxAttempts: 5, gaveUp: true } }, 'error').hint, /Stopped after 5 reconnect attempts/);
+  const recovery = { attempt: 9, attemptsUsed: 2, maxAttempts: 5, waitStartedAt: '2026-12-30T11:59:58Z', nextRetryAt: '2026-12-30T12:00:02Z' };
+  const { retry } = describe({ recovery }, 'reconnecting', Date.parse('2026-12-30T12:00:00Z'));
+  assert.deepEqual(retry, { count: 'Attempt 2 of 5', wait: 'Next try in 2s', waiting: true, progress: 0.5 });
+  const trying = describe({ recovery: { ...recovery, nextRetryAt: null } }, 'reconnecting').retry;
+  assert.deepEqual([trying.count, trying.wait, trying.progress], ['Attempt 2 of 5', 'Trying now…', null]);
+  const stopped = describe({ errorCode: 'E-TRANSPORT', tunActive: true, recovery: { maxAttempts: 5, gaveUp: true, tunCleanupVerified: true } }, 'error');
+  assert.equal(stopped.title, 'Stopped reconnecting');
+  assert.match(stopped.hint, /^5 attempts failed\..*normal connection, unprotected\.$/);
+  assert.equal(stopped.retry, undefined);
+});
+
+test('a stopped connection says what happens to the traffic', () => {
+  const hint = (status) => describe({ errorCode: 'E-SSH-AUTH', ...status }, 'error').hint;
+  assert.match(hint({ tunActive: false }), /local proxy have no connection/);
+  assert.match(hint({ tunActive: true, recovery: { tunCleanupVerified: false } }), /could not confirm/);
+  assert.doesNotMatch(describe(null, 'error').hint, /proxy|VPN is off/);
+});
+
+test('a server port without TLS is not reported as a certificate problem', () => {
+  const reason = 'Tls stage failed: error:0A00010B:SSL routines:tls_validate_record_header:wrong version number';
+  assert.match(panel.failureAdvice('E-TLS-TRUST', reason).text, /does not use TLS/);
+  assert.match(panel.failureAdvice('E-TLS-TRUST', 'certificate has expired').text, /certificate/);
 });
 
 test('every failure code has a plain explanation and one next step', () => {

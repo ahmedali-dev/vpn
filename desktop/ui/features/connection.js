@@ -101,8 +101,3 @@ document.querySelectorAll("[data-filter]").forEach(
       renderProfiles();
     }),
 );
-$("expandLog").onclick = () => {
-  const expanded = $("liveActivity").classList.toggle("expanded");
-  $("expandLog").textContent = expanded ? "Collapse" : "Expand";
-  $("expandLog").setAttribute("aria-expanded", String(expanded));
-};

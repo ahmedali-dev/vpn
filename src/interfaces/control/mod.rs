@@ -37,6 +37,9 @@ pub struct Control {
     store: Mutex<Option<Store>>,
     helper: AsyncMutex<Option<Helper>>,
     helper_failure: Mutex<Option<Value>>,
+    /// Reconnect options the active profile sets itself; they win over the
+    /// app-wide settings.
+    profile_reconnect: Mutex<[Option<u32>; 3]>,
     last_lease: AtomicU64,
     epoch: Instant,
     log_dir: Mutex<Option<PathBuf>>,

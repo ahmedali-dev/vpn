@@ -197,6 +197,10 @@ test('saved-log timeline groups by session/attempt with durations', () => {
   assert.equal(attempts[0].events[1].offsetMs, 4000);
   assert.equal(attempts[0].durationMs, 124000);
   assert.deepEqual([...attempts[1].events.map((e) => e.kind)], ['start', 'reconnecting', 'failed']);
+  const kinds = vm.runInContext(`[
+    'Attempt 1 failed after 5ms; connected=0ms: refused', 'Connection state: disconnected', 'Connected in 0.3s',
+  ].map(classifyLogEvent)`, context);
+  assert.deepEqual([...kinds], ['failed', 'disconnected', 'connected']);
   assert.ok(html.includes('id="savedLogTimeline"') && html.includes('id="savedLogsText"'),
     'timeline plus raw view');
 });

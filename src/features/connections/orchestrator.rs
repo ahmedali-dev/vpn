@@ -333,9 +333,18 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
     ));
     let (_network_task, mut network) =
         crate::network::watch_network(&c, cancel.clone(), r.clone())?;
-    let mut retries = RetryPolicy::configured(c.reconnect_max_attempts(), c.reconnect_interval());
+    let mut retries = RetryPolicy::configured(c.retry_settings()?);
     let mut attempt = 0u64;
-    let retry_now = r.lock().retry_requested.clone();
+    let (retry_now, mut retry_settings) = {
+        let status = r.lock();
+        (
+            status.retry_requested.clone(),
+            status.retry_settings.subscribe(),
+        )
+    };
+    if let Some(settings) = *retry_settings.borrow() {
+        retries.apply(settings);
+    }
 
     let result: Result<()> = 'session: loop {
         if cancel.is_cancelled() {
@@ -469,7 +478,9 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             status.recovery["attemptStartedAt"] = json!(chrono::Utc::now().to_rfc3339());
             status.recovery["consecutiveFailures"] = json!(retries.failures());
             status.recovery["slowRetry"] = json!(retries.is_slow());
-            status.recovery["maxAttempts"] = json!(c.reconnect_max_attempts());
+            status.recovery["attemptsUsed"] = json!(retries.used());
+            status.recovery["maxAttempts"] = json!(retries.settings().max_attempts);
+            status.recovery["gaveUp"] = json!(false);
             status.recovery["nextRetryAt"] = Value::Null;
         }
         r.event(
@@ -593,7 +604,15 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 connected.as_millis()
             ),
         );
-        if error.is::<crate::network::NetworkChanged>() {
+        // Settings saved while this attempt was running.
+        if retry_settings.has_changed().unwrap_or(false)
+            && let Some(settings) = *retry_settings.borrow_and_update()
+        {
+            retries.apply(settings);
+        }
+        let network_changed = error.is::<crate::network::NetworkChanged>();
+        retries.count_attempt(connected, network_changed);
+        if network_changed && !retries.exhausted() {
             // Do NOT reset the retry policy here: a network-change
             // recovery is not a successful connection. Resetting
             // let a flapping/self-triggered watcher restart the
@@ -695,7 +714,8 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         }
         // Core-process deaths get a bounded restart budget that does not
         // consume the reconnect retry budget.
-        let core_restart = !permanent(&error)
+        let core_restart = !network_changed
+            && !permanent(&error)
             && crate::recovery::core_restart_eligible(category)
             && core_restarts_left > 0;
         let terminal = permanent(&error) && !rediscover_pin;
@@ -750,6 +770,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 "Slow-retry mode: endpoint cache cleared so the next attempt re-resolves DNS",
             );
         }
+        let waited_since = chrono::Utc::now();
         {
             let mut status = r.lock();
             let reason: String = status
@@ -761,21 +782,21 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             status.recovery["lastFailure"] = json!({"reason":reason,"terminal":terminal,"category":category,"errorCode":category.code(),"troubleshooting":crate::recovery::troubleshooting(category),"at":chrono::Utc::now().to_rfc3339()});
             status.recovery["gaveUp"] = json!(gave_up);
             status.recovery["consecutiveFailures"] = json!(retries.failures());
+            status.recovery["attemptsUsed"] = json!(retries.used());
+            status.recovery["maxAttempts"] = json!(retries.settings().max_attempts);
             status.recovery["slowRetry"] = json!(retries.is_slow());
             if status.recovery["recoveryStartedAt"].is_null() {
                 status.recovery["recoveryStartedAt"] = json!(chrono::Utc::now().to_rfc3339());
             }
-            status.recovery["nextRetryAt"] = json!(delay.map(|d| {
-                (chrono::Utc::now() + chrono::Duration::milliseconds(d.as_millis() as i64))
-                    .to_rfc3339()
-            }));
+            status.recovery["waitStartedAt"] = json!(waited_since.to_rfc3339());
+            status.recovery["nextRetryAt"] = json!(delay.map(|d| retry_time(waited_since, d)));
         }
         let Some(delay) = delay else {
             r.event(
                 "ERROR",
                 "RECONNECT",
                 if gave_up {
-                    "Stopped: the reconnect attempt limit from Settings was reached"
+                    LIMIT_REACHED
                 } else {
                     "Stopped: credentials, trust, permissions or configuration require attention"
                 },
@@ -795,22 +816,52 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                     ""
                 },
                 if retries.is_slow() {
-                    " (slow-retry mode, about every 60s until the network recovers; disconnect to stop)"
+                    " (still trying until the server answers; disconnect to stop)"
                 } else {
                     ""
                 }
             ),
         );
-        tokio::select! {
-            _ = cancel.cancelled() => break 'session Ok(()),
-            // A network change during backoff wakes the retry
-            // immediately (the new network may work), but must not
-            // reset the failure streak/backoff state.
-            _ = attempt_cancel.cancelled() => {},
-            _ = retry_now.notified() => {
-                r.event("INFO", "RECONNECT", "Retrying now as requested");
+        let waiting = tokio::time::Instant::now();
+        let mut due = waiting + delay;
+        // Only the delays the user can set follow a changed setting.
+        let adjustable = !core_restart && !rediscover_pin;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break 'session Ok(()),
+                // A network change during backoff wakes the retry
+                // immediately (the new network may work), but must not
+                // reset the failure streak/backoff state.
+                _ = attempt_cancel.cancelled() => break,
+                _ = retry_now.notified() => {
+                    r.event("INFO", "RECONNECT", "Retrying now as requested");
+                    break;
+                }
+                _ = tokio::time::sleep_until(due) => break,
+                changed = retry_settings.changed() => {
+                    let settings = *retry_settings.borrow_and_update();
+                    let (Ok(()), Some(settings)) = (changed, settings) else {
+                        continue;
+                    };
+                    retries.apply(settings);
+                    let gave_up = retries.exhausted();
+                    if adjustable {
+                        due = waiting + retries.rescheduled(rand::random::<f64>());
+                    }
+                    {
+                        let mut status = r.lock();
+                        status.recovery["maxAttempts"] = json!(settings.max_attempts);
+                        status.recovery["gaveUp"] = json!(gave_up);
+                        status.recovery["nextRetryAt"] =
+                            json!((!gave_up).then(|| retry_time(waited_since, due - waiting)));
+                    }
+                    r.event("INFO", "RECONNECT", "Reconnect settings changed; applied to this connection");
+                    if gave_up {
+                        r.event("ERROR", "RECONNECT", LIMIT_REACHED);
+                        break 'session Err(error);
+                    }
+                }
             }
-            _ = tokio::time::sleep(delay) => ()
         }
     };
 
@@ -823,6 +874,12 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         return Err(error);
     }
     result
+}
+
+const LIMIT_REACHED: &str = "Stopped: the reconnect attempt limit from Settings was reached";
+
+fn retry_time(since: chrono::DateTime<chrono::Utc>, delay: Duration) -> String {
+    (since + chrono::Duration::milliseconds(delay.as_millis() as i64)).to_rfc3339()
 }
 
 #[cfg(test)]

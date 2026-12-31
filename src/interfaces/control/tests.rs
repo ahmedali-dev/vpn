@@ -122,8 +122,8 @@ mod log_mirror_tests {
         let saved = logging::read(dir.path(), status["logFile"].as_str().unwrap()).unwrap();
         assert!(saved.contains("Remote closed"));
         assert!(
-            saved.contains("[ERROR] [HELPER]"),
-            "mirroring must preserve source severity"
+            saved.ends_with("\n[ERROR] Remote closed\n"),
+            "mirrored lines keep their own time and severity, unwrapped: {saved}"
         );
     }
 }
@@ -180,5 +180,122 @@ mod helper_recovery_tests {
         assert!(!status.to_string().contains(&"b".repeat(64)));
         c.stop().await.unwrap();
         assert_eq!(c.status().await.unwrap()["state"], "error");
+    }
+}
+
+#[cfg(test)]
+mod reconnect_settings_tests {
+    use super::super::http::Reconnect;
+    use super::*;
+    use crate::store::InMemoryKeyProvider;
+    use crate::store::Store;
+    use serde_json::Value;
+    use std::sync::Arc;
+    fn control(dir: &std::path::Path) -> Arc<Control> {
+        let c = Control::new(
+            "127.0.0.1:12345".into(),
+            "a".repeat(64),
+            false,
+            Some(
+                Store::open_with_key_provider(
+                    &dir.join("profiles.db"),
+                    Box::new(InMemoryKeyProvider::unavailable()),
+                )
+                .unwrap(),
+            ),
+            CancellationToken::new(),
+        );
+        c.set_log_dir(dir.into());
+        c
+    }
+    fn settings(max_attempts: u32, interval_ms: u32) -> Reconnect {
+        Reconnect {
+            max_attempts,
+            interval_ms,
+            max_delay_ms: 0,
+        }
+    }
+    /// Nothing listens on the port, so every attempt fails at once.
+    fn unreachable(port: u16, extra: &[&str]) -> Vec<String> {
+        let port = port.to_string();
+        [
+            "-mode",
+            "ssh",
+            "-H",
+            "127.0.0.1",
+            "-P",
+            &port,
+            "-u",
+            "u",
+            "-p",
+            "p",
+        ]
+        .iter()
+        .chain(extra)
+        .map(|s| s.to_string())
+        .collect()
+    }
+    async fn until(c: &Control, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..200 {
+            let status = c.status().await.unwrap();
+            if done(&status) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "timed out waiting for {what}: {}",
+            c.status().await.unwrap()
+        );
+    }
+    #[tokio::test]
+    async fn a_saved_limit_applies_to_the_connection_that_is_already_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = control(dir.path());
+        c.save_reconnect(settings(0, 600_000)).await.unwrap();
+        c.start(unreachable(9, &["-socks-port", "41873"]))
+            .await
+            .unwrap();
+        let waiting = until(&c, "the long wait", |s| {
+            s["recovery"]["nextRetryAt"].is_string()
+        })
+        .await;
+        assert_eq!(waiting["recovery"]["maxAttempts"], Value::Null);
+        // Ten minutes would remain; the new settings take over now.
+        let saved = c.save_reconnect(settings(2, 500)).await.unwrap();
+        assert_eq!(saved["applied"], true);
+        assert_eq!(saved["prefs"]["reconnectMaxAttempts"], 2);
+        let stopped = until(&c, "the limit", |s| s["state"] == "error").await;
+        assert_eq!(stopped["recovery"]["gaveUp"], true);
+        assert_eq!(stopped["recovery"]["attempt"], 3, "first try and two more");
+        assert_eq!(stopped["recovery"]["nextRetryAt"], Value::Null);
+        c.stop().await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_value_the_profile_sets_itself_wins_also_when_changed_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = control(dir.path());
+        c.start(unreachable(
+            9,
+            &[
+                "-socks-port",
+                "41874",
+                "-reconnect-max-attempts",
+                "1",
+                "-reconnect-interval-ms",
+                "600000",
+            ],
+        ))
+        .await
+        .unwrap();
+        until(&c, "the wait", |s| s["recovery"]["nextRetryAt"].is_string()).await;
+        let saved = c.save_reconnect(settings(50, 500)).await.unwrap();
+        assert_eq!(saved["profileOverrides"], true);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let status = c.status().await.unwrap();
+        assert_eq!(status["recovery"]["maxAttempts"], 1);
+        assert_eq!(status["recovery"]["attempt"], 1, "the profile's wait stays");
+        assert!(c.save_reconnect(settings(1, 5)).await.is_err());
+        c.stop().await.unwrap();
     }
 }

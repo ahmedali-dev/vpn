@@ -89,7 +89,7 @@ pub(super) fn mirror_events(report: &Reporter, fragment: &str) {
         } else {
             "INFO"
         };
-        report.event(level, "HELPER", line);
+        report.copy_line(level, line);
     }
 }
 pub(super) fn log_overlap(previous: &[u8], current: &[u8]) -> usize {

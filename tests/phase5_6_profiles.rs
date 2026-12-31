@@ -382,7 +382,7 @@ fn prefs_allowlist_validation_and_persistence() {
         let mut store = Store::open_with_key_provider(&path, Box::new(NoKeyProvider)).unwrap();
         assert_eq!(
             store.prefs().unwrap(),
-            json!({"theme":"system","sidebar":"expanded","closePolicy":"disconnect","shortcutsEnabled":true,"failoverEnabled":false,"autostartEnabled":false,"reconnectMaxAttempts":0,"reconnectIntervalMs":0})
+            json!({"theme":"system","sidebar":"expanded","closePolicy":"disconnect","shortcutsEnabled":true,"failoverEnabled":false,"autostartEnabled":false,"reconnectMaxAttempts":0,"reconnectIntervalMs":0,"reconnectMaxDelayMs":0})
         );
         let prefs = store.set_pref("theme", &json!("dark")).unwrap();
         assert_eq!(prefs["theme"], "dark");
@@ -392,12 +392,26 @@ fn prefs_allowlist_validation_and_persistence() {
         for (key, good, bad) in [
             ("reconnectMaxAttempts", 5, 1001),
             ("reconnectIntervalMs", 2000, 499),
+            ("reconnectMaxDelayMs", 30_000, 1999),
         ] {
             store.set_pref(key, &json!(good)).unwrap();
             assert!(store.set_pref(key, &json!(bad)).is_err());
             assert!(store.set_pref(key, &json!(-1)).is_err());
             assert_eq!(store.prefs().unwrap()[key], good);
         }
+        // Saved together: one bad value leaves the others as they were.
+        let reconnect = |attempts, interval, longest| {
+            [
+                ("reconnectMaxAttempts", attempts),
+                ("reconnectIntervalMs", interval),
+                ("reconnectMaxDelayMs", longest),
+            ]
+        };
+        assert!(store.set_reconnect_prefs(reconnect(9, 499, 0)).is_err());
+        assert_eq!(store.prefs().unwrap()["reconnectMaxAttempts"], 5);
+        let prefs = store.set_reconnect_prefs(reconnect(9, 3000, 0)).unwrap();
+        assert_eq!(prefs["reconnectMaxAttempts"], 9);
+        assert_eq!(prefs["reconnectIntervalMs"], 3000);
         assert!(store.set_pref("unknownKey", &json!("x")).is_err());
         assert!(store.set_pref("closePolicy", &json!("minimize")).is_ok());
     }

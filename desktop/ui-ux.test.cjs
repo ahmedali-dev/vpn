@@ -51,6 +51,7 @@ function fixture() {
     { id: 3, name: 'Mid', mode: 'ssh', args: ['-mode', 'ssh', '-H', 'mid.example', '-P', '443', '-ssh-trust-on-first-use'] },
   ];
   let prefs = null; // null = backend without /api/prefs
+  let refusePrefs = () => false;
   const fetch = async (url, options = {}) => {
     const pathName = String(url).replace('/api/', '');
     const body = options.body ? JSON.parse(options.body) : undefined;
@@ -65,6 +66,8 @@ function fixture() {
     else if (pathName === 'prefs' && body === undefined) {
       if (prefs === null) return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
       data = prefs;
+    } else if (pathName === 'prefs' && refusePrefs(body)) {
+      return { ok: false, status: 400, json: async () => ({ error: 'unknown preference key' }) };
     } else if (pathName === 'prefs') {
       prefs = { ...(prefs || {}), [body.key]: body.value };
       data = { ok: true };
@@ -105,6 +108,7 @@ function fixture() {
     el, created, calls, storage, context,
     setPrefs: (value) => { prefs = value; },
     getPrefs: () => prefs,
+    setRefusePrefs: (fn) => { refusePrefs = fn; },
     run: (code) => vm.runInContext(code, context),
   };
 }
@@ -152,6 +156,26 @@ test('prefs round-trip through backend; local values migrate one-way', async () 
   await f.run('setPref("theme", "system")');
   assert.equal(f.getPrefs().theme, 'system');
   assert.equal(f.storage.get('tunnelnest.theme'), 'system');
+});
+
+test('a colour theme or a failed save never stops other settings from being saved', async () => {
+  const f = fixture();
+  const theme = JSON.stringify({ name: 'Sunset', accent: '#C2410C' });
+  f.storage.set('tunnelnest.uiTheme', theme);
+  f.run(`uiPrefs.uiTheme = localPref("uiTheme")`);
+  f.setPrefs({ theme: 'light' });
+  f.setRefusePrefs((body) => body.key === 'uiTheme');
+  await f.run('loadPrefs()');
+  assert.ok(!f.calls.some((c) => c.path === 'prefs' && c.body?.key === 'uiTheme'), 'the theme stays in the window');
+  await f.run('setPref("closePolicy", "minimize")');
+  assert.equal(f.getPrefs().closePolicy, 'minimize');
+  // One failure is reported, and the next change is sent again.
+  f.setRefusePrefs(() => true);
+  await f.run('setPref("failoverEnabled", true)');
+  assert.equal(f.getPrefs().failoverEnabled, undefined);
+  f.setRefusePrefs(() => false);
+  await f.run('setPref("autostartEnabled", true)');
+  assert.equal(f.getPrefs().autostartEnabled, true);
 });
 
 test('prefs degrade to localStorage when backend has no /api/prefs', async () => {

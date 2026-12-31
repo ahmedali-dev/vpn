@@ -15,6 +15,13 @@ DEPS = {
     'arch': ['gtk3', 'webkit2gtk-4.1', 'openssl', 'dbus', 'polkit', 'iproute2'],
 }
 
+# The tray icon needs one of these; the app runs without it.
+TRAY = {
+    'ubuntu-24.04': 'libayatana-appindicator3-1',
+    'fedora-44': '(libayatana-appindicator-gtk3 or libappindicator-gtk3)',
+    'fedora-45': '(libayatana-appindicator-gtk3 or libappindicator-gtk3)',
+}
+
 
 def validate_runtime_arch(runtime, target):
     expected = {'linux-x64': 62, 'linux-arm64': 183}[target]
@@ -89,6 +96,7 @@ def build_package(root, runtime, target, distro, version, output):
             control.write_text(f'Package: {NAME}\nVersion: {version}-1\nArchitecture: {deb_arch}\n'
                                'Maintainer: TunnelNest maintainers\nSection: net\nPriority: optional\n'
                                f'Installed-Size: {(size + 1023) // 1024}\nDepends: {", ".join(DEPS[distro])}\n'
+                               f'Recommends: {TRAY[distro]}\n'
                                'Description: TunnelNest native Rust desktop and tunnel engine\n'
                                ' Includes the Xray and sing-box networking cores.\n')
             control.chmod(0o644)
@@ -110,6 +118,7 @@ License: LicenseRef-TunnelNest AND MPL-2.0 AND GPL-3.0-or-later
 BuildArch: {arch}
 Source0: payload.tar.gz
 Requires: {', '.join(DEPS[distro])}
+Recommends: {TRAY[distro]}
 %global debug_package %{{nil}}
 # Prebuilt, already stripped Rust/Go executables: do not rewrite bundled cores.
 %global __os_install_post %{{nil}}

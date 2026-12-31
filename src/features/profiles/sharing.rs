@@ -137,6 +137,7 @@ pub const FLAGS: &[&str] = &[
     "-idle-check",
     "-reconnect-max-attempts",
     "-reconnect-interval-ms",
+    "-reconnect-max-delay-ms",
 ];
 const MAX: usize = 65536;
 fn boolean(f: &str) -> bool {

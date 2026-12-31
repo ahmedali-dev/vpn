@@ -606,6 +606,7 @@ impl Store {
             // 0 = unlimited attempts / automatic delays.
             "reconnectMaxAttempts": 0,
             "reconnectIntervalMs": 0,
+            "reconnectMaxDelayMs": 0,
         });
         let mut stmt = self
             .db
@@ -633,6 +634,23 @@ impl Store {
         )?;
         self.prefs()
     }
+    /// Saves the reconnect settings together, or none of them.
+    pub fn set_reconnect_prefs(&mut self, values: [(&str, u32); 3]) -> Result<Value> {
+        let values = values.map(|(key, value)| (key, Value::from(value)));
+        for (key, value) in &values {
+            validate_pref(key, value)?;
+        }
+        let transaction = self.db.transaction()?;
+        for (key, value) in &values {
+            transaction.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?,?) \
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![format!("pref.{key}"), value.to_string()],
+            )?;
+        }
+        transaction.commit()?;
+        self.prefs()
+    }
 }
 
 /// Preference allowlist and value validation.
@@ -658,6 +676,15 @@ fn validate_pref(key: &str, value: &Value) -> Result<()> {
                     .as_u64()
                     .is_some_and(|n| n == 0 || (500..=600_000).contains(&n)),
                 "{key} must be 0 (automatic) or 500 to 600000"
+            );
+            return Ok(());
+        }
+        "reconnectMaxDelayMs" => {
+            ensure!(
+                value
+                    .as_u64()
+                    .is_some_and(|n| n == 0 || (2000..=600_000).contains(&n)),
+                "{key} must be 0 (automatic) or 2000 to 600000"
             );
             return Ok(());
         }

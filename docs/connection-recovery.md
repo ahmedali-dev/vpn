@@ -57,12 +57,18 @@ Saved session logs contain stage durations, attempt durations, connected time, r
 
 ### Reconnect limits
 
-`-reconnect-max-attempts N` (0 = unlimited, the default) and
-`-reconnect-interval-ms MS` (0 = automatic, otherwise 500-600000) replace the
-automatic schedule. The app-wide values in Settings apply unless the profile
-sets its own. The count restarts after 60 healthy seconds. At the limit the
-session stops and a held TUN is removed. A server that closes during key
-exchange still gets the 5s minimum pause.
+`-reconnect-max-attempts N` (0 = unlimited, the default) limits the attempts.
+`-reconnect-interval-ms MS` (500-600000) uses the same wait every time.
+Otherwise the waits double from 2s, up to `-reconnect-max-delay-ms MS`
+(2000-600000; 0 = automatic, about 60s). The app-wide values in Settings apply
+unless the profile sets its own, and changing them also affects a connection
+that is already running or waiting.
+
+Every ended attempt counts, including one interrupted by a network change or a
+core restart. Losing a connection that was healthy for 60 seconds restarts the
+count; losing it to a network change costs no attempt. At the limit the session
+stops and a held TUN is removed, so traffic uses the normal connection again. A
+server that closes during key exchange always gets at least a 5s pause.
 
 ### Advanced CLI/profile options
 
