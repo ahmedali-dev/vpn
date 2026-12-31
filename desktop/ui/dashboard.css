@@ -22,13 +22,14 @@
   color: var(--panel-ink);
   transition: background-color 0.35s;
 }
-body[data-connection-state="connected"] .connectionSummary {
+body[data-panel-state="protected"] .connectionSummary {
   --fill: color-mix(in srgb, var(--accent) 82%, #05131f);
   --signal: #fff;
 }
-body[data-connection-state="connecting"] .connectionSummary,
-body[data-connection-state="reconnecting"] .connectionSummary,
-body[data-connection-state="stopping"] .connectionSummary { --signal: #f2b453; }
+/* only a proven tunnel is green; working states are amber, failures red */
+body:is([data-panel-state="connecting"], [data-panel-state="checking"], [data-panel-state="reconnecting"], [data-panel-state="stopping"]) .connectionSummary { --signal: #f2b453; }
+body[data-panel-state="degraded"] .connectionSummary { --fill: #5a3a06; --signal: #ffd98a; }
+body[data-panel-state="failed"] .connectionSummary { --fill: #5b1622; --signal: #ffc2ca; }
 .connectionSummary small, .connectionSummary .muted { color: inherit; opacity: 0.78; }
 
 .panelHeading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -38,16 +39,16 @@ body[data-connection-state="stopping"] .connectionSummary { --signal: #f2b453; }
   border: 1px solid currentColor;
   border-radius: 99px;
   color: var(--signal);
-  font-size: 0.78em;
+  font-size: 0.86em;
   font-weight: 700;
 }
 
 /* route: this device, the tunnel, the server */
 .route { display: grid; grid-template-columns: auto 1fr auto; align-items: start; gap: 4px; margin-block: 4px; }
-.routeEnd { display: grid; justify-items: center; gap: 6px; font-size: 0.8em; opacity: 0.9; }
+.routeEnd { display: grid; justify-items: center; gap: 6px; font-size: 0.86em; opacity: 0.9; }
 .routeNode { display: grid; place-items: center; width: 48px; height: 48px; border: 1px solid #ffffff38; border-radius: 50%; background: #ffffff12; }
 .routeNode .uiIcon { width: 22px; height: 22px; }
-body[data-connection-state="connected"] .routeNode { border-color: #fff; background: #ffffff26; }
+body[data-panel-state="protected"] .routeNode { border-color: #fff; background: #ffffff26; }
 .routePipe { position: relative; height: 10px; margin-top: 19px; border-radius: 99px; background: #ffffff1f; }
 .routePipe::after {
   content: "";
@@ -57,15 +58,15 @@ body[data-connection-state="connected"] .routeNode { border-color: #fff; backgro
   background: repeating-linear-gradient(90deg, var(--signal) 0 8px, transparent 8px 16px);
   opacity: 0.45;
 }
-body[data-connection-state="connected"] .routePipe::after { background: var(--signal); opacity: 1; }
-body[data-connection-state="connecting"] .routePipe::after,
-body[data-connection-state="reconnecting"] .routePipe::after { opacity: 1; animation: flow 0.7s linear infinite; }
+body[data-panel-state="protected"] .routePipe::after { background: var(--signal); opacity: 1; }
+body:is([data-panel-state="connecting"], [data-panel-state="checking"], [data-panel-state="reconnecting"]) .routePipe::after { opacity: 1; animation: flow 0.7s linear infinite; }
 @keyframes flow { to { background-position: 16px 0; } }
 
 #status { font-size: 2em; line-height: 1.15; letter-spacing: -0.025em; text-align: center; overflow-wrap: anywhere; }
 /* the hint sits under the button, so the button never moves */
-#statusHint { order: 1; height: 4.5em; margin-top: -6px; overflow-y: auto; text-align: center; }
-.selectedConnection, .routingControl, .connectionMetrics { order: 2; }
+#statusHint { order: 1; min-height: 3em; margin-top: -6px; text-align: center; text-wrap: balance; }
+.panelAction, .connectSteps, .liveMetrics { order: 1; }
+.selectedConnection, .routingControl, .connectionDetails { order: 2; }
 .reactor, .consolePrompt, .selectedConnection .eyebrow, .profileSymbol { display: none; }
 .consoleStages { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
@@ -85,7 +86,7 @@ button.quickConnect, #summaryDisconnect { min-height: 48px; font-size: 1.05em; }
 }
 .routingControl > span:first-child { flex: 1; color: inherit; }
 .routingControl small { font-weight: 400; }
-.connectionSummary .tunState { font-size: 0.78em; color: inherit; opacity: 0.8; }
+.connectionSummary .tunState { font-size: 0.86em; color: inherit; opacity: 0.8; }
 .toggle { position: relative; width: 42px; height: 24px; flex: none; }
 .toggle input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 .toggle span { position: absolute; inset: 0; border-radius: 99px; background: #ffffff40; pointer-events: none; }
@@ -151,7 +152,7 @@ button.quickConnect, #summaryDisconnect { min-height: 48px; font-size: 1.05em; }
 .profileCard > * { min-width: 0; max-width: 100%; }
 .profileCard.picked { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .profileCard.running { background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
-.cardTop { display: flex; flex-wrap: nowrap; justify-content: space-between; gap: 8px; font-size: 0.82em; color: var(--muted); }
+.cardTop { display: flex; flex-wrap: nowrap; justify-content: space-between; gap: 8px; font-size: 0.86em; color: var(--muted); }
 .profileMode { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .cardStatus { white-space: nowrap; font-weight: 600; }
 .cardStatus[data-state="connected"], .cardStatus[data-state="selected"] { color: var(--accent); }
@@ -175,7 +176,7 @@ button.profilePick {
 .profileCardTitle > p { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font: 0.86em var(--mono); color: var(--muted); }
 .profileBadges { display: flex; flex-wrap: wrap; gap: 6px; }
 .profileBadges:empty { display: none; }
-.badgeChip { padding: 1px 8px; border-radius: 6px; background: var(--soft); font-size: 0.8em; }
+.badgeChip { padding: 1px 8px; border-radius: 6px; background: var(--soft); font-size: 0.86em; }
 .badgeChip[data-kind="trust"] { color: var(--amber); }
 .cardMeta { display: none; }
 .profileCardActions { display: flex; flex-wrap: nowrap; gap: 6px; margin-top: auto; }
@@ -210,31 +211,56 @@ button.profilePick {
   .profileCardActions button { min-width: 32px; padding: 0 6px; }
 }
 
-body[data-connection-state="error"] .connectionSummary { --signal: #ff9aa6; }
 .connectionMetrics dd { font-variant-numeric: tabular-nums; }
 .tunState[data-on="true"] { font-weight: 700; }
 
 /* a wide library reads as a list: details on the left, actions on the right */
 @container (min-width: 560px) {
-  .profileCards { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .profileCards { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .profileCard {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-content: center;
     column-gap: 20px;
+    row-gap: 2px;
     height: auto;
-    padding: 14px 18px;
+    padding: 10px 16px;
   }
   .profileCard > :not(.profileCardActions) { grid-column: 1; }
-  .profileBadges { margin-top: 6px; }
   .profileCardActions { grid-column: 2; grid-row: 1 / span 2; align-self: center; margin-top: 0; }
-  .profileCardActions .runProfile { order: 9; flex: none; min-width: 128px; margin-inline-start: 6px; }
-  .cardTop { justify-content: flex-start; gap: 14px; }
-  .profileCardTitle h3 { margin-top: 4px; }
+  .profileCardActions .runProfile { order: 9; flex: none; min-width: 124px; margin-inline-start: 6px; }
+  .profileCardTitle { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 16px; }
+  .cardTop { grid-area: 1 / 2 / span 2; flex-direction: column; align-items: flex-end; gap: 2px; min-width: 128px; }
+  .profileCardTitle h3 { margin: 0; }
 }
+/* choosing a row is shown by its border; the arrow only means "go" */
+#profileCount { display: none; }
+body:not([data-panel-state="disconnected"], [data-panel-state="failed"]) .quickConnect .uiIcon { display: none; }
+.toolbar:has(.libraryTools[data-compact="true"]) { grid-template-columns: 1fr auto; align-items: center; }
+.libraryTools[data-compact="true"] :is(.filters, .profileSearch, .librarySelect) { display: none; }
 
-/* one filled button: the selected profile. The rest stay quiet. */
-.profileCard:not(.picked, .running) .runProfile { background: var(--surface); border-color: var(--line); color: var(--ink); }
+/* row menu */
+.profileCardActions { position: relative; }
+.profileMenu {
+  position: absolute;
+  z-index: 15;
+  top: calc(100% + 4px);
+  inset-inline-end: 0;
+  display: grid;
+  min-width: 160px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--tn-radius-control);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.profileCardActions .profileMenu button.menuItem { justify-content: flex-start; min-height: 40px; background: transparent; color: var(--ink); font-weight: 500; }
+.profileCardActions .profileMenu button.menuItem:is(:hover, :focus-visible) { background: var(--soft); filter: none; }
+.profileCardActions .profileMenu button.menuItem.danger { color: var(--danger); }
+.profileCardActions .profileMenu button.menuItem span { position: static; width: auto; height: auto; clip-path: none; }
+
+/* the status panel holds the one filled Connect button; rows stay quiet */
+.profileCard .runProfile { background: var(--surface); border-color: var(--line); color: var(--ink); }
 .profileCardActions button:disabled { background: transparent; border-color: var(--line); color: var(--muted); }
 
 /* server status */
@@ -246,4 +272,30 @@ html[data-theme="dark"] .serverChip[data-state="online"] { color: var(--mint); }
 #summaryServer[data-state="offline"] { color: #ffb3bd; font-weight: 700; }
 .connectionMetrics > div { align-items: center; }
 .connectionMetrics dt { margin-inline-end: auto; }
-.connectionSummary button.copyProxy { min-height: 22px; padding: 0 8px; border-color: #ffffff40; background: transparent; color: inherit; font-size: 0.78em; }
+.connectionSummary button.copyProxy { min-height: 22px; padding: 0 8px; border-color: #ffffff40; background: transparent; color: inherit; font-size: 0.86em; }
+.serverChip:is([data-state="unknown"], [data-state="stored"]) { font-weight: 400; color: var(--muted); }
+
+/* next step, connection steps and live figures */
+.connectSteps { display: flex; justify-content: center; flex-wrap: wrap; gap: 6px 14px; margin: 0; padding: 0; list-style: none; font-size: 0.93em; }
+.connectSteps li { display: flex; align-items: center; gap: 6px; opacity: 0.65; }
+.connectSteps li:is([data-state="active"], [data-state="done"], [data-state="failed"]) { opacity: 1; }
+.connectSteps li:is([data-state="active"], [data-state="failed"]) { font-weight: 700; }
+.stepMark { display: grid; place-items: center; width: 18px; height: 18px; border: 1px solid currentColor; border-radius: 50%; font-size: 11px; line-height: 1; }
+.connectSteps li[data-state="active"] .stepMark { color: var(--signal); }
+.connectSteps li[data-state="failed"] { color: var(--signal); }
+.liveMetrics { display: grid; gap: 10px; padding-top: var(--gap); border-top: 1px solid #ffffff26; }
+.liveMetrics dl { display: flex; justify-content: space-between; gap: 12px; margin: 0; }
+.liveMetrics dt { font-size: 0.86em; opacity: 0.8; }
+.liveMetrics dd { margin: 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.liveMetrics .liveSpeed { flex: 1; }
+.liveSpeed dd { font-size: 1.35em; font-weight: 700; letter-spacing: -0.01em; }
+.speedGraph { display: block; width: 100%; height: 44px; }
+#speedLine { fill: none; stroke: currentColor; stroke-width: 1.5; }
+#speedArea { fill: currentColor; opacity: 0.16; }
+.connectionDetails summary { cursor: pointer; font-weight: 600; }
+.connectionDetails[open] summary { margin-bottom: 10px; }
+
+/* editor sections */
+.sectionTabs { display: flex; gap: 2px; padding: 3px; border-radius: var(--tn-radius-control); background: var(--soft); }
+.sectionTabs button { flex: 1; background: transparent; color: var(--muted); }
+.sectionTabs button.selected { background: var(--surface); color: var(--ink); box-shadow: 0 1px 3px #141c2b26; }

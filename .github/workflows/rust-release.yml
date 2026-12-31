@@ -49,12 +49,6 @@ jobs:
             target: linux-x64
             runner: ubuntu-24.04
             image: registry.fedoraproject.org/fedora:45
-          # Phase 10: native Linux ARM64 (Ubuntu 24.04 only, matching
-          # scripts/package_linux.py). Same container flow as x64.
-          - distro: ubuntu-24.04
-            target: linux-arm64
-            runner: ubuntu-24.04-arm
-            image: ubuntu:24.04
     defaults:
       run:
         shell: bash
@@ -197,10 +191,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           checksums=(*.sha256)
-          # 4 builds (Ubuntu x64 and arm64, Fedora 44 and 45) x (native
-          # package + tarball) = 8 archive checksums. SBOMs are checksummed
-          # into SHA256SUMS below rather than carrying sidecars.
-          test "${#checksums[@]}" -eq 8
+          # 3 builds (Ubuntu, Fedora 44 and 45, all x64) x (native package +
+          # tarball) = 6 archive checksums. SBOMs are checksummed into
+          # SHA256SUMS below rather than carrying sidecars.
+          test "${#checksums[@]}" -eq 6
           for checksum in "${checksums[@]}"; do sha256sum --check "$checksum"; done
           cat "${checksums[@]}" > SHA256SUMS.txt
           rm -- "${checksums[@]}"
@@ -226,7 +220,7 @@ jobs:
             cat > "$notes" <<NOTES
           TunnelNest Rust $version
 
-          Native Rust desktop and CLI builds for Linux: Ubuntu 24.04 DEB (x64 and ARM64) and Fedora 44/45 x64 RPM, each also as a portable tarball. Every package includes Xray and sing-box plus their licenses. Verify downloads against SHA256SUMS.txt. A CycloneDX SBOM (sbom-*.cdx.json) and build-provenance attestation accompany the release.
+          Native Rust desktop and CLI builds for Linux: Ubuntu 24.04 x64 DEB and Fedora 44/45 x64 RPM, each also as a portable tarball. Every package includes Xray and sing-box plus their licenses. Verify downloads against SHA256SUMS.txt. A CycloneDX SBOM (sbom-*.cdx.json) and build-provenance attestation accompany the release.
 
           Builds are unsigned. Each one is made inside its named distribution and needs that distribution's GTK 3, WebKitGTK 4.1, OpenSSL and D-Bus runtime libraries. Live VPN connections, authorization prompts and TUN routing require testing on the target system.
           NOTES

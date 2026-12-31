@@ -169,10 +169,11 @@ test('favorite/group render on cards and sort by name', async () => {
   const { created, run } = fixture();
   await run('loadProfiles()');
   const texts = created.map((n) => n.textContent).join(' | ');
-  assert.match(texts, /★ Favorite/);
+  assert.match(texts, /★/);
   assert.match(texts, /Group: EU/);
-  assert.doesNotMatch(texts, /Latency|Quality/);
-  assert.match(texts, /⚠ Trust: SSH trust-on-first-use/);
+  assert.match(texts, /Usually 42 ms/);
+  assert.doesNotMatch(texts, /Quality/);
+  assert.match(texts, /⚠ server key not confirmed/);
   const byName = run('sortProfiles(savedProfiles, "name").map(p => p.name).join(",")');
   assert.equal(byName, 'Alpha,Mid,Zulu');
   const favoritesFirst = run('sortProfiles(savedProfiles, "favorite").map(p => p.name).join(",")');

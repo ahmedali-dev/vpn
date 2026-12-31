@@ -258,6 +258,10 @@ function renderProfiles() {
     " saved connection" +
     (savedProfiles.length === 1 ? "" : "s");
   const query = $("searchProfiles").value.trim().toLowerCase();
+  // Search, groups and sorting only help once there is something to search.
+  const tools = document.getElementById("libraryTools");
+  if (tools?.dataset)
+    tools.dataset.compact = String(usableProfiles.length < 6 && !query && profileFilter === "all" && !profileGroupFilter);
   let recent = [];
   try { recent = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]"); } catch {}
   try { syncGroupFilterOptions(usableProfiles); } catch {}
@@ -358,30 +362,27 @@ function renderProfiles() {
     title.querySelector(".profileMode").innerHTML =
       actionIcon(p.mode === "ssh" ? "ssh" : "network") +
       "<span>" +
-      (p.mode === "ssh" ? "SSH / TLS" : "V2RAY") +
+      profileKind(p) +
       "</span>";
     title.querySelector(".cardStatus").textContent = selected
-      ? connectionState.toUpperCase()
-      : p.id === selectedProfileId
-        ? "● SELECTED"
-        : "READY";
+      ? "● " + connectionState[0].toUpperCase() + connectionState.slice(1)
+      : "";
     title.querySelector(".cardStatus").dataset.state = selected
       ? connectionState
       : p.id === selectedProfileId
         ? "selected"
         : "ready";
-    const serverChip = typeof serverStatusChip === "function" && serverStatusChip(p.id);
-    if (serverChip) title.querySelector(".cardTop").append?.(serverChip);
+    const serverChip = typeof serverStatusChip === "function" && serverStatusChip(p);
+    if (serverChip && !selected) title.querySelector(".cardTop").append?.(serverChip);
     // v8.2: badges are individual chips; latency is colour-coded
     // (good <80ms, ok <180ms, slow otherwise) with the number always shown.
     const badges = [];
-    if (isFavoriteProfile(p)) badges.push({ text: "★ Favorite", kind: "favorite" });
     if (p.group) badges.push({ text: "Group: " + p.group, kind: "group" });
     if (p.sessionOnly) badges.push({ text: "Session-only · credentials not saved", kind: "session" });
     const trustFlags = [];
-    if ((p.args || []).some((a) => a === "insecure")) trustFlags.push("insecure TLS");
-    if ((p.args || []).includes("-ssh-trust-on-first-use")) trustFlags.push("SSH trust-on-first-use");
-    if (trustFlags.length) badges.push({ text: "⚠ Trust: " + trustFlags.join(", "), kind: "trust" });
+    if ((p.args || []).some((a) => a === "insecure")) trustFlags.push("certificate not verified");
+    if ((p.args || []).includes("-ssh-trust-on-first-use")) trustFlags.push("server key not confirmed");
+    if (trustFlags.length) badges.push({ text: "⚠ " + trustFlags.join(", "), kind: "trust" });
     if (badges.length) {
       const badgeLine = document.createElement("p");
       badgeLine.className = "profileBadges";
@@ -412,31 +413,21 @@ function renderProfiles() {
     const actions = document.createElement("div");
     actions.className = "profileCardActions";
     const run = document.createElement("button");
+    const canSwitch = isRunning() && !selected;
     run.innerHTML =
-      actionIcon(selected && isRunning() ? "stop" : "play") +
+      actionIcon(selected ? "stop" : canSwitch ? "swap" : "play") +
       "<span>" +
-      (selected && isRunning() ? "Disconnect" : "Connect") +
+      (selected ? "Disconnect" : canSwitch ? "Switch" : "Connect") +
       "</span>";
     run.className = "runProfile" + (selected && isRunning() ? " isRunning" : "");
     run.type = "button";
-    run.disabled =
-      busy || (isRunning() && !selected) || connectionState === "stopping";
-    run.onclick = () => runProfile(p);
+    run.disabled = busy || connectionState === "stopping";
+    run.onclick = () => (canSwitch ? switchProfile(p) : runProfile(p));
     const edit = document.createElement("button");
     edit.className = "secondary";
     edit.type = "button";
     edit.innerHTML = actionIcon("edit") + "<span>Edit</span>";
-    edit.onclick = () => {
-      if (p.locked) return;
-      if ($("connectionView").open && currentProfileId !== p.id && !confirmDiscardEditor()) return;
-      currentProfileId = p.id;
-      applyArgs(p.args);
-      $("profileName").value = p.name;
-      if ($("profileGroup")) $("profileGroup").value = p.group || "";
-      if ($("profileFavorite")) $("profileFavorite").checked = !!p.favorite;
-      if ($("sessionOnly")) $("sessionOnly").checked = !!p.sessionOnly;
-      showEditor();
-    };
+    edit.onclick = () => editProfile(p);
     const del = document.createElement("button");
     del.className = "textbutton danger";
     del.type = "button";
@@ -500,14 +491,11 @@ function renderProfiles() {
     share.dataset.action = "share";
     del.dataset.action = "delete";
     for (const [button, label] of [
-      [run, selected && isRunning() ? "Disconnect" : "Run profile"],
+      [run, selected ? "Disconnect" : canSwitch ? "Switch to this server" : "Connect"],
       [edit, "Edit"],
       [share, "Share"],
       [del, "Delete"],
     ]) {
-      // v8.2: Run keeps its visible label (primary action); the rest
-      // stay icon-only with tooltips.
-      if (button !== run) button.querySelector("span").remove();
       button.title = label;
       button.setAttribute("aria-label", label + " · " + p.name);
     }
@@ -521,7 +509,12 @@ function renderProfiles() {
     star.setAttribute("aria-label", star.title + " · " + p.name);
     star.setAttribute("aria-pressed", String(favorite));
     star.onclick = () => toggleFavorite(p);
-    actions.append(run, star, edit, share, del);
+    // Rare and destructive actions live in a menu, away from Connect.
+    for (const button of [edit, share, del]) {
+      button.className = button === del ? "menuItem danger" : "menuItem";
+      button.setAttribute("role", "menuitem");
+    }
+    actions.append(run, star, ...profileMenu(p, [edit, share, del]));
     card.append(title);
     if (card._badgeLine) card.append(card._badgeLine);
     card.append(meta, actions);
@@ -543,6 +536,83 @@ function renderProfiles() {
   }
   if (focusBefore) restoreProfileFocus(focusBefore);
   updateDashboard();
+}
+function profileKind(p) {
+  if (p.mode === "ssh") return "SSH / TLS";
+  const args = p.args || [], at = args.indexOf("-v2ray-link");
+  const scheme = String(at < 0 ? "" : args[at + 1]).split(":")[0].toLowerCase();
+  return { vless: "VLESS", vmess: "VMess", trojan: "Trojan", ss: "Shadowsocks", hysteria2: "Hysteria2", hy2: "Hysteria2", tuic: "TUIC" }[scheme] || "V2Ray";
+}
+let openProfileMenu = 0; // survives list re-renders
+function profileMenu(p, items) {
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "secondary moreActions";
+  more.dataset.action = "more";
+  more.innerHTML = actionIcon("more");
+  more.title = "More actions";
+  more.setAttribute("aria-label", "More actions · " + p.name);
+  more.setAttribute("aria-haspopup", "menu");
+  const menu = document.createElement("div");
+  menu.className = "profileMenu";
+  menu.setAttribute("role", "menu");
+  menu.append(...items);
+  const show = (open) => {
+    menu.hidden = !open;
+    more.setAttribute("aria-expanded", String(open));
+    openProfileMenu = open ? p.id : openProfileMenu === p.id ? 0 : openProfileMenu;
+  };
+  show(openProfileMenu === p.id);
+  more.onclick = () => {
+    const open = menu.hidden;
+    document.querySelectorAll(".profileMenu").forEach((other) => { other.hidden = true; });
+    show(open);
+    if (open) items[0].focus?.();
+  };
+  menu.addEventListener?.("click", () => show(false));
+  menu.addEventListener?.("keydown", (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (step) {
+      event.preventDefault();
+      items[(items.indexOf(document.activeElement) + step + items.length) % items.length].focus();
+    } else if (["Escape", "Tab"].includes(event.key)) {
+      if (event.key === "Escape") event.stopPropagation();
+      show(false);
+      more.focus();
+    }
+  });
+  return [more, menu];
+}
+document.addEventListener?.("click", (event) => {
+  if (!openProfileMenu || event.target?.closest?.(".profileMenu, .moreActions")) return;
+  openProfileMenu = 0;
+  document.querySelectorAll(".profileMenu").forEach((menu) => { menu.hidden = true; });
+  document.querySelectorAll(".moreActions").forEach((more) => more.setAttribute("aria-expanded", "false"));
+});
+/* Opens a saved profile in the editor, optionally at one field. */
+function editProfile(p, field) {
+  if (p.locked) return;
+  if ($("connectionView").open && currentProfileId !== p.id && !confirmDiscardEditor()) return;
+  currentProfileId = p.id;
+  applyArgs(p.args);
+  $("profileName").value = p.name;
+  if ($("profileGroup")) $("profileGroup").value = p.group || "";
+  if ($("profileFavorite")) $("profileFavorite").checked = !!p.favorite;
+  if ($("sessionOnly")) $("sessionOnly").checked = !!p.sessionOnly;
+  showEditor();
+  if (field && typeof revealEditorField === "function") revealEditorField(field);
+}
+/* One click from one server to another. */
+async function switchProfile(p) {
+  if (busy || connectionState === "stopping") return;
+  if (!isRunning() || activeProfileId === p.id) return runProfile(p);
+  showOperationMessage(
+    lastStartedArgs.includes("-tun")
+      ? `Switching to “${p.name}”. Traffic uses your normal connection for a moment.`
+      : `Switching to “${p.name}”…`,
+  );
+  await stopConnection();
+  await runProfile(p);
 }
 async function runProfile(p) {
   if (busy || connectionState === "stopping") return;

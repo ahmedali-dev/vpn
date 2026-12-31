@@ -89,16 +89,14 @@ test('status bar, prompt and stages follow real selection/state', async () => {
   const { el, run } = fixture();
   await run('loadProfiles()');
   // Last-used profile (Zulu, TUN on) is selected on launch.
-  assert.equal(el('sbProfile').textContent, 'Zulu');
-  assert.equal(el('sbState').textContent, 'READY');
-  assert.equal(el('sbTun').textContent, 'on');
+  assert.equal(el('sbState').textContent, 'NOT CONNECTED');
   assert.equal(el('consolePromptText').textContent, 'tunnelnest connect zulu --tun');
   assert.equal(el('stageConnect').dataset.state, 'todo');
   run('connectionState = "verifying"; activeProfileId = 2; updateDashboard()');
-  assert.equal(el('sbState').textContent, 'VERIFYING');
+  assert.equal(el('sbState').textContent, 'CONNECTING');
   assert.equal(el('stageConnect').dataset.state, 'done');
   assert.equal(el('stageVerify').dataset.state, 'active');
-  run('connectionState = "connected"; updateDashboard()');
+  run('connectionState = "connected"; latestStatus = { health: { state: "healthy" } }; updateDashboard()');
   assert.equal(el('sbState').textContent, 'CONNECTED');
   assert.equal(el('consolePromptText').textContent, 'tunnelnest status --watch');
   assert.equal(el('stageConnected').dataset.state, 'done');

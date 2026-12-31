@@ -139,6 +139,9 @@ pub enum ProbeOutcome {
     /// tunnel transport alive. Not counted toward restart until
     /// the bounded degraded window in the monitor expires.
     Degraded(String, Option<Duration>),
+    /// Nothing happened since the last proof of life, so nothing was tested
+    /// and the reported health must not change.
+    Unchanged,
 }
 
 /// Marker error from the tunnel leg: HTTPS failed, SSH ping passed.
@@ -261,6 +264,10 @@ where
                     let (probe_ok, probe_rtt) = match &checked {
                         Ok(ProbeOutcome::Healthy(rtt))
                         | Ok(ProbeOutcome::Degraded(_, rtt)) => (true, *rtt),
+                        Ok(ProbeOutcome::Unchanged) => {
+                            health.as_mut().reset(tokio::time::Instant::now()+health_period);
+                            continue;
+                        }
                         Err(_) => (false, None),
                     };
                     r.record_probe(probe_duration, probe_ok, probe_rtt);
@@ -274,6 +281,7 @@ where
                     last_traffic =
                         r.download_bytes().map(|bytes| (bytes, std::time::Instant::now()));
                     match checked {
+                        Ok(ProbeOutcome::Unchanged)=>{},
                         Ok(ProbeOutcome::Healthy(_))=>{
                             if gate.suspect() {
                                 r.event("INFO","HEALTH","Probe recovered; returning to the routine health interval");
@@ -870,6 +878,74 @@ impl ProbePlanner {
     }
 }
 
+/// Decides when a networking core needs an active check. An external core
+/// keeps running, and answers its local port, whether or not the server is
+/// reachable, so its health needs evidence. Received data is the best
+/// evidence and costs nothing; a request is only sent without it.
+#[derive(Debug, Default)]
+pub struct CoreEvidence {
+    last: Option<(u64, u64)>,
+    verified: bool,
+    quiet_cycles: u32,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum CoreCheck {
+    /// Data arrived since the last cycle: the tunnel works.
+    Proven,
+    /// Idle and verified before: leave it alone.
+    Quiet,
+    /// No proof: send one small request through the tunnel.
+    Test,
+}
+/// An idle, verified tunnel is tested again after this many 30s cycles.
+pub const QUIET_CYCLES: u32 = 4;
+impl CoreEvidence {
+    /// `traffic` is the cumulative (upload, download) byte count, or None
+    /// when the core provides no counters. `suspect`: the core reported
+    /// failures to reach the server.
+    pub fn next(&mut self, traffic: Option<(u64, u64)>, suspect: bool) -> CoreCheck {
+        let previous = std::mem::replace(&mut self.last, traffic);
+        if let (Some((_, before)), Some((_, now))) = (previous, traffic)
+            && now > before
+        {
+            self.quiet_cycles = 0;
+            self.verified = true;
+            return CoreCheck::Proven;
+        }
+        // Data went out and nothing came back: suspicious, test now.
+        let unanswered = suspect
+            || match (previous, traffic) {
+                (Some((before, _)), Some((now, _))) => now > before,
+                _ => false,
+            };
+        self.quiet_cycles += 1;
+        if self.verified && !unanswered && self.quiet_cycles < QUIET_CYCLES {
+            return CoreCheck::Quiet;
+        }
+        self.quiet_cycles = 0;
+        CoreCheck::Test
+    }
+    pub fn tested(&mut self, passed: bool) {
+        self.verified = passed;
+    }
+}
+
+/// One small HTTPS request through the local proxy port. Returns the exit
+/// address when the default endpoints answered.
+pub(super) async fn light_check(
+    port: u16,
+    timeout: Duration,
+    endpoints: &[String],
+) -> Result<Option<IpAddr>> {
+    if endpoints.is_empty()
+        && let Ok(ip) = exit_ip(Some(port), timeout).await
+    {
+        return Ok(Some(ip));
+    }
+    verify_with_timeout(Some(port), None, timeout, endpoints).await?;
+    Ok(None)
+}
+
 /// Verified exit IPs cached across reconnects to the same endpoint
 /// (Phase 2 item 2.2). Reuse skips only the blocking proxy-side
 /// lookup; the system-side comparison in TUN readiness still runs,
@@ -1352,6 +1428,30 @@ mod probe_budget_tests {
 #[cfg(test)]
 mod probe_planner_tests {
     use super::*;
+    #[test]
+    fn core_checks_run_only_without_evidence() {
+        let mut e = CoreEvidence::default();
+        // Never verified: test at once, and again after a failure.
+        assert_eq!(e.next(Some((0, 0)), false), CoreCheck::Test);
+        e.tested(false);
+        assert_eq!(e.next(Some((0, 0)), false), CoreCheck::Test);
+        e.tested(true);
+        assert_eq!(e.next(Some((0, 0)), false), CoreCheck::Quiet);
+        assert_eq!(e.next(Some((10, 900)), false), CoreCheck::Proven);
+        // Requests without replies: the server may be gone.
+        assert_eq!(e.next(Some((500, 900)), false), CoreCheck::Test);
+        e.tested(true);
+        for _ in 1..QUIET_CYCLES {
+            assert_eq!(e.next(Some((500, 900)), false), CoreCheck::Quiet);
+        }
+        assert_eq!(e.next(Some((500, 900)), false), CoreCheck::Test);
+        // The core says it cannot reach the server: test although idle.
+        e.tested(true);
+        assert_eq!(e.next(Some((500, 900)), true), CoreCheck::Test);
+        // No counters: still checked, at the idle pace.
+        e.tested(true);
+        assert_eq!(e.next(None, false), CoreCheck::Quiet);
+    }
     #[test]
     fn ssh_routine_cycles_ping_and_https_every_nth() {
         let mut planner = ProbePlanner::new(true);

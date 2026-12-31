@@ -128,6 +128,124 @@ def serve_ui():
     return server, f'http://127.0.0.1:{server.server_address[1]}/index.html#rendered-test-token'
 
 
+STATES = {
+    'disconnected': ('disconnected', {}, {}),
+    'connecting': ('connecting', {'state': 'connecting'}, {}),
+    'checking': ('connected', {'state': 'unverified'}, {}),
+    'protected': ('connected', {'state': 'healthy', 'verifiedAt': '2026-12-30T12:00:00Z'}, {}),
+    'degraded': ('connected', {'state': 'degraded', 'error': 'No reply'}, {}),
+    'reconnecting': ('reconnecting', {'state': 'degraded'}, {'attempt': 2}),
+    'failed': ('error', {'state': 'failed'}, {'lastFailure': {'errorCode': 'E-SSH-AUTH'}}),
+}
+
+# Smallest readable label, and largest-enough touch targets when narrow.
+LAYOUT_JS = r"""
+(narrow) => {
+  const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1; };
+  const problems = [];
+  for (const el of document.querySelectorAll('main *, .appRail *, #consoleStatusBar *')) {
+    const text = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+    if (text && visible(el) && !el.closest('.srOnly, .stepMark') && parseFloat(getComputedStyle(el).fontSize) < 12)
+      problems.push('text below 12px: ' + el.textContent.trim().slice(0, 30));
+  }
+  if (narrow) for (const el of document.querySelectorAll('main button, .appRail button')) {
+    const r = el.getBoundingClientRect();
+    if (visible(el) && r.height < 44 && !el.matches('.profilePick, .copyProxy, .railBrand'))
+      problems.push('touch target below 44px: ' + (el.id || el.textContent.trim().slice(0, 30)));
+  }
+  return problems;
+}
+"""
+
+
+def _state_handler(status):
+    def handle(route):
+        path = route.request.url.split('/api/', 1)[-1].split('?')[0]
+        body = status if path == 'status' else stub_response(path)
+        route.fulfill(status=200, content_type='application/json', body=json.dumps(body))
+    return handle
+
+
+def check_states(page, url, screenshot_dir=None):
+    """Every connection state, light and dark, wide and narrow, both reading
+    directions. Green appears only when the tunnel is proven."""
+    failures = []
+    fills = {}
+    for name, (state, health, recovery) in STATES.items():
+        status = dict(stub_response('status'), state=state, health=health,
+                      recovery=recovery, connected=state == 'connected',
+                      logs='', errorCode='E-SSH-AUTH' if state == 'error' else None)
+
+        page.goto('about:blank')
+        page.unroute('**/api/**')
+        page.route('**/api/**', _state_handler(status))
+        page.goto('about:blank')
+        page.set_viewport_size({'width': 1280, 'height': 900})
+        page.goto(url, wait_until='networkidle')
+        page.wait_for_timeout(500)
+        shown = page.evaluate('() => document.body.dataset.panelState')
+        if shown != name:
+            failures.append(f'state {name}: panel shows {shown}')
+        for theme in ('light', 'dark'):
+            page.evaluate('(t) => { document.documentElement.dataset.theme = t; }', theme)
+            for width in (1280, 390):
+                page.set_viewport_size({'width': width, 'height': 900})
+                for direction in ('ltr', 'rtl'):
+                    page.evaluate('(d) => { document.documentElement.dir = d; }', direction)
+                    page.wait_for_timeout(60)
+                    where = f'{name}/{theme}/{width}/{direction}'
+                    if page.evaluate('() => document.documentElement.scrollWidth - innerWidth') > 1:
+                        failures.append(f'{where}: horizontal overflow')
+                    failures += [f'{where}: {p}' for p in page.evaluate(LAYOUT_JS, width == 390)]
+                    if screenshot_dir:
+                        page.screenshot(path=str(pathlib.Path(screenshot_dir) / (where.replace('/', '-') + '.png')))
+        page.wait_for_timeout(400)
+        fills[name] = page.evaluate("() => getComputedStyle(document.getElementById('connectionSummary')).backgroundColor")
+    if any(fill == fills['protected'] for name, fill in fills.items() if name != 'protected'):
+        failures.append('another state uses the "protected" colour')
+    return failures
+
+
+def check_menu(page, url):
+    """Small windows: no sidebar until the menu button opens it."""
+    failures = []
+    page.set_viewport_size({'width': 820, 'height': 650})
+    page.goto(url, wait_until='networkidle')
+    page.wait_for_timeout(400)
+    toggle, rail = page.locator('#menuToggle'), page.locator('#appRail')
+
+    def expect(visible, step):
+        page.wait_for_timeout(350)
+        if rail.is_visible() != visible or toggle.get_attribute('aria-expanded') != str(visible).lower():
+            failures.append(f'menu: wrong state after {step}')
+    expect(False, 'load')
+    toggle.click()
+    expect(True, 'opening')
+    if not page.evaluate("() => document.getElementById('appRail').contains(document.activeElement)"):
+        failures.append('menu: focus did not move into the menu')
+    page.keyboard.press('Escape')
+    expect(False, 'Escape')
+    if page.evaluate('() => document.activeElement.id') != 'menuToggle':
+        failures.append('menu: focus did not return to the button')
+    toggle.click()
+    page.mouse.click(700, 400)
+    expect(False, 'clicking outside')
+    toggle.click()
+    page.locator('#sidebarToggle').click()
+    expect(False, 'its close button')
+    toggle.click()
+    page.locator('#railSettings').click()
+    expect(False, 'choosing an item')
+    if not page.locator('#settingsDialog').is_visible():
+        failures.append('menu: Settings did not open')
+    page.keyboard.press('Escape')
+    page.set_viewport_size({'width': 1280, 'height': 900})
+    page.wait_for_timeout(350)
+    if toggle.is_visible() or not rail.is_visible():
+        failures.append('menu: wide window must show the sidebar, not the button')
+    return failures
+
+
 def run_checks(page, url, screenshot_dir=None):
     failures = []
     errors = []
@@ -168,10 +286,11 @@ def run_checks(page, url, screenshot_dir=None):
     else:
         failures.append('#newProfileNav trigger not found')
 
-    # Delete flow: stub profile card -> Delete -> confirmation dialog -> cancel.
-    delete = page.get_by_role('button', name='Delete').first
-    if delete.count():
-        delete.click()
+    # Delete flow: profile row -> More actions -> Delete -> confirm -> cancel.
+    more = page.locator('.moreActions').first
+    if more.count():
+        more.click()
+        page.get_by_role('menuitem', name='Delete').first.click()
         page.wait_for_timeout(300)
         dialog = page.locator('#profileDeleteDialog')
         if not dialog.evaluate('el => el.open'):
@@ -182,7 +301,7 @@ def run_checks(page, url, screenshot_dir=None):
             if dialog.evaluate('el => el.open'):
                 failures.append('delete dialog did not close on cancel')
     else:
-        failures.append('no Delete button rendered for the stub profile')
+        failures.append('no actions menu rendered for the stub profile')
 
     # Focus visibility via real keyboard navigation (:focus-visible does not
     # reliably trigger for programmatic .focus() after mouse interaction).
@@ -230,6 +349,8 @@ def main(argv=None):
                 return 1 if args.require_browser else 0
             page = browser.new_page()
             failures = run_checks(page, url, args.screenshots or None)
+            failures += check_menu(page, url)
+            failures += check_states(page, url, args.screenshots or None)
             browser.close()
     finally:
         server.shutdown()
@@ -239,7 +360,7 @@ def main(argv=None):
             print(' -', failure)
         return 1
     print('Rendered UI test passed: no console errors, no overflow at '
-          '1280/390, dropdown opens, delete dialog opens/cancels, a11y checks clean')
+          '1280/390 in every state, theme and direction, dropdown opens, delete dialog opens/cancels, a11y checks clean')
     return 0
 
 

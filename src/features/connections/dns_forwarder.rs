@@ -59,6 +59,59 @@ struct CachedAnswer {
 
 type Cache = Arc<Mutex<HashMap<Vec<u8>, CachedAnswer>>>;
 
+/// Idle resolver connections kept per resolver. Reusing one saves opening a
+/// tunnel channel and a TCP handshake, two or more round trips per lookup.
+const MAX_IDLE_CONNECTIONS: usize = 4;
+/// Public resolvers close idle TCP connections after roughly 10 seconds.
+const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(8);
+
+type IdleConnections = HashMap<IpAddr, Vec<(TcpStream, std::time::Instant)>>;
+
+/// One lookup in progress; None when no resolver answered.
+type Lookup = tokio::sync::OnceCell<Option<Vec<u8>>>;
+
+/// Shared upstream state: idle connections, and lookups in progress so that
+/// identical questions asked together are sent only once.
+#[derive(Default)]
+struct Upstream {
+    idle: Mutex<IdleConnections>,
+    inflight: Mutex<HashMap<Vec<u8>, Arc<Lookup>>>,
+}
+impl Upstream {
+    fn take(&self, resolver: IpAddr) -> Option<TcpStream> {
+        let mut idle = crate::runtime::lock_poison_tolerant(&self.idle);
+        let list = idle.get_mut(&resolver)?;
+        list.retain(|(_, since)| since.elapsed() < IDLE_CONNECTION_TTL);
+        list.pop().map(|(stream, _)| stream)
+    }
+    fn put(&self, resolver: IpAddr, stream: TcpStream) {
+        let mut idle = crate::runtime::lock_poison_tolerant(&self.idle);
+        let list = idle.entry(resolver).or_default();
+        if list.len() < MAX_IDLE_CONNECTIONS {
+            list.push((stream, std::time::Instant::now()));
+        }
+    }
+    /// One exchange, on an idle connection when there is one. A connection
+    /// the resolver closed meanwhile is replaced by a fresh one.
+    async fn exchange(&self, socks_port: u16, resolver: IpAddr, query: &[u8]) -> Result<Vec<u8>> {
+        let work = async {
+            if let Some(mut stream) = self.take(resolver)
+                && let Ok(response) = exchange_on(&mut stream, query).await
+            {
+                self.put(resolver, stream);
+                return Ok(response);
+            }
+            let mut stream = open_via_socks(socks_port, resolver).await?;
+            let response = exchange_on(&mut stream, query).await?;
+            self.put(resolver, stream);
+            Ok(response)
+        };
+        tokio::time::timeout(DNS_QUERY_BUDGET, work)
+            .await
+            .context("DNS exchange timed out")?
+    }
+}
+
 /// Real forwarder counters (Phase 2). Every increment is an actual
 /// query outcome; nothing is estimated. `hits` = fresh-cache answers,
 /// `misses` = queries that went to the resolvers, `stale` = stale
@@ -118,6 +171,7 @@ pub async fn start_dns_forwarder(
         .context("could not bind local DNS forwarder")?;
     let port = listener.local_addr()?.port();
     let cache: Cache = Arc::new(Mutex::new(HashMap::new()));
+    let upstream = Arc::new(Upstream::default());
     let stats = Arc::new(DnsStats::default());
     *crate::runtime::lock_poison_tolerant(registry()) = Some(stats.clone());
     r.event(
@@ -143,11 +197,14 @@ pub async fn start_dns_forwarder(
                     match accepted {
                         Ok((stream, _)) => {
                             let cache = cache.clone();
+                            let upstream = upstream.clone();
                             let resolvers = resolvers.clone();
                             let stats = stats.clone();
                             jobs.spawn(async move {
                                 let _ =
-                                    serve_client(stream, socks_port, &resolvers, &cache, &stats)
+                                    serve_client(
+                                        stream, socks_port, &resolvers, &cache, &upstream, &stats,
+                                    )
                                         .await;
                             });
                         }
@@ -178,6 +235,7 @@ async fn serve_client(
     socks_port: u16,
     resolvers: &[IpAddr],
     cache: &Cache,
+    upstream: &Arc<Upstream>,
     stats: &DnsStats,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
@@ -191,7 +249,7 @@ async fn serve_client(
         ensure!((12..=MAX_DNS_MESSAGE).contains(&size), "bad DNS size");
         let mut query = vec![0u8; size];
         stream.read_exact(&mut query).await?;
-        let response = resolve(&query, socks_port, resolvers, cache, stats).await;
+        let response = resolve(&query, socks_port, resolvers, cache, upstream, stats).await;
         let len = u16::try_from(response.len()).unwrap_or(u16::MAX);
         stream.write_all(&len.to_be_bytes()).await?;
         stream.write_all(&response).await?;
@@ -214,6 +272,7 @@ async fn resolve(
     socks_port: u16,
     resolvers: &[IpAddr],
     cache: &Cache,
+    upstream: &Arc<Upstream>,
     stats: &DnsStats,
 ) -> Vec<u8> {
     stats.queries.fetch_add(1, Ordering::Relaxed);
@@ -237,13 +296,28 @@ async fn resolve(
         }
     }
     stats.misses.fetch_add(1, Ordering::Relaxed);
-    match race_resolvers(query, socks_port, resolvers).await {
-        Some(response) => {
-            if rcode(&response) == 2 {
-                // Upstream SERVFAIL kept after the race still counts
-                // as a SERVFAIL served to the client.
-                stats.servfail.fetch_add(1, Ordering::Relaxed);
-            }
+    let cell = crate::runtime::lock_poison_tolerant(&upstream.inflight)
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    // If the client doing the lookup goes away, the next waiter takes over.
+    let answer = cell
+        .get_or_init(|| race_resolvers(query, socks_port, resolvers, upstream))
+        .await
+        .clone();
+    {
+        let mut inflight = crate::runtime::lock_poison_tolerant(&upstream.inflight);
+        if inflight
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            inflight.remove(&key);
+        }
+    }
+    // SERVFAIL is a failure of this lookup, not an answer: it must never
+    // replace a good cached answer or outlive the resolver's problem.
+    match answer {
+        Some(response) if rcode(&response) != 2 => {
             let ttl = response_min_ttl(&response).unwrap_or(60).clamp(5, 300);
             let mut guard = crate::runtime::lock_poison_tolerant(cache);
             if guard.len() >= MAX_CACHE_ENTRIES {
@@ -260,11 +334,11 @@ async fn resolve(
                     stale_until: now + Duration::from_secs(u64::from(ttl)) + STALE_WINDOW,
                 },
             );
-            response
+            with_id(&response, query)
         }
-        None => match stale {
-            // Both resolvers failed: serve the stale answer with a
-            // short TTL rather than failing the lookup outright.
+        failed => match stale {
+            // Every resolver failed: serve the stale answer with a short TTL
+            // rather than failing the lookup outright.
             Some(mut response) => {
                 stats.stale.fetch_add(1, Ordering::Relaxed);
                 rewrite_ttls(&mut response, 30);
@@ -272,112 +346,115 @@ async fn resolve(
             }
             None => {
                 stats.servfail.fetch_add(1, Ordering::Relaxed);
-                servfail(query)
+                failed.map_or_else(|| servfail(query), |response| with_id(&response, query))
             }
         },
     }
 }
 
-/// Race the resolvers through the tunnel SOCKS proxy. First valid
-/// answer (matching ID, QR set, rcode != SERVFAIL) wins; a
-/// SERVFAIL is kept only if nothing better arrives in budget.
-async fn race_resolvers(query: &[u8], socks_port: u16, resolvers: &[IpAddr]) -> Option<Vec<u8>> {
+/// Ask the resolvers through the tunnel SOCKS proxy. The first starts at
+/// once; the next starts after the stagger, or immediately when every earlier
+/// one has already failed. The first valid answer wins; a SERVFAIL is kept
+/// only if nothing better arrives in budget.
+async fn race_resolvers(
+    query: &[u8],
+    socks_port: u16,
+    resolvers: &[IpAddr],
+    upstream: &Arc<Upstream>,
+) -> Option<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + DNS_QUERY_BUDGET;
+    let mut waiting = resolvers.iter().copied();
     let mut jobs = JoinSet::new();
-    for (index, resolver) in resolvers.iter().enumerate() {
-        let query = query.to_vec();
-        let resolver = *resolver;
-        let stagger = DNS_SECONDARY_STAGGER * index as u32;
-        jobs.spawn(async move {
-            if !stagger.is_zero() {
-                tokio::time::sleep(stagger).await;
-            }
-            query_via_socks(socks_port, resolver, &query).await
-        });
-    }
     let mut servfail_response: Option<Vec<u8>> = None;
+    let mut next_start = tokio::time::Instant::now();
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if (jobs.is_empty() || tokio::time::Instant::now() >= next_start)
+            && let Some(resolver) = waiting.next()
+        {
+            let (query, upstream) = (query.to_vec(), upstream.clone());
+            jobs.spawn(async move { upstream.exchange(socks_port, resolver, &query).await });
+            next_start = tokio::time::Instant::now() + DNS_SECONDARY_STAGGER;
+        }
+        if jobs.is_empty() {
             break;
         }
-        match tokio::time::timeout(remaining, jobs.join_next()).await {
-            Ok(Some(Ok(Ok(response)))) => {
-                if is_valid_answer(&response, query) {
-                    if rcode(&response) == 2 {
-                        // SERVFAIL: keep racing the other resolver.
-                        servfail_response = Some(response);
-                        continue;
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            _ = tokio::time::sleep_until(next_start), if waiting.len() > 0 => {}
+            Some(joined) = jobs.join_next() => {
+                if let Ok(Ok(response)) = joined
+                    && is_valid_answer(&response, query)
+                {
+                    if rcode(&response) != 2 {
+                        return Some(response);
                     }
-                    jobs.abort_all();
-                    return Some(response);
+                    servfail_response = Some(response);
                 }
             }
-            Ok(Some(_)) => continue,
-            Ok(None) => break,
-            Err(_) => break,
         }
     }
-    jobs.abort_all();
     servfail_response
 }
 
-/// One DNS-over-TCP exchange with `resolver:53` through the local
-/// SOCKS5 proxy (i.e. through the tunnel). The resolver address is
-/// a fixed configured IP — this can never become a general proxy.
-async fn query_via_socks(socks_port: u16, resolver: IpAddr, query: &[u8]) -> Result<Vec<u8>> {
-    let work = async {
-        let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).await?;
-        let _ = stream.set_nodelay(true);
-        stream.write_all(&[5, 1, 0]).await?;
-        let mut method = [0u8; 2];
-        stream.read_exact(&mut method).await?;
-        ensure!(method == [5, 0], "SOCKS greeting refused");
-        let mut request = vec![5, 1, 0];
-        match resolver {
-            IpAddr::V4(ip) => {
-                request.push(1);
-                request.extend_from_slice(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                request.push(4);
-                request.extend_from_slice(&ip.octets());
-            }
+/// Connects to `resolver:53` through the local SOCKS5 proxy (i.e. through the
+/// tunnel). The resolver address is a fixed configured IP, so this can never
+/// become a general proxy.
+async fn open_via_socks(socks_port: u16, resolver: IpAddr) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(("127.0.0.1", socks_port)).await?;
+    let _ = stream.set_nodelay(true);
+    stream.write_all(&[5, 1, 0]).await?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await?;
+    ensure!(method == [5, 0], "SOCKS greeting refused");
+    let mut request = vec![5, 1, 0];
+    match resolver {
+        IpAddr::V4(ip) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
         }
-        request.extend_from_slice(&53u16.to_be_bytes());
-        stream.write_all(&request).await?;
-        let mut head = [0u8; 4];
-        stream.read_exact(&mut head).await?;
-        ensure!(head[0] == 5 && head[1] == 0, "SOCKS CONNECT refused");
-        let bound_len = match head[3] {
-            1 => 4,
-            4 => 16,
-            3 => {
-                let mut n = [0u8; 1];
-                stream.read_exact(&mut n).await?;
-                usize::from(n[0])
-            }
-            _ => bail!("bad SOCKS reply"),
-        };
-        let mut bound = vec![0u8; bound_len + 2];
-        stream.read_exact(&mut bound).await?;
-        let len = u16::try_from(query.len()).context("query too large")?;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(query).await?;
-        let mut len = [0u8; 2];
-        stream.read_exact(&mut len).await?;
-        let size = u16::from_be_bytes(len) as usize;
-        ensure!(
-            (12..=MAX_DNS_MESSAGE).contains(&size),
-            "bad DNS response size"
-        );
-        let mut response = vec![0u8; size];
-        stream.read_exact(&mut response).await?;
-        Ok::<_, anyhow::Error>(response)
+        IpAddr::V6(ip) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+    }
+    request.extend_from_slice(&53u16.to_be_bytes());
+    stream.write_all(&request).await?;
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).await?;
+    ensure!(head[0] == 5 && head[1] == 0, "SOCKS CONNECT refused");
+    let bound_len = match head[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let mut n = [0u8; 1];
+            stream.read_exact(&mut n).await?;
+            usize::from(n[0])
+        }
+        _ => bail!("bad SOCKS reply"),
     };
-    tokio::time::timeout(DNS_QUERY_BUDGET, work)
-        .await
-        .context("DNS exchange timed out")?
+    let mut bound = vec![0u8; bound_len + 2];
+    stream.read_exact(&mut bound).await?;
+    Ok(stream)
+}
+
+/// One length-prefixed DNS exchange on an open connection. Any error, or an
+/// answer to another query, makes the connection unusable for the caller.
+async fn exchange_on(stream: &mut TcpStream, query: &[u8]) -> Result<Vec<u8>> {
+    let len = u16::try_from(query.len()).context("query too large")?;
+    let mut message = len.to_be_bytes().to_vec();
+    message.extend_from_slice(query);
+    stream.write_all(&message).await?;
+    let mut len = [0u8; 2];
+    stream.read_exact(&mut len).await?;
+    let size = u16::from_be_bytes(len) as usize;
+    ensure!(
+        (12..=MAX_DNS_MESSAGE).contains(&size),
+        "bad DNS response size"
+    );
+    let mut response = vec![0u8; size];
+    stream.read_exact(&mut response).await?;
+    ensure!(is_valid_answer(&response, query), "unexpected DNS answer");
+    Ok(response)
 }
 
 fn rcode(message: &[u8]) -> u8 {
@@ -411,7 +488,7 @@ fn servfail(query: &[u8]) -> Vec<u8> {
 }
 
 /// Skip a (possibly compressed) DNS name; returns offset after it.
-fn skip_name(message: &[u8], mut offset: usize) -> Option<usize> {
+pub(super) fn skip_name(message: &[u8], mut offset: usize) -> Option<usize> {
     loop {
         let len = *message.get(offset)? as usize;
         if len == 0 {
@@ -592,14 +669,15 @@ mod tests {
         let stats = Arc::new(DnsStats::default());
         *crate::runtime::lock_poison_tolerant(registry()) = Some(stats.clone());
         let resolvers = vec!["1.1.1.1".parse().unwrap(), "9.9.9.9".parse().unwrap()];
+        let upstream = Arc::new(Upstream::default());
         let q = query(42);
         let stats = DnsStats::default();
-        let resp = resolve(&q, socks, &resolvers, &cache, &stats).await;
+        let resp = resolve(&q, socks, &resolvers, &cache, &upstream, &stats).await;
         assert!(is_valid_answer(&resp, &q));
         assert_eq!(rcode(&resp), 0);
         // Second query (different ID) is a fresh cache hit.
         let q2 = query(43);
-        let resp2 = resolve(&q2, socks, &resolvers, &cache, &stats).await;
+        let resp2 = resolve(&q2, socks, &resolvers, &cache, &upstream, &stats).await;
         assert!(is_valid_answer(&resp2, &q2));
         let snap = stats.snapshot();
         assert_eq!(snap["queries"], 2);
@@ -624,6 +702,7 @@ mod tests {
             1, // privileged/closed in practice; connect fails fast or refuses
             &["1.1.1.1".parse().unwrap(), "9.9.9.9".parse().unwrap()],
             &cache,
+            &Arc::new(Upstream::default()),
             &stats,
         )
         .await;
@@ -634,5 +713,130 @@ mod tests {
         assert_eq!(snap["servfail"], 1);
         assert_eq!(snap["hitRate"], 0.0);
         assert!(started.elapsed() < DNS_QUERY_BUDGET);
+    }
+
+    fn stats_and_state() -> (Cache, Arc<Upstream>, DnsStats) {
+        (Default::default(), Default::default(), DnsStats::default())
+    }
+
+    #[tokio::test]
+    async fn servfail_is_never_cached_and_never_replaces_a_good_answer() {
+        let (cache, upstream, stats) = stats_and_state();
+        let one: Vec<IpAddr> = vec!["1.1.1.1".parse().unwrap()];
+        let good = fake_socks(Duration::ZERO, answer(0, 60)).await;
+        let bad = fake_socks(Duration::ZERO, servfail(&query(1))).await;
+        // Nothing cached: the failure is reported, then forgotten.
+        let first = resolve(&query(1), bad, &one, &cache, &upstream, &stats).await;
+        assert_eq!(rcode(&first), 2);
+        upstream.idle.lock().unwrap().clear();
+        let second = resolve(&query(2), good, &one, &cache, &upstream, &stats).await;
+        assert_eq!(rcode(&second), 0);
+        // Expired but still good: a failing resolver yields the old answer.
+        for entry in cache.lock().unwrap().values_mut() {
+            entry.expires = std::time::Instant::now();
+        }
+        upstream.idle.lock().unwrap().clear();
+        let third = resolve(&query(3), bad, &one, &cache, &upstream, &stats).await;
+        assert_eq!(rcode(&third), 0);
+        assert_eq!(stats.snapshot()["stale"], 1);
+    }
+
+    #[tokio::test]
+    async fn failed_primary_starts_the_secondary_without_waiting() {
+        // A SOCKS proxy that refuses the primary and serves the secondary.
+        let good = fake_socks(Duration::ZERO, answer(0, 60)).await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+            while let Ok((mut client, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut server = TcpStream::connect(("127.0.0.1", good)).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        let (cache, upstream, stats) = stats_and_state();
+        let two = ["1.1.1.1".parse().unwrap(), "9.9.9.9".parse().unwrap()];
+        let started = std::time::Instant::now();
+        let reply = resolve(&query(5), port, &two, &cache, &upstream, &stats).await;
+        assert_eq!(rcode(&reply), 0);
+        assert!(started.elapsed() < DNS_SECONDARY_STAGGER / 2);
+    }
+
+    #[tokio::test]
+    async fn identical_lookups_share_one_exchange_and_connections_are_reused() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicU64::new(0));
+        let exchanges = Arc::new(AtomicU64::new(0));
+        let (seen, asked) = (connections.clone(), exchanges.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::Relaxed);
+                let asked = asked.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    s.read_exact(&mut buf[..3]).await.unwrap();
+                    s.write_all(&[5, 0]).await.unwrap();
+                    s.read_exact(&mut buf[..10]).await.unwrap();
+                    s.write_all(&socks_ok()).await.unwrap();
+                    let mut len = [0u8; 2];
+                    while s.read_exact(&mut len).await.is_ok() {
+                        let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+                        s.read_exact(&mut q).await.unwrap();
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let mut reply = answer(0, 60);
+                        reply[..2].copy_from_slice(&q[..2]);
+                        s.write_all(&(reply.len() as u16).to_be_bytes())
+                            .await
+                            .unwrap();
+                        s.write_all(&reply).await.unwrap();
+                    }
+                });
+            }
+        });
+        let (cache, upstream, stats) = stats_and_state();
+        let one: Vec<IpAddr> = vec!["1.1.1.1".parse().unwrap()];
+        let ids: Vec<Vec<u8>> = (1..=8).map(query).collect();
+        let replies = futures_join(
+            ids.iter()
+                .map(|q| resolve(q, port, &one, &cache, &upstream, &stats)),
+        )
+        .await;
+        for (reply, q) in replies.iter().zip(&ids) {
+            assert_eq!(reply[..2], q[..2], "each client gets its own ID back");
+        }
+        assert_eq!(exchanges.load(Ordering::Relaxed), 1);
+        assert!(upstream.inflight.lock().unwrap().is_empty());
+        cache.lock().unwrap().clear();
+        resolve(&query(99), port, &one, &cache, &upstream, &stats).await;
+        assert_eq!(exchanges.load(Ordering::Relaxed), 2);
+        assert_eq!(connections.load(Ordering::Relaxed), 1);
+    }
+    fn socks_ok() -> [u8; 10] {
+        [5, 0, 0, 1, 127, 0, 0, 1, 0, 53]
+    }
+    /// Polls all futures together on this task (no extra dependency).
+    async fn futures_join<F: std::future::Future>(
+        items: impl Iterator<Item = F>,
+    ) -> Vec<F::Output> {
+        let mut pending: Vec<_> = items.map(|f| (Box::pin(f), None)).collect();
+        std::future::poll_fn(|cx| {
+            for (future, output) in pending.iter_mut().filter(|(_, o)| o.is_none()) {
+                if let std::task::Poll::Ready(value) = future.as_mut().poll(cx) {
+                    *output = Some(value);
+                }
+            }
+            if pending.iter().all(|(_, o)| o.is_some()) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        pending.into_iter().filter_map(|(_, o)| o).collect()
     }
 }

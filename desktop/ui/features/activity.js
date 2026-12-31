@@ -37,37 +37,12 @@ async function poll() {
         : s.state[0].toUpperCase() + s.state.slice(1);
     $("badge").classList.toggle("active", s.state === "connected");
     $("indicator").classList.toggle("active", s.state === "connected");
-    $("status").textContent = {
-      degraded: "Needs Attention",
-      connected: "Tunnel Active",
-      connecting: "Connecting",
-      verifying: "Verifying",
-      reconnecting: "Reconnecting",
-      stopping: "Disconnecting",
-      error: "Connection Failed",
-      disconnected: "Disconnected",
-    }[s.state];
-    $("statusHint").textContent =
-      s.health?.state === "degraded"
-        ? s.health.error
-        : active
-          ? s.connection
-            ? "Active profile: " +
-              s.connection.server +
-              " · SNI " +
-              s.connection.sni +
-              ". Disconnect and reconnect to apply profile changes."
-            : "Check the activity log for upstream connectivity."
-          : savedProfiles.length
-            ? "Select a profile, then connect. Full-device VPN is optional."
-            : "Import a profile or configure SSH to begin.";
-    $("summaryState").textContent = s.state === "disconnected" ? "READY" : s.state.toUpperCase();
     $("summaryDisconnect").hidden = !active;
     const selected = savedProfiles.find((p) => p.id === activeProfileId);
     if (selected) {
       const d = profileDetails(selected);
       $("summaryProxy").textContent =
-        "127.0.0.1:" + (d.get("-socks-port") || "1082");
+        "127.0.0.1:" + (s.socksPort || d.get("-socks-port") || DEFAULT_SOCKS_PORT);
       $("summaryRoute").textContent = TunnelNestProfileOptions.normalize(
         selected.args,
       ).includes("-tun")
@@ -99,7 +74,9 @@ async function poll() {
       const code = s.errorCode || s.recovery?.lastFailure?.errorCode;
       const text = code ? s.error + " [" + code + "]" : s.error;
       $("error").textContent = text;
-      $("pageError").textContent = text;
+      // The status panel explains known failures and offers the fix; the raw
+      // text stays in the log.
+      $("pageError").textContent = s.state === "error" && code ? "" : text;
     }
     if (s.logs !== lastLogs) {
       if (s.logs.length < lastLogs.length) clearOffset = 0;

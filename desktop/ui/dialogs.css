@@ -70,7 +70,7 @@ button.profileDropZone {
 .manualAdd div { display: flex; gap: 8px; }
 .bulkReport { white-space: pre-line; font-size: 0.93em; }
 
-.actionEyebrow { padding: 6px 10px; font-size: 0.8em; color: var(--muted); }
+.actionEyebrow { padding: 6px 10px; font-size: 0.86em; color: var(--muted); }
 button.profileActionItem, .profileActionsMenu button.profileDropZone {
   display: flex;
   flex-direction: row;
@@ -86,7 +86,7 @@ button.profileActionItem:hover, .profileActionsMenu button.profileDropZone:hover
 .actionSymbol { width: 20px; text-align: center; }
 
 /* profile editor */
-.clarityModeBadge { padding: 2px 10px; border-radius: 99px; background: var(--soft); font-size: 0.8em; font-weight: 600; }
+.clarityModeBadge { padding: 2px 10px; border-radius: 99px; background: var(--soft); font-size: 0.86em; font-weight: 600; }
 .clarityForm, .clarityBasics, .clarityProtocol, .clarityProtocol > div:not(.row), .clarityForm details, .sessionOnlyPanel, #shareSettings, .keepaliveFields {
   display: flex;
   flex-direction: column;
@@ -187,7 +187,7 @@ pre {
 html[data-theme="dark"] :is(.liveTag, .connectionLogState[data-state="connected"]) { color: var(--mint); }
 .logFilters { display: flex; flex-wrap: wrap; gap: 6px; }
 .logFilters input { flex: 1 1 180px; width: auto; min-height: 36px; }
-.logFilters button { padding: 0 10px; border-color: var(--line); background: var(--surface); color: var(--muted); font-size: 0.82em; }
+.logFilters button { padding: 0 10px; border-color: var(--line); background: var(--surface); color: var(--muted); font-size: 0.86em; }
 .logFilters button.selected { background: var(--ink); color: var(--bg); }
 #logs { flex: 1; min-height: 0; }
 #activityActions .logClose { order: 9; }
@@ -211,7 +211,7 @@ button.logCopy { min-height: 24px; align-self: center; padding: 0 6px; backgroun
 .paletteItem, .paletteEmpty { padding: 9px 12px; border-radius: var(--tn-radius-control); cursor: pointer; }
 .paletteItem.active { background: var(--accent); color: var(--accentInk); }
 .paletteItem.active small { color: inherit; }
-.paletteFoot { display: flex; gap: 16px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 0.82em; color: var(--muted); }
+.paletteFoot { display: flex; gap: 16px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 0.86em; color: var(--muted); }
 
 /* toasts */
 .consoleToasts {
@@ -257,3 +257,20 @@ button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; c
   .editorStickyActions { bottom: -14px; margin: 0 -14px -14px; padding: 10px 14px; }
   #connectionLogDialog:not(.isFullScreen) { inset: auto 0 0; width: 100vw; height: 60dvh; border-top: 1px solid var(--line); }
 }
+
+.clarityForm details > * + :is(label, .row, details, div, p) { margin-top: 12px; }
+
+/* editor: only the chosen section is shown */
+#connection[data-view="basic"] [data-sections]:not([data-sections~="basic"]),
+#connection[data-view="security"] [data-sections]:not([data-sections~="security"]),
+#connection[data-view="advanced"] [data-sections]:not([data-sections~="advanced"]) { display: none; }
+#connection[data-view="security"] > .clarityBasics .clarityType,
+#connection[data-view="advanced"] > .clarityBasics .clarityType { display: none; }
+.testKey { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.testKey code { overflow-wrap: anywhere; font: 0.93em var(--mono); }
+.editorStickyActions .testConnection { margin-inline-end: auto; }
+#testResult:empty { display: none; }
+
+.reconnectSettings { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--tn-radius-control); }
+.reconnectSettings legend { padding: 0 6px; font-weight: 600; }
+.reconnectSettings .notice { margin-top: 8px; }

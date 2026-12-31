@@ -8,6 +8,7 @@
 use super::core_logs::capture;
 use super::forwarding::ForwardTimeouts;
 use super::forwarding::socks_server;
+use super::handover::{Handover, HandoverSlot};
 use super::health::CachedExit;
 use super::health::ExitCheckPolicy;
 use super::health::ExitIpDecision;
@@ -29,6 +30,7 @@ use super::health::verify_policy_routes;
 use super::health::verify_system_dns;
 use super::health::verify_with_timeout;
 use super::health::wait_ready;
+use super::health::{CoreCheck, CoreEvidence, light_check};
 use super::pac::pac_server;
 use super::status::Reporter;
 use super::tun_hold::HoldAction;
@@ -64,6 +66,22 @@ impl std::fmt::Display for AttemptCancelled {
     }
 }
 impl std::error::Error for AttemptCancelled {}
+
+/// Ending an attempt is a clean stop only when the user asked for it. When the
+/// network watcher ended it, the session goes on: that must count as a
+/// retryable failure, or the TUN is removed and traffic leaves the tunnel
+/// until the reconnect succeeds (live log 2026-12-31).
+fn settle_outcome(outcome: Result<()>, ended: bool, by_user: bool) -> Result<()> {
+    let stopped = match &outcome {
+        Ok(()) => true,
+        Err(error) => error.is::<AttemptCancelled>(),
+    };
+    match (stopped, ended && !by_user) {
+        (true, true) => Err(anyhow::Error::new(crate::network::NetworkChanged)),
+        (true, false) => Ok(()),
+        (false, _) => outcome,
+    }
+}
 
 /// Extra in-attempt restarts when the Xray/V2Ray core process itself dies
 /// during startup. Bounded so a crashing core still surfaces as a failure;
@@ -186,6 +204,15 @@ async fn start_tun_core(
             ),
         );
     }
+    let mut tun_cfg = tun_cfg;
+    let upstreams = if cfg!(target_os = "linux") && !excluded.is_empty() {
+        Some(crate::core::tun::attach_upstreams_file(
+            &mut tun_cfg,
+            excluded,
+        )?)
+    } else {
+        None
+    };
     let mut process = r
         .stage(
             "TUN startup",
@@ -197,6 +224,9 @@ async fn start_tun_core(
             ),
         )
         .await?;
+    if let Some(file) = upstreams {
+        process.set_upstreams_file(file);
+    }
     r.event(
         "INFO",
         "TUN",
@@ -254,9 +284,8 @@ async fn discard_dead_hold(tun_hold: &mut Option<TunHold>, r: &Reporter) -> Resu
     Ok(true)
 }
 
-/// Polls core traffic counters into the Reporter every 2s. The
-/// first successful poll only establishes the baseline (delta 0) but
-/// marks counters available; later polls add real deltas, so the
+/// Polls the counters of a core this attempt started into the Reporter.
+/// The first successful poll marks counters available, so the
 /// health gate's download proof works in Xray mode exactly as in SSH
 /// mode. Any poll error logs once and stops the poller: counters
 /// stay/become unavailable rather than stale or fabricated. (If a
@@ -270,7 +299,7 @@ pub(super) async fn run_stats_poller<S: crate::core::CoreStatsSource>(
     port: u16,
     interval: Duration,
 ) {
-    let mut tracker = crate::core::StatsDeltaTracker::default();
+    let mut tracker = crate::core::StatsDeltaTracker::fresh();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -308,6 +337,7 @@ pub(super) async fn run_once(
     tun_hold: &mut Option<TunHold>,
     endpoint_key: &str,
     cached_exit: &mut Option<CachedExit>,
+    handover: &HandoverSlot,
 ) -> Result<()> {
     let health_timeout = c.health_timeout();
     let device_settings = crate::tun::Settings::from_config(c)?;
@@ -703,7 +733,12 @@ pub(super) async fn run_once(
             } else {
                 vec!["xray"]
             };
-            let binary = find_core(c.get("v2ray-binary", ""), &names)?;
+            let quic = c.get("v2ray-config", "").is_empty() && c.protocol()?.is_quic();
+            let binary = if quic {
+                find_core(c.get("tun-binary", ""), &["sing-box"])?
+            } else {
+                find_core(c.get("v2ray-binary", ""), &names)?
+            };
             if c.xray_options().any() {
                 let o = c.xray_options();
                 r.event(
@@ -728,6 +763,7 @@ pub(super) async fn run_once(
             // interface, not just by an open port.
             let mut restarts = 0u32;
             let mut stats_port: Option<u16>;
+            let stats_secret = hex::encode(rand::random::<[u8; 16]>());
             let ready = loop {
                 // Allocate a fresh loopback port for the StatsService
                 // API on each (re)start. Generated configs only: a
@@ -745,13 +781,22 @@ pub(super) async fn run_once(
                     None
                 };
                 let generated = if c.get("v2ray-config", "").is_empty() {
-                    Some(xray_config_with_stats(c, &c.protocol()?, pin, stats_port))
+                    let protocol = c.protocol()?;
+                    Some(if quic {
+                        let controller = stats_port.map(|port| crate::core::Controller {
+                            port,
+                            secret: stats_secret.clone(),
+                        });
+                        crate::core::quic_config(c, &protocol, controller.as_ref())
+                    } else {
+                        xray_config_with_stats(c, &protocol, pin, stats_port)
+                    })
                 } else {
                     None
                 };
                 let mut p = tokio::select! {
                     _ = cancel.cancelled() => Err(anyhow::Error::new(AttemptCancelled)),
-                    p = r.stage("Core startup", CoreProcess::start(binary.clone(), generated, c.get("v2ray-config", ""), false)) => p,
+                    p = r.stage("Core startup", CoreProcess::start(binary.clone(), generated, c.get("v2ray-config", ""), quic)) => p,
                 }?;
                 r.event(
                     "INFO",
@@ -799,20 +844,18 @@ pub(super) async fn run_once(
             if !ready {
                 Err::<(), _>(anyhow::Error::new(AttemptCancelled))?;
             }
-            // Stats poller: feeds real core downlink counters into
-            // the load-aware health gate. Until the gRPC client
-            // lands the source reports unavailable, this logs once
-            // and exits, bytes_available stays false and the gate
-            // keeps its previous Xray behaviour — counters are never
-            // fabricated. See core::CoreStatsSource.
+            // Real core counters feed the load-aware health gate, the
+            // proof-of-life check and the speed display.
             if let Some(port) = stats_port {
-                jobs.spawn(run_stats_poller(
-                    crate::core::UnavailableStatsSource,
-                    r.clone(),
-                    cancel.clone(),
-                    port,
-                    Duration::from_secs(2),
-                ));
+                let (report, cancel, every) =
+                    (r.clone(), cancel.clone(), Duration::from_secs(1));
+                if quic {
+                    let source = crate::core::SingBoxStatsSource::new(port, stats_secret)?;
+                    jobs.spawn(run_stats_poller(source, report, cancel, port, every));
+                } else {
+                    let source = crate::core::XrayStatsSource::new(port);
+                    jobs.spawn(run_stats_poller(source, report, cancel, port, every));
+                }
             } else if c.get("v2ray-config", "").is_empty() {
                 r.event("WARN", "CORE", "Xray stats not enabled (no API port); byte counters unavailable, load-aware health gate inactive in Xray mode");
             }
@@ -1301,7 +1344,24 @@ pub(super) async fn run_once(
         // reconnects.
         verification_passed = true;
         connected_at = Some(std::time::Instant::now());
-        r.connected();
+        // An SSH server just answered and signed us in; a core has only
+        // started. The strict tests ran before this point.
+        r.connected(ssh.is_some() || require_exit_ip);
+        if let Some(pool) = &ssh {
+            // From here on a network change moves this pool to the new
+            // network instead of ending the attempt.
+            *crate::runtime::lock_poison_tolerant(handover) = Some(Handover {
+                pool: pool.clone(),
+                config: c.clone(),
+                pin: pin.map(str::to_owned),
+                first_key: tofu_key.clone(),
+            });
+        }
+        if !require_exit_ip {
+            // Test the tunnel now, in the background: proof for a core, the
+            // first delay figure for SSH.
+            r.lock().probe_requested.notify_one();
+        }
         // 60s heartbeat while connected (item 3.5): measured
         // probe RTT percentiles, pool channels, real throughput
         // rates, refused count, pool health, log drops. Aborted
@@ -1371,6 +1431,8 @@ pub(super) async fn run_once(
                 let ips_for_probe = device_ips.clone();
                 let excluded_for_probe = excluded.to_vec();
                 let budget_for_probe = c.health_probe_budget();
+                let idle_check = c.idle_check();
+                let evidence = Arc::new(Mutex::new(CoreEvidence::default()));
                 move || {
                     let report = report_for_probe.clone();
                     let probe_ips = ips_for_probe.clone();
@@ -1380,6 +1442,7 @@ pub(super) async fn run_once(
                     let pool = pool_for_probe.clone();
                     let endpoints = endpoints_for_probe.clone();
                     let ping_seen = ping_seen.clone();
+                    let evidence = evidence.clone();
                     async move {
                         // Default: no third-party requests. Local routes,
                         // plus a keepalive ping to the user's own SSH
@@ -1393,10 +1456,44 @@ pub(super) async fn run_once(
                                 .await
                                 .context("route check timed out")??;
                             }
-                            if let Some(pool) = &pool {
+                            let Some(pool) = &pool else {
+                                if !idle_check {
+                                    return Ok(ProbeOutcome::Unchanged);
+                                }
+                                let check = crate::runtime::lock_poison_tolerant(&evidence)
+                                    .next(
+                                        report.upload_bytes().zip(report.download_bytes()),
+                                        report.take_upstream_suspect(),
+                                    );
+                                return match check {
+                                    CoreCheck::Proven => Ok(ProbeOutcome::Healthy(None)),
+                                    CoreCheck::Quiet => Ok(ProbeOutcome::Unchanged),
+                                    CoreCheck::Test => {
+                                        let started = std::time::Instant::now();
+                                        let result =
+                                            light_check(port, budget.max(Duration::from_secs(8)), &endpoints).await;
+                                        crate::runtime::lock_poison_tolerant(&evidence)
+                                            .tested(result.is_ok());
+                                        let exit = result.context(
+                                            "no reply through the tunnel; the server may be down or blocking this connection",
+                                        )?;
+                                        report.record_exit_ips(
+                                            exit.filter(IpAddr::is_ipv4),
+                                            exit.filter(IpAddr::is_ipv6),
+                                        );
+                                        Ok(ProbeOutcome::Healthy(Some(started.elapsed())))
+                                    }
+                                };
+                            };
+                            let mut rtt = None;
+                            {
                                 use std::sync::atomic::Ordering;
+                                let started = std::time::Instant::now();
                                 match pool.ping_live(budget).await {
-                                    Ok(_) => ping_seen.store(true, Ordering::Relaxed),
+                                    Ok(_) => {
+                                        ping_seen.store(true, Ordering::Relaxed);
+                                        rtt = Some(started.elapsed());
+                                    }
                                     Err(error) if ping_seen.load(Ordering::Relaxed) => {
                                         return Err(error.context(
                                             "SSH liveness probe failed (no keepalive reply)",
@@ -1405,7 +1502,7 @@ pub(super) async fn run_once(
                                     Err(_) => {}
                                 }
                             }
-                            return Ok(ProbeOutcome::Healthy(None));
+                            return Ok(ProbeOutcome::Healthy(rtt));
                         }
                         let plan = crate::runtime::lock_poison_tolerant(&planner).plan();
                         let https_report = report.clone();
@@ -1542,10 +1639,8 @@ pub(super) async fn run_once(
         .await
     }
     .await;
-    let outcome = match outcome {
-        Err(error) if error.is::<AttemptCancelled>() => Ok(()),
-        other => other,
-    };
+    let outcome = settle_outcome(outcome, cancel.is_cancelled(), user_cancel.is_cancelled());
+    *crate::runtime::lock_poison_tolerant(handover) = None;
     *connected_for = connected_at
         .map(|at: std::time::Instant| at.elapsed())
         .unwrap_or_default();
@@ -1690,6 +1785,36 @@ pub(super) async fn run_once(
 }
 
 #[cfg(test)]
+mod outcome_tests {
+    use super::{AttemptCancelled, keep_tun_fail_closed, settle_outcome};
+    use anyhow::{Error, Result};
+
+    fn held(outcome: Result<()>, ended: bool, by_user: bool) -> bool {
+        let outcome = settle_outcome(outcome, ended, by_user);
+        let permanent = outcome
+            .as_ref()
+            .err()
+            .is_some_and(crate::recovery::permanent);
+        keep_tun_fail_closed(outcome.is_err(), permanent, by_user, true, true)
+    }
+
+    #[test]
+    fn a_network_change_keeps_traffic_blocked_until_the_reconnect() {
+        let cancelled = || Err(Error::new(AttemptCancelled));
+        assert!(held(cancelled(), true, false));
+        assert!(held(Ok(()), true, false));
+        // Disconnecting still removes the TUN.
+        assert!(!held(cancelled(), true, true));
+        assert!(!held(Ok(()), true, true));
+        assert!(!held(Ok(()), false, false));
+        // Real failures keep their own meaning.
+        assert!(held(Err(anyhow::anyhow!("lost")), true, false));
+        let fatal = Error::new(crate::recovery::PermanentFailure::Identity);
+        assert!(!held(Err(fatal), true, false));
+    }
+}
+
+#[cfg(test)]
 mod bind_message_tests {
     use super::bind_failure_message;
     use std::time::Duration;
@@ -1744,9 +1869,9 @@ mod bind_message_tests {
             Duration::from_millis(10),
         )
         .await;
-        // Baseline 5000 not credited; only the 4000 download delta.
-        assert_eq!(report.download_bytes(), Some(4000));
-        assert_eq!(report.traffic_bytes(), Some(4500));
+        // The core is ours, so its first second of traffic counts too.
+        assert_eq!(report.download_bytes(), Some(9000));
+        assert_eq!(report.traffic_bytes(), Some(10500));
         assert!(
             report.snapshot()["quality"]["bytesAvailable"]
                 .as_bool()

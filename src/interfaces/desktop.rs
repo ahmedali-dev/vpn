@@ -355,30 +355,138 @@ fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.set_focus();
     }
 }
-/// System tray with Show / Quit. Failure is non-fatal: the window and
-/// the default close behaviour keep working without a tray.
+/// What the tray shows, derived from the control service's status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrayState {
+    Off,
+    Working,
+    On,
+    Problem,
+}
+impl TrayState {
+    fn from_status(status: &Value) -> Self {
+        match (
+            status["state"].as_str().unwrap_or(""),
+            status["health"]["state"].as_str().unwrap_or(""),
+        ) {
+            ("connected", "healthy") => Self::On,
+            ("connected", "unverified")
+            | ("connecting" | "verifying" | "reconnecting" | "stopping", _) => Self::Working,
+            ("connected" | "error", _) => Self::Problem,
+            _ => Self::Off,
+        }
+    }
+    fn text(self) -> &'static str {
+        match self {
+            Self::Off => "Disconnected",
+            Self::Working => "Connecting…",
+            Self::On => "Connected",
+            Self::Problem => "Needs attention",
+        }
+    }
+    fn dot(self) -> Option<[u8; 3]> {
+        match self {
+            Self::Off => None,
+            Self::Working => Some([245, 158, 11]),
+            Self::On => Some([34, 197, 94]),
+            Self::Problem => Some([239, 68, 68]),
+        }
+    }
+}
+/// The app icon with a status dot in the lower right corner. The tooltip and
+/// first menu line carry the same information as text.
+fn status_icon(rgba: &[u8], width: u32, height: u32, state: TrayState) -> Vec<u8> {
+    let mut pixels = rgba.to_vec();
+    let Some(colour) = state.dot() else {
+        return pixels;
+    };
+    let radius = width.min(height) as i64 * 23 / 100;
+    let (cx, cy) = (
+        i64::from(width) - radius - 1,
+        i64::from(height) - radius - 1,
+    );
+    for y in 0..i64::from(height) {
+        for x in 0..i64::from(width) {
+            let distance = (x - cx).pow(2) + (y - cy).pow(2);
+            if distance > radius.pow(2) {
+                continue;
+            }
+            // A white ring keeps the dot visible on any panel colour.
+            let ring = distance > (radius * 78 / 100).pow(2);
+            let [r, g, b] = if ring { [255; 3] } else { colour };
+            let at = ((y * i64::from(width) + x) * 4) as usize;
+            if let Some(pixel) = pixels.get_mut(at..at + 4) {
+                pixel.copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+    }
+    pixels
+}
+/// The profiles offered in the tray: the most recently used ones.
+fn tray_profiles(profiles: &Value) -> Vec<(i64, String)> {
+    let mut usable: Vec<&Value> = profiles
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["locked"] != true && p["needsCredentials"] != true)
+        .collect();
+    usable.sort_by_key(|p| std::cmp::Reverse(p["lastSuccessAt"].as_str().unwrap_or("").to_owned()));
+    usable
+        .iter()
+        .filter_map(|p| Some((p["id"].as_i64()?, p["name"].as_str()?.to_owned())))
+        .take(5)
+        .collect()
+}
+const TRAY_ID: &str = "tunnelnest";
+/// Tray actions run in the window's own code, so they follow the same rules
+/// (administrator prompt, trust checks, messages) as the buttons there.
+fn tray_action(app: &tauri::AppHandle, script: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval(script);
+    }
+}
+fn tray_menu(
+    app: &tauri::AppHandle,
+    state: TrayState,
+    profiles: &[(i64, String)],
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+    let toggle = if state == TrayState::Off {
+        "Connect"
+    } else {
+        "Disconnect"
+    };
+    let status = MenuItemBuilder::with_id("status", state.text())
+        .enabled(false)
+        .build(app)?;
+    let mut menu = MenuBuilder::new(app)
+        .item(&status)
+        .separator()
+        .text("toggle", toggle);
+    if !profiles.is_empty() {
+        let mut recent = SubmenuBuilder::new(app, "Connect to");
+        for (id, name) in profiles {
+            recent = recent.text(format!("profile:{id}"), name);
+        }
+        menu = menu.item(&recent.build()?);
+    }
+    menu.separator()
+        .text("show", "Show TunnelNest")
+        .text("quit", "Quit TunnelNest")
+        .build()
+}
+/// System tray. Failure is non-fatal: the window and the default close
+/// behaviour keep working without a tray.
 fn build_tray(
     app: &tauri::AppHandle,
     cancel: CancellationToken,
     quitting: Arc<AtomicBool>,
 ) -> bool {
-    use tauri::{
-        menu::{Menu, MenuItem},
-        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    };
-    let Ok(show) = MenuItem::with_id(app, "show", "Show TunnelNest", true, None::<&str>) else {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let Ok(menu) = tray_menu(app, TrayState::Off, &[]) else {
         return false;
     };
-    let Ok(quit) = MenuItem::with_id(app, "quit", "Quit TunnelNest", true, None::<&str>) else {
-        return false;
-    };
-    let Ok(menu) = Menu::new(app) else {
-        return false;
-    };
-    if menu.append(&show).is_err() || menu.append(&quit).is_err() {
-        return false;
-    }
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("TunnelNest")
         .show_menu_on_left_click(false)
@@ -388,7 +496,15 @@ fn build_tray(
                 quitting.store(true, Ordering::SeqCst);
                 cancel.cancel();
             }
-            _ => {}
+            "toggle" => tray_action(app, "globalThis.TunnelTray?.toggle()"),
+            other => {
+                if let Some(id) = other
+                    .strip_prefix("profile:")
+                    .and_then(|id| id.parse::<i64>().ok())
+                {
+                    tray_action(app, &format!("globalThis.TunnelTray?.connect({id})"));
+                }
+            }
         })
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -404,6 +520,41 @@ fn build_tray(
         builder = builder.icon(icon.clone());
     }
     builder.build(app).is_ok()
+}
+/// Keeps the tray icon, tooltip and menu in step with the connection.
+async fn watch_tray(app: tauri::AppHandle, control: url::Url, cancel: CancellationToken) {
+    let mut shown = None;
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
+        let Ok(status) = request_control(&control, "status", None).await else {
+            continue;
+        };
+        let profiles = request_control(&control, "profiles", None)
+            .await
+            .map(|p| tray_profiles(&p))
+            .unwrap_or_default();
+        let state = TrayState::from_status(&status);
+        let current = Some((state, profiles.clone()));
+        if shown == current {
+            continue;
+        }
+        let Some(tray) = app.tray_by_id(TRAY_ID) else {
+            return;
+        };
+        if let Ok(menu) = tray_menu(&app, state, &profiles) {
+            let _ = tray.set_menu(Some(menu));
+        }
+        let _ = tray.set_tooltip(Some(format!("TunnelNest: {}", state.text())));
+        if let Some(icon) = app.default_window_icon() {
+            let (width, height) = (icon.width(), icon.height());
+            let pixels = status_icon(icon.rgba(), width, height, state);
+            let _ = tray.set_icon(Some(tauri::image::Image::new_owned(pixels, width, height)));
+        }
+        shown = current;
+    }
 }
 /// Close policy from backend prefs. Anything unreadable (older backend
 /// without /api/prefs included) keeps the historical default:
@@ -488,7 +639,7 @@ pub fn run() -> Result<()> {
         .plugin(tauri_plugin_notification::init())
         .manage(notification_center.clone())
         .manage(DesktopState {
-            control: control_url,
+            control: control_url.clone(),
             busy: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
@@ -587,6 +738,11 @@ pub fn run() -> Result<()> {
         app.handle().clone(),
         notification_url,
         notification_center,
+        cancel.clone(),
+    ));
+    runtime.spawn(watch_tray(
+        app.handle().clone(),
+        control_url.clone(),
         cancel.clone(),
     ));
     let handle = app.handle().clone();
@@ -833,4 +989,30 @@ async fn connect_privileged(control: url::Url, value: Value) -> Result<Value> {
         let _ = helper_request(&helper, "quit", Some(json!({}))).await;
     }
     result
+}
+
+#[cfg(test)]
+mod tray_tests {
+    use super::*;
+    #[test]
+    fn green_requires_a_proven_connection() {
+        let state = |state: &str, health: &str| {
+            TrayState::from_status(&json!({"state":state,"health":{"state":health}}))
+        };
+        assert_eq!(state("connected", "healthy"), TrayState::On);
+        assert_eq!(state("connected", "unverified"), TrayState::Working);
+        assert_eq!(state("connected", "degraded"), TrayState::Problem);
+        assert_eq!(state("reconnecting", "degraded"), TrayState::Working);
+        assert_eq!(state("disconnected", "disconnected"), TrayState::Off);
+    }
+    #[test]
+    fn status_dot_stays_inside_the_icon() {
+        let blank = vec![0u8; 32 * 32 * 4];
+        assert_eq!(status_icon(&blank, 32, 32, TrayState::Off), blank);
+        let dotted = status_icon(&blank, 32, 32, TrayState::On);
+        assert_eq!(dotted.len(), blank.len());
+        let corner = (24 * 32 + 24) * 4;
+        assert_eq!(dotted[corner..corner + 4], [34, 197, 94, 255]);
+        assert_eq!(dotted[..4], [0; 4]);
+    }
 }

@@ -178,7 +178,7 @@ function applyArgs(values) {
       : "manual";
     $("pin").value = $("pinMode").value === "manual" ? pin : "";
   }
-  $("socks").value = take("-socks-port") || $("socks").value;
+  $("socks").value = take("-socks-port") || DEFAULT_SOCKS_PORT;
   $("pac").value = take("-pac-port") || $("pac").value;
   const sshPin = take("-ssh-cert-sha256");
   if (sshPin) {
@@ -341,9 +341,9 @@ function validateEditorValues(values) {
     }
   } else {
     const link = String(values.link || "").trim();
-    if (!link) errors.link = "Paste a vmess://, vless://, trojan:// or ss:// link.";
-    else if (!/^(vmess|vless|trojan|ss):\/\//i.test(link))
-      errors.link = "Link must start with vmess://, vless://, trojan:// or ss://.";
+    if (!link) errors.link = "Paste a vmess, vless, trojan, ss, hysteria2 or tuic link.";
+    else if (!/^(vmess|vless|trojan|ss|hysteria2|hy2|tuic):\/\//i.test(link))
+      errors.link = "Link must start with vmess://, vless://, trojan://, ss://, hysteria2:// or tuic://.";
     if (values.vmessVisible) {
       if (!String(values.vmessAddress || "").trim())
         errors.vmessAddress = "VMess address is required.";
@@ -382,7 +382,7 @@ function clearEditorValidation() {
     if (el) { el.textContent = ""; el.hidden = true; }
   }
 }
-function validateEditor() {
+function validateEditor({ focus = true } = {}) {
   const errors = validateEditorValues({
     mode: $("mode").value,
     profileName: $("profileName").value,
@@ -405,9 +405,11 @@ function validateEditor() {
     const el = fieldErrorElement(id);
     if (el) { el.textContent = errors[id]; el.hidden = false; }
   }
+  if (!ids.length && !focus) $("error").textContent = "";
   if (ids.length) {
     $("error").textContent = "Fix the highlighted fields: " + errors[ids[0]];
-    $(ids[0])?.focus?.({ preventScroll: true });
+    if (focus && typeof revealEditorField === "function") revealEditorField(ids[0]);
+    else if (focus) $(ids[0])?.focus?.({ preventScroll: true });
   }
   return errors;
 }

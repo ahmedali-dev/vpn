@@ -83,20 +83,11 @@ function updateConsoleChrome(selected, tun) {
     if (el) el.textContent = text;
   };
   set("sbState", {
-    disconnected: "READY", connecting: "CONNECTING", verifying: "VERIFYING",
+    disconnected: "NOT CONNECTED", connecting: "CONNECTING", verifying: "VERIFYING",
     reconnecting: "RECONNECTING", connected: "CONNECTED", degraded: "DEGRADED",
     stopping: "STOPPING", error: "ERROR",
   }[connectionState] || connectionState.toUpperCase());
-  set("sbProfile", selected?.name || "—");
-  set("sbProxy", document.getElementById("summaryProxy")?.textContent || "127.0.0.1:1082");
-  set("sbTun", tun ? "on" : "off");
   set("sbVersion", document.getElementById("appVersion")?.textContent || "");
-}
-if (typeof setInterval === "function") {
-  setInterval(() => {
-    const clock = document.getElementById("sbClock");
-    if (clock) clock.textContent = new Date().toTimeString().slice(0, 8);
-  }, 1000);
 }
 
 /* Log level filter: real lines are "timestamp [LEVEL] [COMPONENT] msg". */
@@ -294,7 +285,7 @@ function updateDashboard() {
       : "Override for the next connection only";
   $("summaryRoute").textContent = tun ? "Full-device VPN" : "Proxy mode";
   $("summaryProxy").textContent =
-    "127.0.0.1:" + (flag("-socks-port") || "1082");
+    "127.0.0.1:" + (latestStatus?.socksPort || flag("-socks-port") || DEFAULT_SOCKS_PORT);
   $("summaryTLS").textContent =
     { auto: "Automatic", "tls1.2": "TLS 1.2 only", "tls1.3": "TLS 1.3 only" }[
       flag("-tls-version") || "auto"
@@ -350,6 +341,7 @@ function updateDashboard() {
   );
   updateConsoleChrome(selected, tun);
   if (typeof updateServerStatus === "function") updateServerStatus(selected);
+  if (typeof renderTunnelPanel === "function") renderTunnelPanel(selected, tun);
   document.body.classList.toggle(
     "isConnected",
     connectionState === "connected",

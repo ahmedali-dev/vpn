@@ -382,13 +382,22 @@ fn prefs_allowlist_validation_and_persistence() {
         let mut store = Store::open_with_key_provider(&path, Box::new(NoKeyProvider)).unwrap();
         assert_eq!(
             store.prefs().unwrap(),
-            json!({"theme":"system","sidebar":"expanded","closePolicy":"disconnect","shortcutsEnabled":true,"failoverEnabled":false,"autostartEnabled":false})
+            json!({"theme":"system","sidebar":"expanded","closePolicy":"disconnect","shortcutsEnabled":true,"failoverEnabled":false,"autostartEnabled":false,"reconnectMaxAttempts":0,"reconnectIntervalMs":0})
         );
         let prefs = store.set_pref("theme", &json!("dark")).unwrap();
         assert_eq!(prefs["theme"], "dark");
         store.set_pref("shortcutsEnabled", &json!(false)).unwrap();
         assert!(store.set_pref("theme", &json!("blue")).is_err());
         assert!(store.set_pref("shortcutsEnabled", &json!("yes")).is_err());
+        for (key, good, bad) in [
+            ("reconnectMaxAttempts", 5, 1001),
+            ("reconnectIntervalMs", 2000, 499),
+        ] {
+            store.set_pref(key, &json!(good)).unwrap();
+            assert!(store.set_pref(key, &json!(bad)).is_err());
+            assert!(store.set_pref(key, &json!(-1)).is_err());
+            assert_eq!(store.prefs().unwrap()[key], good);
+        }
         assert!(store.set_pref("unknownKey", &json!("x")).is_err());
         assert!(store.set_pref("closePolicy", &json!("minimize")).is_ok());
     }

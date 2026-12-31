@@ -356,7 +356,7 @@ function renderBulkReport(result) {
 function looksLikeBulkImport(text) {
   const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length > 1) return true;
-  return /^(vmess|vless|trojan|ss):\/\//i.test(lines[0] || "");
+  return /^(vmess|vless|trojan|ss|hysteria2|hy2|tuic):\/\//i.test(lines[0] || "");
 }
 $("importShared").onclick = async () => {
   const code = $("sharedInput").value.trim(),

@@ -15,6 +15,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Session {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    /// The task was awaited; awaiting it again would panic.
+    joined: bool,
     pub report: Reporter,
 }
 impl Session {
@@ -60,6 +62,7 @@ impl Session {
         Self {
             cancel,
             task,
+            joined: false,
             report,
         }
     }
@@ -67,6 +70,10 @@ impl Session {
         !self.task.is_finished()
     }
     pub async fn stop(&mut self) {
+        // Disconnect followed by Quit stops the same session twice.
+        if std::mem::replace(&mut self.joined, true) {
+            return;
+        }
         self.report.event(
             "INFO",
             "SHUTDOWN",
@@ -103,5 +110,20 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn stopping_twice_is_harmless() {
+        let config =
+            Config::parse(&["-H", "127.0.0.1", "-P", "9", "-u", "u", "-p", "p"].map(String::from))
+                .unwrap();
+        let mut session = Session::start_with_report(config, Reporter::default());
+        session.stop().await;
+        session.stop().await;
+        assert!(!session.active());
     }
 }

@@ -16,6 +16,7 @@ src/
       preparation.rs              Resolve upstreams and prepare exclusions
       orchestrator.rs             Retry loop and network-change handling
       attempt.rs                  One SSH/Xray/TUN attempt and cleanup
+      handover.rs                 Move a live SSH pool to a new network
       health.rs                   HTTPS/DNS readiness and ongoing health checks
       forwarding.rs               SSH SOCKS TCP forwarding
       core_logs.rs                Capture and classify external-core output
@@ -43,6 +44,8 @@ src/
     cores/
       xray.rs                     Generate proxy-core configuration
       tun.rs                      Generate sing-box capture/DNS/routing configuration
+      quic.rs                     Hysteria2/TUIC client configuration (sing-box)
+      stats.rs                    Live traffic counters from Xray and sing-box
       process.rs                  Core validation, launch, stop and lifecycle
       mod.rs                      Binary discovery and core-service exports
     transport/
@@ -72,6 +75,8 @@ desktop/ui/
     profile-editor.js             Import/display/reset profile form values
     profile-library.js            Saved rows, selection and profile actions
     profile-arguments.js          Map form values to canonical CLI arguments
+    tunnel-panel.js               Status panel: states, next step, live figures, tray actions
+    editor-sections.js            Editor sections, usage presets, Test connection
     connection.js                 Start, stop and native elevation requests
     activity.js                   Poll/render live connection activity
     saved-logs.js                 Persisted log viewer

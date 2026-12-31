@@ -33,10 +33,11 @@ async fn handshake(
         ..Default::default()
     };
     let key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
-    let config = Arc::new(server::Config {
-        keys: vec![key],
-        preferred,
-        ..Default::default()
+    let config = Arc::new({
+        let mut config = server::Config::default();
+        config.keys = vec![key];
+        config.preferred = preferred;
+        config
     });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -50,9 +51,10 @@ async fn handshake(
     let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    let cfg = client::Config {
-        preferred: tunnelnest::transport::ssh_preferred(),
-        ..Default::default()
+    let cfg = {
+        let mut config = client::Config::default();
+        config.preferred = tunnelnest::transport::ssh_preferred();
+        config
     };
     let result = client::connect_stream(Arc::new(cfg), stream, AcceptAny).await;
     task.abort();
@@ -118,11 +120,12 @@ mod keyboard_interactive {
 
     async fn login(prompt: &'static str, password: &str) -> bool {
         let key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            auth_rejection_time: std::time::Duration::ZERO,
-            auth_rejection_time_initial: Some(std::time::Duration::ZERO),
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = server::Config::default();
+            config.keys = vec![key];
+            config.auth_rejection_time = std::time::Duration::ZERO;
+            config.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+            config
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -144,11 +147,13 @@ mod keyboard_interactive {
             tofu: true,
             first: Arc::new(Mutex::new(None)),
             report: None,
+            remembered: false,
             host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        let cfg = client::Config {
-            preferred: tunnelnest::transport::ssh_preferred(),
-            ..Default::default()
+        let cfg = {
+            let mut config = client::Config::default();
+            config.preferred = tunnelnest::transport::ssh_preferred();
+            config
         };
         let mut session = client::connect_stream(Arc::new(cfg), stream, verifier)
             .await
@@ -187,9 +192,10 @@ mod host_key_trust {
     async fn server() -> (u16, String, tokio::task::JoinHandle<()>) {
         let key = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
         let fingerprint = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            ..Default::default()
+        let config = Arc::new({
+            let mut config = server::Config::default();
+            config.keys = vec![key];
+            config
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -215,11 +221,13 @@ mod host_key_trust {
             tofu,
             first: Arc::new(Mutex::new(None)),
             report: Some(Reporter::default()),
+            remembered: false,
             host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
-        let cfg = client::Config {
-            preferred: tunnelnest::transport::ssh_preferred(),
-            ..Default::default()
+        let cfg = {
+            let mut config = client::Config::default();
+            config.preferred = tunnelnest::transport::ssh_preferred();
+            config
         };
         client::connect_stream(Arc::new(cfg), stream, verifier)
             .await

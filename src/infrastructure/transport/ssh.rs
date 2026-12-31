@@ -155,12 +155,13 @@ pub async fn connect_candidates(host: &str, port: u16, candidates_csv: &str) -> 
 }
 
 pub async fn ssh_transport(c: &Config, pin: Option<&str>) -> Result<BoxStream> {
-    ssh_transport_logged(c, pin, &Reporter::default()).await
+    ssh_transport_logged(c, pin, &Reporter::default(), &mut Duration::default()).await
 }
 pub(super) async fn ssh_transport_logged(
     c: &Config,
     pin: Option<&str>,
     r: &Reporter,
+    path_rtt: &mut Duration,
 ) -> Result<BoxStream> {
     let host = c.get("H", "");
     let port = c.number("P", 0)? as u16;
@@ -186,7 +187,9 @@ pub(super) async fn ssh_transport_logged(
             !c.get("proxy", "").is_empty()
         ),
     );
-    if !c.get("proxy", "").is_empty() {
+    let dial_started = std::time::Instant::now();
+    let proxied = !c.get("proxy", "").is_empty();
+    if proxied {
         let u = parse_proxy(c.get("proxy", ""))?;
         let ph = u
             .host_str()
@@ -252,6 +255,7 @@ pub(super) async fn ssh_transport_logged(
             .await?,
         );
     }
+    *path_rtt = dial_started.elapsed();
     r.event("INFO", "TCP", "Transport socket established");
     if before && c.get("proxy", "").is_empty() {
         r.event(
@@ -265,6 +269,7 @@ pub(super) async fn ssh_transport_logged(
     // then stalls the handshake (live log: 13.4s) must fail the
     // attempt in bounded time so retry/failover can proceed,
     // instead of consuming the whole 45s transport budget.
+    let tls_started = std::time::Instant::now();
     let tls_timeout = c.tls_handshake_timeout();
     stream = r
         .stage("TLS handshake", async move {
@@ -286,14 +291,22 @@ pub(super) async fn ssh_transport_logged(
             )
             .await
             .map_err(|_| {
+                // No answer in time says nothing about the certificate:
+                // report a connection problem, not a trust failure.
                 anyhow::anyhow!(
                     "TLS handshake exceeded {}s cap; server/link severely degraded",
                     tls_timeout.as_secs()
                 )
+                .context(crate::recovery::FailureCategory::Connectivity)
             })?
         })
         .await
         .context("SSH TLS handshake failed")?;
+    if proxied {
+        // The TCP handshake only reached the proxy; the TLS handshake
+        // crossed the whole path.
+        *path_rtt = tls_started.elapsed();
+    }
     if !payload.is_empty() && c.get("payload-stage", "before-tls") == "after-tls" {
         r.event(
             "INFO",
@@ -332,6 +345,8 @@ pub struct HostVerifier {
     pub tofu: bool,
     pub first: Arc<Mutex<Option<String>>>,
     pub report: Option<Reporter>,
+    /// `first` was seeded with a key remembered from an earlier session.
+    pub remembered: bool,
     /// Set when the server actually presented a host key. A
     /// disconnect before this is a server close during key
     /// exchange (possible rate limit), not an identity failure.
@@ -435,13 +450,25 @@ impl client::Handler for HostVerifier {
             if let Some(first) = first.as_ref() {
                 let trusted = first == &fingerprint;
                 if let Some(r) = &self.report {
-                    r.event(if trusted{"INFO"}else{"ERROR"},"SSH",if trusted{"Session-trusted host key matched"}else{"SSH host key changed during this connection session; refusing reconnect"});
+                    r.event(if trusted{"INFO"}else{"ERROR"},"SSH",if trusted{"First-use host key matched"}else{"SSH host key differs from the one trusted at first use; refusing connection"});
                 }
                 if !trusted {
-                    return Err(anyhow::anyhow!("SSH host key mismatch")
-                        .context(PermanentFailure::Identity));
+                    self.record_untrusted(&fingerprint);
+                    return Err(anyhow::anyhow!(if self.remembered {
+                        "SSH host key mismatch: this server presented a different key than the one remembered from an earlier connection. If the server was not reinstalled, do not connect"
+                    } else {
+                        "SSH host key mismatch"
+                    })
+                    .context(PermanentFailure::Identity));
                 }
-                self.record_trust(&fingerprint, "session_only");
+                self.record_trust(
+                    &fingerprint,
+                    if self.remembered {
+                        "remembered"
+                    } else {
+                        "session_only"
+                    },
+                );
                 return Ok(true);
             }
             if let Some(r) = &self.report {
@@ -729,9 +756,10 @@ pub async fn connect_ssh_logged(
     r: Reporter,
 ) -> Result<client::Handle<HostVerifier>> {
     let started = std::time::Instant::now();
+    let mut path_rtt = Duration::ZERO;
     let stream = tokio::time::timeout(
         Duration::from_secs(c.number("ssh-connect-timeout", 45)? as u64),
-        ssh_transport_logged(c, pin, &r),
+        ssh_transport_logged(c, pin, &r, &mut path_rtt),
     )
     .await
     .context("SSH transport exceeded configured connection timeout")??;
@@ -751,39 +779,34 @@ pub async fn connect_ssh_logged(
         tofu: c.boolean("ssh-trust-on-first-use"),
         first,
         report: Some(r.clone()),
+        remembered: !c.get("ssh-remembered-key", "").is_empty(),
         host_key_seen: host_key_seen.clone(),
     };
-    let cfg = client::Config {
-        inactivity_timeout: match c.number("ssh-inactivity-timeout", 90)? {
-            0 => None,
-            n => Some(Duration::from_secs(n as u64)),
-        },
-        keepalive_interval: match c.number("ssh-keepalive-interval", 15)? {
-            0 => None,
-            n => Some(Duration::from_secs(n as u64)),
-        },
-        // russh counts a missed keepalive only when *no data at all*
-        // was received during the interval: any received bytes reset
-        // the missed count, so a flowing download is itself proof of
-        // life and cannot be killed by keepalive starvation. The
-        // default tolerates 5 missed intervals (~75s of delayed
-        // replies on a saturated/asymmetric link, e.g. bulk upload
-        // queueing the small replies) before closing; a truly stalled
-        // tunnel is caught sooner by the load-aware health gate and
-        // the 90s inactivity timeout.
-        keepalive_max: c.number("ssh-keepalive-max", 5)? as usize,
-        // 8 MiB channel window (russh default 2 MiB) so a single stream is
-        // not window-limited on high-latency TLS paths; channel buffer holds
-        // more in-flight packets before backpressure reaches the socket.
-        window_size: 8 * 1024 * 1024,
-        channel_buffer_size: 200,
-        preferred: ssh_preferred_with_legacy(c.ssh_legacy_algorithms()),
-        ..Default::default()
+    let window = match c.number("ssh-window-kib", 0)? {
+        0 => auto_window(path_rtt, best_channel_rate()),
+        kib => kib * 1024,
     };
+    let mut cfg = client::Config::default();
+    cfg.inactivity_timeout = match c.number("ssh-inactivity-timeout", 90)? {
+        0 => None,
+        n => Some(Duration::from_secs(n as u64)),
+    };
+    // A missed keepalive is counted only when *no data at all* arrived during
+    // the interval, so a flowing download is itself proof of life.
+    cfg.keepalive_interval = match c.number("ssh-keepalive-interval", 15)? {
+        0 => None,
+        n => Some(Duration::from_secs(n as u64)),
+    };
+    cfg.keepalive_max = c.number("ssh-keepalive-max", 5)? as usize;
+    // The window is credited back only when the application reads, so a paused
+    // download stops its own channel and never the session (russh >= 0.67).
+    cfg.window_size = window;
+    cfg.channel_buffer_size = 200;
+    cfg.preferred = ssh_preferred_with_legacy(c.ssh_legacy_algorithms());
     r.event(
         "INFO",
         "SSH",
-        format!("Starting SSH key exchange; handshake timeout={}s; keepalive={}s; missed keepalive limit={}",c.ssh_handshake_timeout().as_secs(),c.number("ssh-keepalive-interval",15)?,c.number("ssh-keepalive-max",5)?),
+        format!("Starting SSH key exchange; path round trip about {}ms; receive window={} KiB; handshake timeout={}s; keepalive={}s; missed keepalive limit={}",path_rtt.as_millis(),window/1024,c.ssh_handshake_timeout().as_secs(),c.number("ssh-keepalive-interval",15)?,c.number("ssh-keepalive-max",5)?),
     );
     let mut session = r
         .stage("SSH key exchange", async {
@@ -859,6 +882,34 @@ pub async fn connect_ssh_logged(
     Ok(session)
 }
 
+/// Smallest and largest automatic receive window.
+const MIN_WINDOW: u32 = 1024 * 1024;
+const MAX_WINDOW: u32 = 8 * 1024 * 1024;
+/// Speed one stream is allowed to reach before any faster one was seen:
+/// 100 Mbit/s.
+const ASSUMED_RATE: u64 = 12_500_000;
+/// Best download rate one channel has reached in this process, in bytes/s.
+static BEST_CHANNEL_RATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn best_channel_rate() -> u64 {
+    BEST_CHANNEL_RATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn record_channel_rate(bytes_per_second: u64) {
+    BEST_CHANNEL_RATE.fetch_max(bytes_per_second, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Receive window for a new session: the data in flight at the expected speed
+/// over one round trip. Too small caps the speed of one stream; too large lets
+/// a download queue seconds of data in front of everything else on the
+/// session. The expected speed is twice the best one seen, so a fast link
+/// earns a larger window at the next session instead of being capped.
+pub fn auto_window(rtt: Duration, best_rate: u64) -> u32 {
+    const STEP: u64 = 256 * 1024;
+    let rate = ASSUMED_RATE.max(best_rate.saturating_mul(2));
+    let bytes = rate.saturating_mul(rtt.as_millis() as u64) / 1000;
+    (bytes.div_ceil(STEP) * STEP).clamp(MIN_WINDOW.into(), MAX_WINDOW.into()) as u32
+}
+
 /// A small pool of authenticated SSH sessions carrying SOCKS channels
 /// on the least-loaded live session (fewest active channels, ties
 /// broken round-robin), so one large download cannot head-of-line
@@ -907,7 +958,7 @@ pub struct ReplacedSshSession {
 impl ReplacedSshSession {
     /// Active channels still using the replaced session.
     pub fn active_channels(&self) -> usize {
-        self.load.load(std::sync::atomic::Ordering::Relaxed)
+        channels_in(self.load.load(std::sync::atomic::Ordering::Relaxed))
     }
     /// [`Self::disconnect_when_idle`] with the standard
     /// [`SUSPECT_REPLACEMENT_GRACE`] bound.
@@ -936,10 +987,40 @@ impl ReplacedSshSession {
 /// RAII active-channel count for one acquired session. Hold it for the
 /// channel's lifetime; dropping it marks the session one channel
 /// emptier for least-loaded assignment.
-pub struct ChannelLoadGuard(Arc<std::sync::atomic::AtomicUsize>);
+pub struct ChannelLoadGuard {
+    load: Arc<std::sync::atomic::AtomicUsize>,
+    bulk: bool,
+}
+/// Added to a session's load for each channel that is moving bulk data. It
+/// outweighs any channel count, so new connections avoid a session with a
+/// large download even when the other one has many quiet channels.
+const BULK_WEIGHT: usize = 1 << 20;
+/// Channels part of a load value (without the bulk weight).
+fn channels_in(load: usize) -> usize {
+    load % BULK_WEIGHT
+}
+impl ChannelLoadGuard {
+    fn new(load: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        load.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self { load, bulk: false }
+    }
+    /// Mark or unmark this channel as moving bulk data.
+    pub fn set_bulk(&mut self, bulk: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if bulk != self.bulk {
+            self.bulk = bulk;
+            if bulk {
+                self.load.fetch_add(BULK_WEIGHT, Relaxed);
+            } else {
+                self.load.fetch_sub(BULK_WEIGHT, Relaxed);
+            }
+        }
+    }
+}
 impl Drop for ChannelLoadGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.set_bulk(false);
+        self.load.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 impl SshPool {
@@ -1032,7 +1113,7 @@ impl SshPool {
         crate::runtime::read_poison_tolerant(&self.inner)
             .loads
             .iter()
-            .map(|load| load.load(std::sync::atomic::Ordering::Relaxed))
+            .map(|load| channels_in(load.load(std::sync::atomic::Ordering::Relaxed)))
             .collect()
     }
     /// Least-loaded live session (fewest active channels; ties broken
@@ -1067,10 +1148,9 @@ impl SshPool {
             .collect();
         let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         pick_least_loaded_suspect(start, &closed, &loads, &suspect, excluded).map(|index| {
-            inner.loads[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (
                 inner.sessions[index].clone(),
-                ChannelLoadGuard(inner.loads[index].clone()),
+                ChannelLoadGuard::new(inner.loads[index].clone()),
                 index,
             )
         })
@@ -1194,6 +1274,33 @@ impl SshPool {
             failures.join("; ")
         )
     }
+    /// Pings every live session and marks those that stay silent as suspect,
+    /// so new channels avoid them. True when at least one session answered.
+    pub async fn check_sessions(&self, timeout: Duration) -> bool {
+        let sessions: Vec<_> = crate::runtime::read_poison_tolerant(&self.inner)
+            .sessions
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, session)| !session.is_closed())
+            .collect();
+        let mut jobs = tokio::task::JoinSet::new();
+        for (index, session) in sessions {
+            jobs.spawn(async move {
+                let reply = tokio::time::timeout(timeout, session.send_ping()).await;
+                (index, matches!(reply, Ok(Ok(()))))
+            });
+        }
+        let mut alive = false;
+        while let Some(joined) = jobs.join_next().await {
+            match joined {
+                Ok((_, true)) => alive = true,
+                Ok((index, false)) => self.mark_suspect(index),
+                Err(_) => {}
+            }
+        }
+        alive
+    }
     pub async fn disconnect_all(&self) {
         let sessions = crate::runtime::read_poison_tolerant(&self.inner)
             .sessions
@@ -1297,6 +1404,38 @@ mod pool_tests {
         AuthFailure, SshPool, auth_failure_message, cipher_order, enable_tcp_keepalive,
         pick_least_loaded, pick_least_loaded_suspect, ssh_preferred_with_legacy, suspect_indices,
     };
+    #[test]
+    fn automatic_window_follows_the_path() {
+        use super::{MAX_WINDOW, MIN_WINDOW, auto_window};
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        assert_eq!(auto_window(ms(10), 0), MIN_WINDOW);
+        assert_eq!(auto_window(ms(200), 0), 2560 * 1024);
+        // A 200 Mbit/s stream was seen: allow twice that at the next session.
+        assert!(auto_window(ms(100), 25_000_000) > auto_window(ms(100), 0));
+        assert_eq!(auto_window(ms(5000), u64::MAX), MAX_WINDOW);
+    }
+    #[test]
+    fn bulk_channels_outweigh_quiet_ones_and_never_leak_load() {
+        use super::{ChannelLoadGuard, channels_in};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let (busy, quiet) = (
+            std::sync::Arc::new(AtomicUsize::new(0)),
+            std::sync::Arc::new(AtomicUsize::new(0)),
+        );
+        let mut download = ChannelLoadGuard::new(busy.clone());
+        let idle: Vec<_> = (0..30)
+            .map(|_| ChannelLoadGuard::new(quiet.clone()))
+            .collect();
+        let loads = || [busy.load(Relaxed), quiet.load(Relaxed)];
+        assert_eq!(pick_least_loaded(0, &[false, false], &loads()), Some(0));
+        download.set_bulk(true);
+        download.set_bulk(true);
+        assert_eq!(pick_least_loaded(0, &[false, false], &loads()), Some(1));
+        assert_eq!(channels_in(busy.load(Relaxed)), 1);
+        drop((download, idle));
+        assert_eq!(loads(), [0, 0]);
+    }
     #[test]
     fn least_loaded_picks_emptier_session_and_spreads_ties() {
         let open = [false, false, false];

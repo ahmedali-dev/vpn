@@ -38,8 +38,8 @@ test('layering: dialogs, connection log, toasts', () => {
 });
 
 test('connection states, focus and reduced motion are styled', () => {
-  for (const state of ['connected', 'connecting', 'reconnecting', 'error'])
-    assert.ok(all.includes(`body[data-connection-state="${state}"]`), state);
+  for (const state of ['protected', 'checking', 'connecting', 'reconnecting', 'degraded', 'failed'])
+    assert.ok(all.includes(`[data-panel-state="${state}"]`), state);
   assert.match(css['base.css'], /:focus-visible/);
   assert.match(css['base.css'], /prefers-reduced-motion: reduce/);
 });
@@ -65,7 +65,7 @@ test('command palette markup is wired', () => {
 
 test('status panel keeps its titles', () => {
   assert.match(ui('features', 'navigation.js'), /connectionTitle"\)\.textContent = "Active Tunnel"/);
-  assert.match(ui('features', 'activity.js'), /connected: "Tunnel Active",/);
+  assert.match(ui('features', 'tunnel-panel.js'), /protected: \{ title: "Connected"/);
 });
 
 test('palette fuzzy search ranks real actions', () => {
@@ -90,7 +90,7 @@ test('log blocks parse real lines and copy per line', () => {
   assert.match(dash, /Copy this log line/);
 });
 
-test('version 10.0.0 everywhere', () => {
-  assert.match(fs.readFileSync(path.join(__dirname,'..','Cargo.toml'),'utf8'), /version = "10\.0\.0"/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname,'package.json'),'utf8')).version, '10.0.0');
+test('version 11.0.0 everywhere', () => {
+  assert.match(fs.readFileSync(path.join(__dirname,'..','Cargo.toml'),'utf8'), /version = "11\.0\.0"/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname,'package.json'),'utf8')).version, '11.0.0');
 });

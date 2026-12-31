@@ -94,6 +94,7 @@
     "-tun-stack",
     "-tun-mtu",
     "-ssh-pool-size",
+    "-ssh-window-kib",
     "-tun-dns-server",
     "-xray-log-level",
     "-tun-dns-server-2",

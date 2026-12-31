@@ -54,8 +54,14 @@ button.railButton, button.sidebarToggle {
 }
 button.railButton:hover, button.sidebarToggle:hover { background: var(--soft); color: var(--ink); }
 button.railButton.selected { background: var(--soft); color: var(--ink); box-shadow: inset 3px 0 var(--accent); }
-.railLabel, .railWorkspace { display: none; }
-.railExpanded .railLabel, .railExpanded .railBrandName { display: inline; }
+[dir="rtl"] button.railButton.selected { box-shadow: inset -3px 0 var(--accent); }
+[dir="rtl"] :is(.quickConnect, .sidebarToggle, .menuToggle) .uiIcon { transform: scaleX(-1); }
+.railWorkspace { display: none; }
+.railLabel { font-size: 12px; font-weight: 600; }
+.appRail:not(.railExpanded) button:is(.railButton, .sidebarToggle) { flex-direction: column; justify-content: center; gap: 3px; min-height: 54px; padding: 0 2px; }
+.appRail:not(.railExpanded) #sidebarToggleText { display: none; }
+.railExpanded .railBrandName { display: inline; }
+.railExpanded .railLabel { font-size: 1em; }
 .railBottom { display: grid; justify-items: center; gap: 8px; margin-top: auto; }
 .railAvatar {
   display: grid;
@@ -64,11 +70,19 @@ button.railButton.selected { background: var(--soft); color: var(--ink); box-sha
   height: 32px;
   border-radius: 50%;
   background: var(--soft);
-  font-size: 0.78em;
+  font-size: 0.86em;
   font-weight: 700;
 }
 .railExpanded .railWorkspace { display: block; font-size: 0.86em; color: var(--muted); }
-.railExpanded #sidebarToggle .uiIcon { transform: rotate(180deg); }
+
+/* sidebar icon: the panel fills and the arrow turns as the sidebar opens */
+.panelIcon { overflow: visible; }
+.panelFill { fill: currentColor; stroke: none; opacity: 0.12; transform: scaleX(0.35); transform-origin: 3px 12px; transition: transform 0.28s cubic-bezier(0.3, 1.4, 0.5, 1), opacity 0.2s; }
+.panelArrow { transform-origin: 15.25px 12px; transition: transform 0.28s cubic-bezier(0.3, 1.4, 0.5, 1); }
+[aria-expanded="true"] > .panelIcon .panelFill { opacity: 0.4; transform: none; }
+[aria-expanded="true"] > .panelIcon .panelArrow { transform: rotate(180deg); }
+button:hover > .panelIcon .panelArrow { transform: translateX(1.5px); }
+button[aria-expanded="true"]:hover > .panelIcon .panelArrow { transform: translateX(-1.5px) rotate(180deg); }
 
 /* header */
 .appHeader {
@@ -84,7 +98,7 @@ button.railButton.selected { background: var(--soft); color: var(--ink); box-sha
 button.brand { display: none; }
 .appVersion, .desktopWord, .actionChevron, #checkUpdates, #logsNav, .intro { display: none; }
 .appHeader .isUnused { visibility: hidden; }
-.badge { display: none; }
+.badge, .appHeader .railLabel { display: none; }
 button.paletteTrigger {
   flex: 0 1 440px;
   min-width: 0;
@@ -118,7 +132,8 @@ button.paletteTrigger {
 .consoleStatusBar {
   position: fixed;
   z-index: 25;
-  inset: auto 0 0 var(--rail);
+  inset-block-end: 0;
+  inset-inline: var(--rail) 0;
   display: flex;
   align-items: center;
   gap: 18px;
@@ -129,37 +144,47 @@ button.paletteTrigger {
   border-top: 1px solid var(--line);
   background: var(--surface);
   color: var(--muted);
-  font: 0.8em var(--mono);
+  font: 0.86em var(--mono);
 }
-body:has(.sidebarExpanded) .consoleStatusBar { inset-inline-start: var(--rail-open); }
+@media (min-width: 901px) { body:has(.sidebarExpanded) .consoleStatusBar { inset-inline-start: var(--rail-open); } }
 .consoleStatusBar b { color: var(--ink); }
-.consoleStatusBar[data-state="connected"] #sbState { color: var(--accent); font-weight: 700; }
-html[data-theme="dark"] .consoleStatusBar[data-state="connected"] #sbState { color: var(--mint); }
+.consoleStatusBar[data-panel="protected"] #sbState { color: var(--accent); font-weight: 700; }
+html[data-theme="dark"] .consoleStatusBar[data-panel="protected"] #sbState { color: var(--mint); }
 .sbSession { display: none; }
 .sbSpacer { flex: 1; }
 
-/* narrow windows: icon rail, opened as a drawer */
-@media (max-width: 820px) {
-  :root { --rail: 56px; }
-  .appShell.sidebarExpanded { grid-template-columns: var(--rail) minmax(0, 1fr); }
-  .appRail { padding-inline: 6px; }
-  .appShell > .appRail.appRail.railExpanded {
+.menuToggle { display: none; }
+
+/* small windows: no sidebar; the menu button slides it in over the page */
+@media (max-width: 900px) {
+  :root { --rail: 0px; }
+  .menuToggle { display: inline-flex; }
+  /* fingers need larger targets than a mouse */
+  button, input:not([type="checkbox"], [type="radio"]), select { min-height: 44px; }
+  button:is(.iconButton, .orbitIconButton) { width: 44px; min-width: 44px; }
+  .appShell, .appShell.sidebarExpanded { grid-template-columns: minmax(0, 1fr); }
+  .appShell > main { grid-column: 1 / -1; }
+  .appShell > .appRail.appRail {
     position: fixed;
+    inset-block: 0;
     inset-inline-start: 0;
     z-index: 2000;
-    width: var(--rail-open);
-    padding-inline: 10px;
-    box-shadow: 0 0 0 100vmax #0007;
+    width: min(264px, 84vw);
+    padding: 14px 12px;
+    visibility: hidden; /* also keeps it out of the tab order */
+    transform: translateX(-100%);
+    transition: transform 0.2s ease, visibility 0.2s;
   }
-  .sbHint, #sbClock { display: none; }
+  [dir="rtl"] .appShell > .appRail.appRail { transform: translateX(100%); }
+  .appShell > .appRail.appRail.railExpanded { visibility: visible; transform: none; transition: transform 0.2s ease; box-shadow: 0 0 0 100vmax #0007; }
+  .sbHint { display: none; }
 }
 @media (max-width: 700px) {
   .appHeader { gap: 6px; }
   .paletteTrigger kbd, .paletteTrigger span { display: none; }
-  button.paletteTrigger { flex: 0 0 36px; padding: 0; justify-content: center; }
+  button.paletteTrigger { flex: 0 0 44px; padding: 0; justify-content: center; }
   #newProfileNav::after { content: none; }
-  #newProfileNav.secondary { width: 36px; padding: 0; }
-  .sbProxy, .sbProfile { display: none; }
+  #newProfileNav.secondary { width: 44px; padding: 0; }
 }
 @media (max-width: 430px) { #settingsNav { display: none; } }
 @media (max-width: 1100px) { .sbHint { display: none; } }

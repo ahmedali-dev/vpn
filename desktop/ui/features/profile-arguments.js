@@ -147,6 +147,8 @@ args = () => {
   if ($("bypassLan").checked) result.push("-bypass-lan");
   if ($("mode").value === "ssh") {
     result.push("-ssh-pool-size", $("sshPoolSize").value || "2");
+    if (Number($("sshWindowKib")?.value) > 0)
+      result.push("-ssh-window-kib", String(Number($("sshWindowKib").value)));
     if ($("sshKeepaliveInterval")) {
       const keepalive = {
         interval: $("sshKeepaliveInterval").value || "15",
@@ -233,6 +235,7 @@ applyArgs = (values) => {
   $("tunStack").value = take("-tun-stack", "auto");
   $("tunMTU").value = take("-tun-mtu", "1500");
   $("sshPoolSize").value = take("-ssh-pool-size", "2");
+  if ($("sshWindowKib")) $("sshWindowKib").value = take("-ssh-window-kib", "0");
   if ($("sshKeepaliveInterval")) {
     const keepalive = TunnelNestProfileOptions.keepaliveFromArgs(values);
     $("sshKeepaliveInterval").value = keepalive.interval;
@@ -313,6 +316,7 @@ applyArgs = (values) => {
   $("blockQuic").checked = values.includes("-block-quic");
   const i = values.indexOf("-tls-version");
   $("tlsVersion").value = i >= 0 ? values[i + 1] || "auto" : "auto";
+  if (typeof syncUsagePreset === "function") syncUsagePreset();
   refreshDropdowns();
 };
 
@@ -339,6 +343,7 @@ function syncKeepalivePreset() {
     if (error) input.setAttribute?.("aria-invalid", "true");
     else input.removeAttribute?.("aria-invalid");
   }
+  if (typeof syncUsagePreset === "function") syncUsagePreset();
   try { globalThis.TunnelNestDropdowns?.refresh?.(); } catch {}
 }
 {

@@ -6,7 +6,11 @@
  */
 "use strict";
 const $ = (id) => document.getElementById(id);
+/* What the engine uses when a profile (an imported link) sets no port. */
+const DEFAULT_SOCKS_PORT = "1080";
 const actionIconPaths = {
+  more: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
+  swap: '<path d="M4 8h14m-4-4 4 4-4 4M20 16H6m4 4-4-4 4-4"/>',
   play: '<path d="m8 5 11 7-11 7Z"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
   edit: '<path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m13 6 5 5"/>',
@@ -124,7 +128,7 @@ async function apiText(path) {
  * backend supports it, with localStorage as fallback and a one-way
  * migration of pre-existing local values into the backend. Every
  * helper degrades gracefully when fields/endpoints are absent. */
-const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled", "uiTheme"];
+const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled", "reconnectMaxAttempts", "reconnectIntervalMs", "uiTheme"];
 const PREF_LOCAL_KEYS = {
   theme: "tunnelnest.theme",
   sidebar: "tunnelnest-sidebar",
@@ -132,10 +136,21 @@ const PREF_LOCAL_KEYS = {
   shortcutsEnabled: "tunnelnest.shortcutsEnabled",
   failoverEnabled: "tunnelnest.failoverEnabled",
   autostartEnabled: "tunnelnest.autostartEnabled",
+  reconnectMaxAttempts: "tunnelnest.reconnectMaxAttempts",
+  reconnectIntervalMs: "tunnelnest.reconnectIntervalMs",
   uiTheme: "tunnelnest.uiTheme",
+};
+/* Reconnect limits, same as the backend. 0 = unlimited / automatic. */
+const RECONNECT_LIMITS = {
+  reconnectMaxAttempts: [1, 1000],
+  reconnectIntervalMs: [500, 600000],
 };
 function normalizePref(key, value) {
   if (value === undefined || value === null || value === "") return undefined;
+  if (RECONNECT_LIMITS[key]) {
+    const n = Number(value), [min, max] = RECONNECT_LIMITS[key];
+    return Number.isInteger(n) && (n === 0 || (n >= min && n <= max)) ? n : undefined;
+  }
   if (key === "theme")
     return ["light", "dark", "system"].includes(value) ? value : undefined;
   if (key === "sidebar") {
@@ -178,6 +193,8 @@ let uiPrefs = {
   shortcutsEnabled: localPref("shortcutsEnabled") !== false,
   failoverEnabled: localPref("failoverEnabled") === true,
   autostartEnabled: localPref("autostartEnabled") === true,
+  reconnectMaxAttempts: localPref("reconnectMaxAttempts") ?? 0,
+  reconnectIntervalMs: localPref("reconnectIntervalMs") ?? 0,
   uiTheme: localPref("uiTheme"),
 };
 let prefsBackendAvailable = null;
@@ -224,6 +241,10 @@ function syncPrefControls() {
   if (failover) failover.checked = uiPrefs.failoverEnabled === true;
   const autostart = document.getElementById?.("autostartEnabledPref");
   if (autostart) autostart.checked = uiPrefs.autostartEnabled === true;
+  for (const [id, value] of [["reconnectMaxPref", uiPrefs.reconnectMaxAttempts], ["reconnectIntervalPref", uiPrefs.reconnectIntervalMs]]) {
+    const input = document.getElementById?.(id);
+    if (input && document.activeElement !== input) input.value = String(value ?? 0);
+  }
   const hint = document.getElementById?.("sbHint");
   if (hint) hint.hidden = uiPrefs.shortcutsEnabled === false;
   try { globalThis.TunnelNestDropdowns?.refresh(); } catch {}
@@ -244,7 +265,11 @@ async function setPref(key, value) {
     try {
       await api("prefs", { key, value: normalized });
       prefsBackendAvailable = true;
-    } catch { prefsBackendAvailable = false; }
+    } catch {
+      // The UI theme is kept in this window only; its refusal says nothing
+      // about the other settings.
+      if (key !== "uiTheme") prefsBackendAvailable = false;
+    }
   }
   return normalized;
 }
@@ -423,7 +448,7 @@ function trustWarningsFrom(result) {
   if (result?.insecure === true || result?.allowInsecure === true)
     warnings.push("This profile accepts unverified TLS certificates (insecure). Only use it if you trust the server operator.");
   if (result?.tofu === true || result?.trustOnFirstUse === true || result?.sshTrustOnFirstUse === true)
-    warnings.push("SSH host key uses trust-on-first-use: the first key seen will be trusted for the session. Verify the fingerprint with the operator.");
+    warnings.push("The first server key seen will be trusted and remembered. Use Test connection to see it, and check it with the server operator.");
   return [...new Set(warnings)];
 }
 function showTrustWarnings(elementId, result) {

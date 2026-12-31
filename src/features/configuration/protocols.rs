@@ -23,6 +23,8 @@
 //! | `ech=` (TLS ECH config) | **reject** | ECH semantics are not generated |
 //! | `packetEncoding=` other than `none`/absent | **reject** | XUDP packet encoding is not generated |
 //! | Shadowsocks `plugin=` | **reject** | pre-existing behaviour, kept |
+//! | Hysteria2 `insecure=1` / `pinSHA256=` | **reject** | QUIC certificates are always verified by hostname |
+//! | Hysteria2 port ranges (port hopping) | **reject** | only a single port is generated |
 //! | any other unrecognised parameter | warn (name only) | preserved in the stored link for the editor, but has no effect; the warning makes that visible instead of silent |
 //!
 //! Warnings are returned in [`Protocol::warnings`] (`Warnings` in JSON) and
@@ -111,6 +113,12 @@ pub struct Protocol {
     #[serde(rename = "XHTTPExtra")]
     pub xhttp_extra: Value,
     pub reality_spider_x: String,
+    /// TUIC password (`uuid` holds the TUIC UUID).
+    pub password: String,
+    /// Hysteria2 salamander obfuscation password; empty = off.
+    pub obfs_password: String,
+    pub congestion_control: String,
+    pub udp_relay_mode: String,
     /// Display name from the link fragment (`#My Server`) or VMess `ps`,
     /// for auto-naming imported profiles. Empty when the link carries none.
     pub name: String,
@@ -154,6 +162,10 @@ impl Default for Protocol {
             xhttp_mode: "auto".into(),
             xhttp_extra: Value::Null,
             reality_spider_x: "/".into(),
+            password: String::new(),
+            obfs_password: String::new(),
+            congestion_control: String::new(),
+            udp_relay_mode: String::new(),
             name: String::new(),
             warnings: vec![],
             insecure: false,
@@ -329,11 +341,16 @@ impl Protocol {
             p.uuid = password.into();
             p.address = u.host_str().unwrap_or("").trim_matches(['[', ']']).into();
             p.port = u.port().unwrap_or(0).into();
+        } else if ["hysteria2://", "hy2://", "tuic://"]
+            .iter()
+            .any(|scheme| link.starts_with(scheme))
+        {
+            p.parse_quic(link)?;
         } else {
             let u = Url::parse(link)?;
             ensure!(
                 ["vless", "trojan"].contains(&u.scheme()),
-                "supported links: vmess, vless, trojan, ss"
+                "supported links: vmess, vless, trojan, ss, hysteria2, tuic"
             );
             p.protocol = u.scheme().into();
             p.uuid = unescape(u.username())?;
@@ -382,6 +399,134 @@ impl Protocol {
         }
         p.finish()?;
         Ok(p)
+    }
+
+    /// True for protocols carried over QUIC by the bundled sing-box.
+    pub fn is_quic(&self) -> bool {
+        ["hysteria2", "tuic"].contains(&self.protocol.as_str())
+    }
+
+    fn parse_quic(&mut self, link: &str) -> Result<()> {
+        let u = Url::parse(link).map_err(|_| {
+            anyhow::anyhow!(
+                "port: invalid link (a single port is required; port ranges are unsupported)"
+            )
+        })?;
+        self.protocol = if u.scheme() == "tuic" {
+            "tuic"
+        } else {
+            "hysteria2"
+        }
+        .into();
+        self.network = "quic".into();
+        self.security = "tls".into();
+        self.address = u.host_str().unwrap_or("").trim_matches(['[', ']']).into();
+        self.port = u.port().unwrap_or(443).into();
+        if let Some(fragment) = u.fragment() {
+            self.name = clean_name(&unescape(fragment).unwrap_or_default());
+        }
+        let user = unescape(u.username())?;
+        let password = u.password().map(unescape).transpose()?;
+        if self.protocol == "tuic" {
+            self.uuid = user;
+            self.password = password.unwrap_or_default();
+        } else {
+            self.uuid = match password {
+                Some(password) => format!("{user}:{password}"),
+                None => user,
+            };
+        }
+        let mut obfs = String::new();
+        for (key, value) in u.query_pairs() {
+            match key.as_ref() {
+                "sni" | "peer" => self.sni = value.into_owned(),
+                "alpn" => {
+                    self.alpn = value
+                        .split(',')
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                }
+                "insecure" | "allow_insecure" | "allowInsecure" => match truthy(&value) {
+                    Some(true) => bail!(
+                        "{key}: disabling certificate verification is not supported; TunnelNest always verifies TLS"
+                    ),
+                    Some(false) => self.warn(format!(
+                        "{key} is present but disabled; certificate verification stays on"
+                    )),
+                    None => bail!("{key}: invalid boolean value"),
+                },
+                "pinSHA256" if !value.is_empty() => bail!(
+                    "pinSHA256: certificate pins are unsupported for Hysteria2; use a certificate valid for the server name"
+                ),
+                "mport" if !value.is_empty() => bail!("mport: port hopping is unsupported"),
+                "obfs" if self.protocol == "hysteria2" => obfs = value.into_owned(),
+                "obfs-password" if self.protocol == "hysteria2" => {
+                    self.obfs_password = value.into_owned()
+                }
+                "congestion_control" if self.protocol == "tuic" => {
+                    self.congestion_control = value.into_owned()
+                }
+                "udp_relay_mode" if self.protocol == "tuic" => {
+                    self.udp_relay_mode = value.into_owned()
+                }
+                _ => self.warn(format!(
+                    "unrecognised parameter '{key}' is preserved in the link but has no effect"
+                )),
+            }
+        }
+        match obfs.as_str() {
+            "" | "none" => self.obfs_password.clear(),
+            "salamander" => ensure!(
+                !self.obfs_password.is_empty(),
+                "obfs-password: required with obfs=salamander"
+            ),
+            _ => bail!("obfs: unsupported obfuscation (only salamander is supported)"),
+        }
+        Ok(())
+    }
+
+    fn finish_quic(&mut self) -> Result<()> {
+        ensure!(
+            self.network == "quic" && self.security == "tls",
+            "type/security: Hysteria2 and TUIC always use QUIC with TLS"
+        );
+        ensure!(
+            self.sni.len() <= 255
+                && !self
+                    .sni
+                    .chars()
+                    .any(|c| c.is_control() || c == ' ' || c == '/'),
+            "sni: invalid value"
+        );
+        if self.protocol == "tuic" {
+            ensure!(valid_uuid(&self.uuid), "uuid: TUIC requires a valid UUID");
+            ensure!(
+                !self.password.is_empty(),
+                "password: TUIC requires a password"
+            );
+            if self.congestion_control.is_empty() {
+                self.congestion_control = "bbr".into();
+            }
+            ensure!(
+                ["bbr", "cubic", "new_reno"].contains(&self.congestion_control.as_str()),
+                "congestion_control: expected bbr, cubic or new_reno"
+            );
+            if self.udp_relay_mode.is_empty() {
+                self.udp_relay_mode = "native".into();
+            }
+            ensure!(
+                ["native", "quic"].contains(&self.udp_relay_mode.as_str()),
+                "udp_relay_mode: expected native or quic"
+            );
+        }
+        self.effective_sni = if self.sni.is_empty() {
+            self.sni_source = "server".into();
+            self.address.clone()
+        } else {
+            self.sni.clone()
+        };
+        Ok(())
     }
 
     /// Parse a freshly imported link with strict field validation.
@@ -585,7 +730,15 @@ impl Protocol {
 
     pub fn finish(&mut self) -> Result<()> {
         ensure!(
-            ["vmess", "vless", "trojan", "shadowsocks"].contains(&self.protocol.as_str()),
+            [
+                "vmess",
+                "vless",
+                "trojan",
+                "shadowsocks",
+                "hysteria2",
+                "tuic"
+            ]
+            .contains(&self.protocol.as_str()),
             "protocol: unsupported protocol"
         );
         ensure!(!self.address.is_empty(), "address: server address required");
@@ -598,6 +751,9 @@ impl Protocol {
             (1..=65535).contains(&self.port),
             "port: valid port (1-65535) required"
         );
+        if self.is_quic() {
+            return self.finish_quic();
+        }
         // Transport aliases / named rejections (also for manually built
         // protocols from profile fields, not only parsed links).
         match self.network.as_str() {

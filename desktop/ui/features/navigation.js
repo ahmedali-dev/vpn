@@ -49,6 +49,10 @@ document.querySelectorAll("[data-section]").forEach(
     }),
 );
 
+function describeReconnect({ reconnectMaxAttempts: max, reconnectIntervalMs: ms }) {
+  const pace = ms ? `every ${ms >= 1000 ? `${ms / 1000} s` : `${ms} ms`}` : "with automatic delays";
+  return max ? `Saved: up to ${max} attempt${max === 1 ? "" : "s"}, ${pace}.` : `Saved: keeps trying, ${pace}.`;
+}
 function closeProfileActions() {
   $("profileActionsMenu").hidden = true;
   $("newProfileNav").setAttribute("aria-expanded", "false");
@@ -69,7 +73,7 @@ function setupWorkspaceControls() {
   $("profilesView").querySelector(".toolbar .eyebrow").textContent = "PROFILES · LAST USED FIRST";
   $("profileCount").textContent = "";
   $("dashboard").append($("profilesView"));
-  $("connectionSummary").append(document.querySelector(".connectionMetrics"));
+  $("connectionSummary").append($("connectionDetails"));
   const metricLabels = document.querySelectorAll(".connectionMetrics dt");
   metricLabels[0].textContent = "Local Proxy";
   metricLabels[1].textContent = "Route Mode";
@@ -112,6 +116,26 @@ function setupWorkspaceControls() {
   const autostartPref = $("autostartEnabledPref");
   if (autostartPref) autostartPref.onchange = () =>
     setPref("autostartEnabled", !!autostartPref.checked);
+  for (const [id, key, name] of [
+    ["reconnectMaxPref", "reconnectMaxAttempts", "Maximum attempts"],
+    ["reconnectIntervalPref", "reconnectIntervalMs", "Interval"],
+  ]) {
+    const input = $(id);
+    if (input) input.onchange = async () => {
+      const [min, max] = RECONNECT_LIMITS[key];
+      const status = $("reconnectStatus");
+      const value = normalizePref(key, input.value.trim());
+      input.setAttribute("aria-invalid", String(value === undefined));
+      if (value === undefined) {
+        status.className = "notice error";
+        status.textContent = `${name}: enter 0, or a whole number from ${min} to ${max}. Not saved.`;
+        return;
+      }
+      await setPref(key, value);
+      status.className = "notice success";
+      status.textContent = describeReconnect(uiPrefs) + (isRunning() ? " Applies from the next connection." : "");
+    };
+  }
   const shortcutsPref = $("shortcutsEnabledPref");
   if (shortcutsPref) shortcutsPref.onchange = () =>
     setPref("shortcutsEnabled", !!shortcutsPref.checked);
@@ -240,13 +264,14 @@ function setupWorkspaceControls() {
   });
   const rail = $("appRail"),
     shell = document.querySelector(".appShell"),
-    toggle = $("sidebarToggle");
+    toggle = $("sidebarToggle"),
+    menuToggle = $("menuToggle");
   let pinned = uiPrefs.sidebar === "expanded",
     hovered = false,
     keyboardFocus = false,
     drawer = false; // narrow screens: open only on request, never saved
   const narrow = typeof window !== "undefined" && window.matchMedia
-    ? window.matchMedia("(max-width: 820px)")
+    ? window.matchMedia("(max-width: 900px)")
     : null;
   applySidebarPref = () => {
     pinned = uiPrefs.sidebar === "expanded";
@@ -258,7 +283,9 @@ function setupWorkspaceControls() {
     shell.classList.toggle("sidebarExpanded", !small && pinned);
     rail.classList.toggle("railExpanded", expanded);
     toggle.setAttribute("aria-expanded", String(expanded));
-    const label = (small ? drawer : pinned)
+    const label = small
+      ? "Close menu"
+      : pinned
       ? "Collapse sidebar"
       : expanded
         ? "Pin sidebar open"
@@ -266,11 +293,24 @@ function setupWorkspaceControls() {
     toggle.setAttribute("aria-label", label);
     toggle.title = label;
     $("sidebarToggleText").textContent = label;
+    const menuLabel = small && drawer ? "Close menu" : "Open menu";
+    menuToggle.setAttribute("aria-expanded", String(small && drawer));
+    menuToggle.setAttribute("aria-label", menuLabel);
+    menuToggle.title = menuLabel;
   };
   const closeDrawer = () => {
     if (!drawer) return;
+    // Never leave keyboard focus inside the hidden menu.
+    const refocus = rail.contains(document.activeElement);
     drawer = false;
     render();
+    if (refocus) menuToggle.focus?.({ preventScroll: true });
+  };
+  menuToggle.onclick = () => {
+    if (drawer) return closeDrawer();
+    drawer = true;
+    render();
+    rail.querySelector?.(".railButton")?.focus?.({ preventScroll: true });
   };
   narrow?.addEventListener?.("change", () => {
     drawer = hovered = keyboardFocus = false;
@@ -282,7 +322,7 @@ function setupWorkspaceControls() {
       if (event.target.closest?.("button") && !event.target.closest("#sidebarToggle")) closeDrawer();
     });
     document.addEventListener("pointerdown", (event) => {
-      if (!rail.contains(event.target)) closeDrawer();
+      if (!rail.contains(event.target) && !menuToggle.contains(event.target)) closeDrawer();
     });
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape") closeDrawer();
@@ -290,8 +330,7 @@ function setupWorkspaceControls() {
   }
   toggle.onclick = () => {
     if (narrow?.matches) {
-      drawer = !drawer;
-      render();
+      closeDrawer();
       return;
     }
     pinned = !pinned;

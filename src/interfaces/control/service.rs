@@ -105,9 +105,12 @@ impl Control {
             v["administrator"] = json!(is_admin());
             v["helperAvailable"] = json!(true);
             v["version"] = json!(env!("CARGO_PKG_VERSION"));
+            self.remember_first_key(&v);
             return Ok(v);
         }
-        Ok(self.local_status().await)
+        let status = self.local_status().await;
+        self.remember_first_key(&status);
+        Ok(status)
     }
     pub(super) async fn local_status(&self) -> Value {
         if let Some(value) = crate::runtime::lock_poison_tolerant(&self.helper_failure).clone() {
@@ -143,8 +146,63 @@ impl Control {
         // Revoke renewal. The helper's bounded lease remains the cleanup backstop.
         helper.cancel.cancel();
     }
-    pub(super) async fn start(&self, args: Vec<String>) -> Result<()> {
-        let c = Config::parse(&args)?;
+    /// Saves the server key a first-use profile just accepted, so the next
+    /// connection refuses a different one. Best effort: a failure only means
+    /// the key is asked for again.
+    fn remember_first_key(&self, status: &Value) {
+        let connection = &status["connection"];
+        if connection["sshTrust"] != "session_only" || connection["sshAuthenticated"] != true {
+            return;
+        }
+        if let (Some(host), Some(port), Some(key)) = (
+            connection["sshHost"].as_str(),
+            connection["sshPort"].as_u64(),
+            connection["sshFingerprint"].as_str(),
+        ) && let Some(store) = crate::runtime::lock_poison_tolerant(&self.store).as_ref()
+        {
+            let _ = store.remember_host_key(host, port as u16, key);
+        }
+    }
+    pub(super) async fn start(&self, mut args: Vec<String>) -> Result<()> {
+        let mut c = Config::parse(&args)?;
+        // App-wide reconnect settings; a value set on the profile wins.
+        if !self.helper_only {
+            let prefs = crate::runtime::lock_poison_tolerant(&self.store)
+                .as_ref()
+                .and_then(|store| store.prefs().ok())
+                .unwrap_or_default();
+            for (flag, key) in [
+                ("reconnect-max-attempts", "reconnectMaxAttempts"),
+                ("reconnect-interval-ms", "reconnectIntervalMs"),
+            ] {
+                if let Some(value) = prefs[key].as_u64().filter(|n| *n > 0)
+                    && !c.flags.contains_key(flag)
+                {
+                    args.extend([format!("-{flag}"), value.to_string()]);
+                }
+            }
+            c = Config::parse(&args)?;
+        }
+        // First-use trust is only as good as its memory: enforce the key
+        // accepted by an earlier session.
+        if !self.helper_only
+            && c.mode() == "ssh"
+            && c.boolean("ssh-trust-on-first-use")
+            && c.get("ssh-host-key", "").is_empty()
+            && c.get("ssh-remembered-key", "").is_empty()
+        {
+            let known = crate::runtime::lock_poison_tolerant(&self.store)
+                .as_ref()
+                .and_then(|store| {
+                    store
+                        .remembered_host_key(c.get("H", ""), c.number("P", 0).ok()? as u16)
+                        .ok()?
+                });
+            if let Some(key) = known {
+                args.extend(["-ssh-remembered-key".into(), key]);
+                c = Config::parse(&args)?;
+            }
+        }
         ensure!(!c.boolean("ui"), "nested control servers are forbidden");
         ensure!(
             !self.helper_only || c.tun(),
@@ -158,7 +216,12 @@ impl Control {
             if c.tun() {
                 crate::core::find_core(c.get("tun-binary", ""), &["sing-box"])?;
             }
-            if c.mode() != "ssh" {
+            let quic = c.mode() != "ssh"
+                && c.get("v2ray-config", "").is_empty()
+                && c.protocol()?.is_quic();
+            if quic {
+                crate::core::find_core(c.get("tun-binary", ""), &["sing-box"])?;
+            } else if c.mode() != "ssh" {
                 let names: &[&str] = if c.mode() == "v2ray" {
                     &["v2ray", "xray"]
                 } else {

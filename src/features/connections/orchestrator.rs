@@ -6,11 +6,13 @@
 
 use super::attempt::AttemptCancelled;
 use super::attempt::run_once;
+use super::handover::{HandoverSlot, respond};
 use super::health::CachedExit;
 use super::preparation::EndpointCache;
 use super::preparation::prepare;
+use super::preparation::refresh_held;
 use super::status::Reporter;
-use super::tun_hold::TunHold;
+use super::tun_hold::{StaleEndpoint, TunHold, stale_endpoint};
 use crate::config::Config;
 use crate::infrastructure::privileges::is_admin;
 use crate::recovery::FailureCategory;
@@ -206,11 +208,14 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
         )
     } else if c.get("v2ray-config", "").is_empty() {
         let p = c.protocol()?;
+        let quic = p.is_quic();
         (
             p.address,
             p.port as u16,
             p.effective_sni,
-            if p.security == "tls" {
+            // QUIC servers have no TCP port to discover a certificate from;
+            // sing-box verifies the certificate itself.
+            if p.security == "tls" && !quic {
                 c.get("v2ray-cert-sha256", "auto")
             } else {
                 "none"
@@ -311,12 +316,26 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
     // Network generation for which a fail-closed cached-endpoint attempt
     // has already been made after a network change (escape hatch below).
     let mut escape_tried_generation: Option<u64> = None;
+    let ip_endpoints = {
+        let targets = crate::network::targets(&c)?;
+        !targets.is_empty()
+            && targets
+                .iter()
+                .all(|(host, _)| host.parse::<std::net::IpAddr>().is_ok())
+    };
     let mut core_restarts_left = CORE_RESTART_BUDGET;
-    let tofu_key = Arc::new(Mutex::new(None));
+    // Seeded with the key remembered from an earlier session, if any.
+    let tofu_key = Arc::new(Mutex::new(
+        c.flags
+            .get("ssh-remembered-key")
+            .filter(|key| !key.is_empty())
+            .cloned(),
+    ));
     let (_network_task, mut network) =
         crate::network::watch_network(&c, cancel.clone(), r.clone())?;
-    let mut retries = RetryPolicy::default();
+    let mut retries = RetryPolicy::configured(c.reconnect_max_attempts(), c.reconnect_interval());
     let mut attempt = 0u64;
+    let retry_now = r.lock().retry_requested.clone();
 
     let result: Result<()> = 'session: loop {
         if cancel.is_cancelled() {
@@ -335,16 +354,41 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             }
         }
         // Endpoint cache invalidation. While the TUN is held fail-closed the
-        // system resolver is hijacked into the down tunnel, so the first
-        // attempt after a network change dials the cached endpoint with the
-        // TUN (and its exclusions) untouched. Only if that also fails do we
-        // tear the TUN down to re-resolve: that brief window is logged, and
-        // it is the only non-permanent, non-user TUN teardown.
+        // system resolver is hijacked into the down tunnel. On Linux server
+        // names are therefore looked up past the TUN, which stays installed.
+        // Elsewhere the first attempt after a network change dials the cached
+        // endpoint; only if that fails is the TUN removed to re-resolve: that
+        // brief window is logged. Servers given as IP addresses need no
+        // resolution and never open it.
         let generation = network.borrow().generation;
-        if let Some(cache) = &endpoint_cache
+        if let Some(cache) = &mut endpoint_cache
             && cache.generation != generation
         {
-            if tun_hold.is_some() && escape_tried_generation != Some(generation) {
+            let action = stale_endpoint(
+                tun_hold.is_some(),
+                ip_endpoints,
+                super::held_lookup::SUPPORTED,
+                escape_tried_generation == Some(generation),
+            );
+            if action == StaleEndpoint::StillValid {
+                cache.generation = generation;
+            } else if action == StaleEndpoint::LookUp {
+                if let Some(hold) = tun_hold.as_mut() {
+                    let refreshed = tokio::select! {
+                        _ = cancel.cancelled() => break 'session Ok(()),
+                        refreshed = refresh_held(cache, hold, &c, &r) => refreshed,
+                    };
+                    match refreshed {
+                        Ok(true) => cache.generation = generation,
+                        Ok(false) => {}
+                        Err(error) => r.event(
+                            "WARN",
+                            "RECONNECT",
+                            format!("Could not refresh the server address: {error:#}; using the cached one, traffic stays blocked"),
+                        ),
+                    }
+                }
+            } else if action == StaleEndpoint::TryCached {
                 escape_tried_generation = Some(generation);
                 r.event(
                     "WARN",
@@ -372,8 +416,18 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             }
         }
         let attempt_cancel = cancel.child_token();
-        let _network_guard =
-            crate::network::interrupt_on_change(network.clone(), attempt_cancel.clone());
+        let handover = HandoverSlot::default();
+        let _network_guard = {
+            let (slot, token, report) = (handover.clone(), attempt_cancel.clone(), r.clone());
+            crate::network::interrupt_on_change(
+                network.clone(),
+                attempt_cancel.clone(),
+                move |event| {
+                    let (slot, token, report) = (slot.clone(), token.clone(), report.clone());
+                    async move { respond(event, &slot, &token, &report).await }
+                },
+            )
+        };
         attempt += 1;
         r.set_attempt(attempt);
         // MTU auto-apply (opt-in): a stall-based suggestion is
@@ -415,6 +469,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             status.recovery["attemptStartedAt"] = json!(chrono::Utc::now().to_rfc3339());
             status.recovery["consecutiveFailures"] = json!(retries.failures());
             status.recovery["slowRetry"] = json!(retries.is_slow());
+            status.recovery["maxAttempts"] = json!(c.reconnect_max_attempts());
             status.recovery["nextRetryAt"] = Value::Null;
         }
         r.event(
@@ -453,7 +508,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             } else {
                 let pin = tokio::select! {
                     _ = attempt_cancel.cancelled() => Err(anyhow::Error::new(AttemptCancelled)),
-                    value = r.stage("TLS discovery", async { tokio::time::timeout(Duration::from_secs(45), transport::resolve_pin_candidates(&host,port,c.get("dial-addresses",""),&sni,&setting,&ca,c.get("tls-version","auto"))).await.context("TLS discovery timed out after 45s")? }) => value.context("TLS certificate discovery/verification failed"),
+                    value = r.stage("TLS discovery", async { tokio::time::timeout(Duration::from_secs(45), transport::resolve_pin_candidates(&host,port,c.get("dial-addresses",""),&sni,&setting,&ca,c.get("tls-version","auto"))).await.map_err(|_| anyhow::anyhow!("TLS discovery timed out after 45s").context(crate::recovery::FailureCategory::Connectivity))? }) => value.context("TLS certificate discovery/verification failed"),
                 }?;
                 if setting == "insecure" {
                     compatibility_pin = pin.clone();
@@ -474,6 +529,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 &mut tun_hold,
                 &format!("{host}:{port}"),
                 &mut cached_exit,
+                &handover,
             )
             .await
         }
@@ -675,6 +731,14 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             retries.note_non_kex_outcome();
             retries.failed(connected, rand::random::<f64>())
         };
+        // The user's attempt limit. Stopping removes a held TUN below, so the
+        // device returns to its normal connection.
+        let gave_up = delay.is_some() && retries.exhausted();
+        let (delay, terminal) = if gave_up {
+            (None, true)
+        } else {
+            (delay, terminal)
+        };
         // In slow-retry mode without a held TUN, drop the endpoint cache so
         // each slow attempt re-resolves (upstream IP rotation recovery).
         // With a held TUN the cache must stay: DNS is hijacked fail-closed.
@@ -695,6 +759,7 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
                 .take(4000)
                 .collect();
             status.recovery["lastFailure"] = json!({"reason":reason,"terminal":terminal,"category":category,"errorCode":category.code(),"troubleshooting":crate::recovery::troubleshooting(category),"at":chrono::Utc::now().to_rfc3339()});
+            status.recovery["gaveUp"] = json!(gave_up);
             status.recovery["consecutiveFailures"] = json!(retries.failures());
             status.recovery["slowRetry"] = json!(retries.is_slow());
             if status.recovery["recoveryStartedAt"].is_null() {
@@ -709,7 +774,11 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             r.event(
                 "ERROR",
                 "RECONNECT",
-                "Stopped: credentials, trust, permissions or configuration require attention",
+                if gave_up {
+                    "Stopped: the reconnect attempt limit from Settings was reached"
+                } else {
+                    "Stopped: credentials, trust, permissions or configuration require attention"
+                },
             );
             break 'session Err(error);
         };
@@ -738,6 +807,9 @@ pub(super) async fn run(mut c: Config, cancel: CancellationToken, r: Reporter) -
             // immediately (the new network may work), but must not
             // reset the failure streak/backoff state.
             _ = attempt_cancel.cancelled() => {},
+            _ = retry_now.notified() => {
+                r.event("INFO", "RECONNECT", "Retrying now as requested");
+            }
             _ = tokio::time::sleep(delay) => ()
         }
     };

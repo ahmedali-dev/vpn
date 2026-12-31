@@ -288,6 +288,7 @@ async fn promise_known_hosts_checked_before_tofu() {
         tofu,
         first: Arc::new(Mutex::new(None)),
         report: None,
+        remembered: false,
         host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 

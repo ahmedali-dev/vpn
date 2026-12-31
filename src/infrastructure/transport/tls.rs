@@ -226,6 +226,22 @@ pub(super) fn verify_certificate_pin(peer_der: Option<&[u8]>, pin: &str) -> Resu
     Ok(())
 }
 
+/// True when the peer or the path ended the handshake (EOF, reset) rather
+/// than TLS rejecting it. That says nothing about the certificate, so it is
+/// reported as a connection problem. Alerts and protocol errors stay TLS.
+fn connection_lost(error: &openssl::ssl::Error) -> bool {
+    use openssl::ssl::ErrorCode;
+    // SSL_R_UNEXPECTED_EOF_WHILE_READING (OpenSSL 3).
+    const UNEXPECTED_EOF: i32 = 294;
+    matches!(error.code(), ErrorCode::SYSCALL | ErrorCode::ZERO_RETURN)
+        || error.ssl_error().is_some_and(|stack| {
+            stack
+                .errors()
+                .iter()
+                .any(|e| e.reason_code() == UNEXPECTED_EOF)
+        })
+}
+
 async fn handshake(
     stream: BoxStream,
     name: &str,
@@ -257,13 +273,21 @@ async fn handshake_with_options(
     };
     let mut stream = SslStream::new(ssl, stream)?;
     if let Err(error) =
-        tokio::time::timeout(Duration::from_secs(30), Pin::new(&mut stream).connect()).await?
+        tokio::time::timeout(Duration::from_secs(30), Pin::new(&mut stream).connect())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("TLS handshake timed out after 30s")
+                    .context(crate::recovery::FailureCategory::Connectivity)
+            })?
     {
         let invalid_certificate =
             stream.ssl().verify_result() != openssl::x509::X509VerifyResult::OK;
+        let lost = connection_lost(&error);
         let error = anyhow::Error::new(error);
         return Err(if invalid_certificate {
             error.context(PermanentFailure::Identity)
+        } else if lost {
+            error.context(crate::recovery::FailureCategory::Connectivity)
         } else {
             error
         });
@@ -393,7 +417,10 @@ pub async fn certificate_pin_candidates(
     ca: &str,
     version: &str,
 ) -> Result<String> {
-    let socket = super::ssh::connect_candidates(host, port, candidates_csv).await?;
+    // Not reaching the server is not a TLS failure, even in this stage.
+    let socket = super::ssh::connect_candidates(host, port, candidates_csv)
+        .await
+        .context(crate::recovery::FailureCategory::Connectivity)?;
     let stream: BoxStream = Box::new(socket);
     let stream = handshake(stream, name, verify, ca, version).await?;
     Ok(hex::encode(Sha256::digest(

@@ -83,6 +83,22 @@ pub const VALUE_FLAGS: &[&str] = &[
     "ssh-keepalive-interval",
     "ssh-keepalive-max",
     "ssh-pool-size",
+    // SSH receive window per channel in KiB. 0 (default) = automatic: sized
+    // from the measured round trip and the best speed seen so far.
+    "ssh-window-kib",
+    // First-use host key remembered from an earlier session. Internal: added
+    // by the control service at connect time, never saved or shared.
+    "ssh-remembered-key",
+    // Hysteria2 link rates in Mbit/s; both must be set to take effect.
+    "quic-up-mbps",
+    "quic-down-mbps",
+    // Reconnect policy. Attempts: 0 (default) = keep trying. Interval in ms:
+    // 0 (default) = automatic, growing delays.
+    "reconnect-max-attempts",
+    "reconnect-interval-ms",
+    // Light check through the tunnel for cores that give no other proof of
+    // life: "on" (default) or "off".
+    "idle-check",
     // Legacy SSH algorithms (AES-CBC, HMAC-SHA1, group14-sha1): "on"
     // (default, compatibility) or "off" (modern algorithms only).
     "ssh-legacy-algorithms",
@@ -275,6 +291,11 @@ impl Config {
             ("ssh-keepalive-interval", 15, 0, 300),
             ("ssh-keepalive-max", 5, 1, 10),
             ("ssh-pool-size", 2, 1, 4),
+            ("ssh-window-kib", 0, 0, 32768),
+            ("reconnect-max-attempts", 0, 0, 1000),
+            ("reconnect-interval-ms", 0, 0, 600_000),
+            ("quic-up-mbps", 0, 0, 10000),
+            ("quic-down-mbps", 0, 0, 10000),
             ("ssh-inactivity-timeout", 90, 0, 3600),
             ("tun-mtu", 1500, 1280, 9000),
             ("startup-timeout", 30, 5, 180),
@@ -288,6 +309,20 @@ impl Config {
                 "invalid {key}: expected {minimum}..={maximum}"
             );
         }
+        let interval = c.number("reconnect-interval-ms", 0)?;
+        ensure!(
+            interval == 0 || interval >= 500,
+            "invalid reconnect-interval-ms: expected 0 (automatic) or 500..=600000"
+        );
+        let window = c.number("ssh-window-kib", 0)?;
+        ensure!(
+            window == 0 || window >= 256,
+            "invalid ssh-window-kib: expected 0 (automatic) or 256..=32768"
+        );
+        ensure!(
+            ["on", "off"].contains(&c.get("idle-check", "on")),
+            "invalid idle-check: expected on or off"
+        );
         let idle = c.number("ssh-inactivity-timeout", 90)?;
         let keepalive = c.number("ssh-keepalive-interval", 15)?;
         ensure!(
@@ -438,6 +473,13 @@ impl Config {
             if c.get("v2ray-config", "").is_empty() {
                 let p = c.protocol()?;
                 ensure!(
+                    !p.is_quic()
+                        || (["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto"))
+                            && !c.xray_options().any()
+                            && c.mode() == "xray"),
+                    "Hysteria2 and TUIC always verify the certificate and do not support pins or Xray options"
+                );
+                ensure!(
                     p.security == "tls"
                         || ["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto")),
                     "certificate pins require TLS"
@@ -587,6 +629,23 @@ impl Config {
     /// Strict exit-IP verification (default off; see BOOL_FLAGS note).
     pub fn require_exit_ip(&self) -> bool {
         self.boolean("require-exit-ip")
+    }
+    /// Reconnect attempts allowed after a failure; None = unlimited.
+    pub fn reconnect_max_attempts(&self) -> Option<u32> {
+        self.number("reconnect-max-attempts", 0)
+            .ok()
+            .filter(|n| *n > 0)
+    }
+    /// Fixed wait between reconnect attempts; None = automatic backoff.
+    pub fn reconnect_interval(&self) -> Option<std::time::Duration> {
+        self.number("reconnect-interval-ms", 0)
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(|ms| std::time::Duration::from_millis(ms.into()))
+    }
+    /// Light post-connect check through the tunnel (default on).
+    pub fn idle_check(&self) -> bool {
+        self.get("idle-check", "on") != "off"
     }
     /// Early SOCKS success reply (default off; see BOOL_FLAGS note).
     pub fn socks_early_reply(&self) -> bool {

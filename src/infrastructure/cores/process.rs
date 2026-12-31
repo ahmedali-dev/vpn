@@ -3,7 +3,7 @@
 //! Validates, launches, monitors and stops owned networking-core processes.
 
 use crate::recovery::PermanentFailure;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,6 +29,8 @@ fn core_arguments(
 pub struct CoreProcess {
     child: Option<Child>,
     _config: Option<NamedTempFile>,
+    /// Rule-set file with upstream addresses sing-box lets pass, see `tun`.
+    upstreams: Option<NamedTempFile>,
     started: std::time::Instant,
     pid: Option<u32>,
     pub version: String,
@@ -152,10 +154,27 @@ impl CoreProcess {
         Ok(Self {
             child: Some(child),
             _config: file,
+            upstreams: None,
             started: std::time::Instant::now(),
             pid,
             version,
         })
+    }
+    /// Keeps the rule-set file of the running TUN for [`Self::allow_upstreams`].
+    pub fn set_upstreams_file(&mut self, file: NamedTempFile) {
+        self.upstreams = Some(file);
+    }
+    /// Lets sing-box pass these upstream addresses from now on. It watches the
+    /// file, so the TUN and all other routes stay as they are.
+    pub async fn allow_upstreams(&mut self, addresses: &[String]) -> Result<()> {
+        let current = self
+            .upstreams
+            .as_mut()
+            .context("this TUN cannot take new upstream addresses")?;
+        super::tun::replace_upstreams_file(current, addresses)?;
+        // Measured with sing-box 1.14.11: in effect after about 0.1s.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        Ok(())
     }
     pub fn check_running(&mut self, name: &str) -> Result<()> {
         if let Some(status) = self
@@ -228,7 +247,7 @@ impl Drop for CoreProcess {
     fn drop(&mut self) {
         if let Some(child) = self.child.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                let config = self._config.take();
+                let config = (self._config.take(), self.upstreams.take());
                 runtime.spawn(async move {
                     stop_child(child).await;
                     drop(config);

@@ -42,6 +42,12 @@ pub(super) struct Link {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct Server {
+    pub(super) host: String,
+    pub(super) port: u16,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Id {
     pub(super) id: i64,
 }
@@ -166,6 +172,7 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
             "/api/quit",
             "/api/lease",
             "/api/diagnostics",
+            "/api/nudge",
         ]
         .contains(&path.as_str())
     {

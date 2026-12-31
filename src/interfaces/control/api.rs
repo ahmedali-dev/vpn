@@ -4,6 +4,7 @@
 
 use super::Control;
 use super::diagnostics::bundle;
+use super::helper::helper_request;
 use super::http::Args;
 use super::http::Attach;
 use super::http::BulkImport;
@@ -14,6 +15,7 @@ use super::http::Link;
 use super::http::LogFile;
 use super::http::Pref;
 use super::http::RecordResult;
+use super::http::Server;
 use super::http::Share;
 use super::http::read;
 use crate::config::Config;
@@ -89,6 +91,22 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
         }
         "/api/start" => c.start(read::<Args>(req).await?.args).await?,
         "/api/stop" => c.stop().await?,
+        "/api/nudge" => {
+            if let Some(url) = c.helper_url().await {
+                return helper_request(&url, "nudge", Some(json!({}))).await;
+            }
+            if let Some(session) = c.session.lock().await.as_ref() {
+                session.report.nudge();
+            }
+        }
+        "/api/profiles/test" => {
+            let args = read::<Args>(req).await?.args;
+            let _guard = c
+                .diagnosing
+                .try_lock()
+                .context("Another check is already running")?;
+            return Ok(crate::diagnostics::test_profile(&Config::parse(&args)?).await);
+        }
         "/api/quit" => {
             c.stop().await?;
             c.cancel.cancel();
@@ -519,6 +537,14 @@ pub(super) async fn api(c: Arc<Control>, path: &str, req: Request) -> Result<Val
             } else {
                 store.record_connection_failure(request.id)?;
             }
+        }
+        "/api/trust/forget" => {
+            let server = read::<Server>(req).await?;
+            let forgotten = crate::runtime::lock_poison_tolerant(&c.store)
+                .as_ref()
+                .context("profiles unavailable")?
+                .forget_host_key(&server.host, server.port)?;
+            return Ok(json!({"forgotten": forgotten}));
         }
         "/api/profiles/legacy" => {
             let store_guard = crate::runtime::lock_poison_tolerant(&c.store);

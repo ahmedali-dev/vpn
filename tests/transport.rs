@@ -153,6 +153,7 @@ async fn tofu_remembers_the_key_for_the_connection_session() {
         tofu: true,
         first: state.clone(),
         report: None,
+        remembered: false,
         host_key_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let key = PublicKeyOrCertificate::from(key.public_key().clone());
@@ -324,6 +325,90 @@ async fn identity_and_authentication_failures_are_terminal() {
 }
 
 #[tokio::test]
+async fn stalled_tls_handshake_is_a_connection_problem_not_a_trust_failure() {
+    // Accepts TCP and then stays silent, like a dead path behind a live SYN.
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(listener.accept().await.unwrap());
+        }
+    });
+    let config = Config::parse(&[
+        "-H".into(),
+        "127.0.0.1".into(),
+        "-P".into(),
+        port.to_string(),
+        "-S".into(),
+        "localhost".into(),
+        "-u".into(),
+        "alice".into(),
+        "-p".into(),
+        "secret".into(),
+        "-tls-handshake-timeout".into(),
+        "5".into(),
+    ])
+    .unwrap();
+    let error = transport::ssh_transport(&config, None).await.err().unwrap();
+    silent.abort();
+    let message = format!("{error:#}");
+    assert!(message.contains("TLS handshake exceeded 5s"), "{message}");
+    assert_eq!(tunnelnest::recovery::category(&error).code(), "E-TRANSPORT");
+    assert!(!tunnelnest::recovery::permanent(&error), "{message}");
+}
+
+#[tokio::test]
+async fn early_close_is_a_connection_problem_but_tls_rejection_is_not() {
+    // (bytes the fake server answers with, expected code): a clean close
+    // mid-handshake, then a fatal handshake_failure alert.
+    let cases: [(&[u8], &str); 2] = [
+        (&[], "E-TRANSPORT"),
+        (&[0x15, 3, 3, 0, 2, 2, 40], "E-TLS-TRUST"),
+    ];
+    for (reply, code) in cases {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 4096];
+            let _ = socket.read(&mut hello).await.unwrap();
+            socket.write_all(reply).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let config = Config::parse(&[
+            "-H".into(),
+            "127.0.0.1".into(),
+            "-P".into(),
+            port.to_string(),
+            "-S".into(),
+            "localhost".into(),
+            "-u".into(),
+            "alice".into(),
+            "-p".into(),
+            "secret".into(),
+        ])
+        .unwrap();
+        let error = transport::ssh_transport(&config, None).await.err().unwrap();
+        fake.await.unwrap();
+        assert_eq!(
+            tunnelnest::recovery::category(&error).code(),
+            code,
+            "{error:#}"
+        );
+        assert!(!tunnelnest::recovery::permanent(&error), "{error:#}");
+    }
+    // Nothing listening at all: discovery never got as far as TLS.
+    let closed = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let error = transport::certificate_pin("127.0.0.1", port, "localhost", false, "", "auto")
+        .await
+        .unwrap_err();
+    assert_eq!(tunnelnest::recovery::category(&error).code(), "E-TRANSPORT");
+}
+
+#[tokio::test]
 async fn tls_discovery_failure_retries_and_backoff_can_be_cancelled() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -374,6 +459,10 @@ async fn tls_discovery_failure_retries_and_backoff_can_be_cancelled() {
             .unwrap()
             .contains("TLS discovery failed after")
     );
+    // The server closed the connection; its certificate was never at fault.
+    let logs = snapshot["logs"].as_str().unwrap();
+    assert!(logs.contains("code=E-TRANSPORT"), "{logs}");
+    assert!(!logs.contains("E-TLS-TRUST"), "{logs}");
     assert!(!snapshot.to_string().contains("secret"));
     fake.abort();
 }

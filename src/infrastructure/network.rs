@@ -16,6 +16,21 @@ use tokio_util::sync::CancellationToken;
 pub struct NetworkState {
     pub generation: u64,
     pub online: Option<bool>,
+    /// The latest change was the server moving to other addresses, so the
+    /// resolved endpoint is stale and a full reconnect is required.
+    pub upstream_moved: bool,
+    /// Counts changes that touched only IPv6 while every server is reached
+    /// over IPv4. They do not bump `generation`: the connection is tested
+    /// first and kept when it still answers.
+    pub ipv6_changes: u64,
+}
+/// What the attempt has to react to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkEvent {
+    /// The network carrying the connection changed, or the device woke up.
+    Changed,
+    /// Only IPv6 addresses changed; the connection itself uses IPv4.
+    Ipv6Only,
 }
 #[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
@@ -407,7 +422,9 @@ pub const NETWORK_DEBOUNCE: Duration = Duration::from_secs(1);
 /// are always minor (lo is also excluded from the Linux identity
 /// at parse time). Everything else - online loss, IPv4 default
 /// device/gateway, physical v4/global-v6 address, unknown element
-/// shapes (macOS/Windows identities) - is major, conservatively.
+/// shapes (macOS/Windows identities) - is not minor. A global IPv6
+/// address with IPv4-only endpoints gets its own class, see
+/// [`is_ipv6_only_transition`].
 fn is_minor_element(element: &str, v6_default_minor: bool) -> bool {
     // Route elements: v4:<dev>:<gateway>, v6:<dev>:<nexthop-hex>.
     if let Some(rest) = element.strip_prefix("v6:") {
@@ -435,6 +452,32 @@ fn is_minor_element(element: &str, v6_default_minor: bool) -> bool {
 /// True when the transition touches only minor elements and the
 /// online state is unchanged.
 fn is_minor_transition(before: &Snapshot, after: &Snapshot, v6_default_minor: bool) -> bool {
+    transition_is(before, after, |e| is_minor_element(e, v6_default_minor))
+}
+
+/// True when only IPv6 elements changed although every endpoint is reached
+/// over IPv4. Live log 2026-12-31: a phone hotspot got a new IPv6 prefix, the
+/// IPv4 gateway and address stayed, and the tunnel was torn down. The change
+/// may still mean that the carrier reconnected, so it is not ignored either:
+/// the connection is asked whether it still works.
+fn is_ipv6_only_transition(before: &Snapshot, after: &Snapshot, ipv4_endpoints: bool) -> bool {
+    ipv4_endpoints
+        && transition_is(before, after, |e| {
+            is_minor_element(e, true) || is_ipv6_address_element(e)
+        })
+}
+
+/// Address element `<dev>:<ipv6>/<prefix>`.
+fn is_ipv6_address_element(element: &str) -> bool {
+    !element.starts_with("v4:")
+        && element
+            .split_once(':')
+            .and_then(|(_, address)| address.split_once('/'))
+            .is_some_and(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
+/// The online state is unchanged and every changed element matches.
+fn transition_is(before: &Snapshot, after: &Snapshot, matches: impl Fn(&str) -> bool) -> bool {
     if before.online != after.online {
         return false;
     }
@@ -449,12 +492,13 @@ fn is_minor_transition(before: &Snapshot, after: &Snapshot, v6_default_minor: bo
         .filter(|e| !e.is_empty())
         .collect();
     let diff: Vec<&&str> = before_set.symmetric_difference(&after_set).collect();
-    !diff.is_empty() && diff.iter().all(|e| is_minor_element(e, v6_default_minor))
+    !diff.is_empty() && diff.iter().all(|e| matches(e))
 }
 
 /// IPv6-default flaps are minor only when every transport target
 /// is an IPv4 literal (server, backups, upstream proxy). A
-/// hostname target may resolve over IPv6, so it keeps v6 major.
+/// hostname target may resolve over IPv6, so it keeps v6 major until
+/// its addresses are known, see [`Changes::note_upstream`].
 fn v6_default_is_minor(targets: &[(String, u16)]) -> bool {
     !targets.is_empty()
         && targets
@@ -467,10 +511,15 @@ struct Changes {
     current: Option<Snapshot>,
     candidate: Option<(Snapshot, std::time::Instant)>,
     last_dns: Option<Vec<IpAddr>>,
-    /// Set when all transport endpoints are IPv4 literals.
+    /// Set when all transport endpoints are IPv4 only.
     v6_default_minor: bool,
+    /// An endpoint had an IPv6 address at some point in this session, so the
+    /// connection may use it even if a later lookup returns only IPv4.
+    upstream_ipv6: bool,
     /// Most recent minor transition, for the ignored-change log.
     last_minor_transition: Option<(Snapshot, Snapshot)>,
+    /// Most recent IPv6-only transition: test the connection, keep it if alive.
+    last_ipv6_transition: Option<(Snapshot, Snapshot)>,
     /// Most recent confirmed transition, for diff logging: a bare
     /// "changed" line is undiagnosable (live log 2026-12-18 needed
     /// the actual device/gateway/address diff in one line).
@@ -504,6 +553,10 @@ impl Changes {
                         self.last_minor_transition = Some((previous, value));
                         return false;
                     }
+                    if is_ipv6_only_transition(&previous, &value, self.v6_default_minor) {
+                        self.last_ipv6_transition = Some((previous, value));
+                        return false;
+                    }
                     self.last_transition = Some((previous, value));
                 }
                 true
@@ -514,6 +567,11 @@ impl Changes {
                 false
             }
         }
+    }
+    /// Takes the addresses of all endpoints from a complete lookup.
+    fn note_upstream(&mut self, addresses: &[IpAddr]) {
+        self.upstream_ipv6 |= addresses.iter().any(IpAddr::is_ipv6);
+        self.v6_default_minor = !self.upstream_ipv6 && !addresses.is_empty();
     }
     fn candidate_pending(&self) -> bool {
         self.candidate.is_some()
@@ -578,12 +636,15 @@ pub fn watch_network(
                 inspection_warning = true;
                 r.event("WARN","NETWORK","Physical network inspection unavailable; continuing with transport/health recovery");
             }
+            let mut upstream_moved = false;
             let dns_due = last_dns_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
             if dns_due {
                 last_dns_check = Some(std::time::Instant::now());
                 let resolved = tokio::select! {_=cancel.cancelled()=>return,d=dns(&targets)=>d};
                 if let Ok(addresses) = resolved {
-                    changed |= changes.dns_changed(addresses);
+                    changes.note_upstream(&addresses);
+                    upstream_moved = changes.dns_changed(addresses);
+                    changed |= upstream_moved;
                 }
             }
             let online = changes.current.as_ref().map(|s| s.online);
@@ -593,6 +654,17 @@ pub fn watch_network(
                     "NETWORK",
                     format!(
                         "Minor network change ignored (IPv6 default route flap; IPv4 transport unchanged): [{}] -> [{}]",
+                        before.identity, after.identity
+                    ),
+                );
+            }
+            let ipv6_only = changes.last_ipv6_transition.take().filter(|_| !changed);
+            if let Some((before, after)) = &ipv6_only {
+                r.event(
+                    "INFO",
+                    "NETWORK",
+                    format!(
+                        "IPv6 address changed; the server is reached over IPv4, whose route and address are unchanged: [{}] -> [{}]",
                         before.identity, after.identity
                     ),
                 );
@@ -626,6 +698,10 @@ pub fn watch_network(
             tx.send_modify(|state| {
                 if changed {
                     state.generation = state.generation.wrapping_add(1);
+                    state.upstream_moved = upstream_moved;
+                }
+                if ipv6_only.is_some() {
+                    state.ipv6_changes = state.ipv6_changes.wrapping_add(1);
                 }
                 state.online = online;
             });
@@ -640,19 +716,46 @@ pub fn watch_network(
     Ok((Task(task), rx))
 }
 
-/// Cancel an attempt without dropping its cleanup future.
-pub fn interrupt_on_change(
+/// Cancel an attempt without dropping its cleanup future, unless `respond`
+/// reports that the attempt can go on (connection kept or moved).
+pub fn interrupt_on_change<F, Fut>(
     mut state: watch::Receiver<NetworkState>,
     token: CancellationToken,
-) -> Task {
-    let baseline = state.borrow_and_update().generation;
+    respond: F,
+) -> Task
+where
+    F: Fn(NetworkEvent) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send,
+{
+    let mut baseline = state.borrow_and_update().clone();
     Task(tokio::spawn(async move {
         loop {
-            tokio::select! {_=token.cancelled()=>return,s=state.changed()=>if s.is_err(){return;}}
-            if state.borrow().generation != baseline {
+            let latest = state.borrow_and_update().clone();
+            let event = if latest.generation != baseline.generation {
+                NetworkEvent::Changed
+            } else if latest.ipv6_changes != baseline.ipv6_changes {
+                NetworkEvent::Ipv6Only
+            } else {
+                tokio::select! {_=token.cancelled()=>return,s=state.changed()=>if s.is_err(){return;}}
+                continue;
+            };
+            let possible = event == NetworkEvent::Ipv6Only
+                || (latest.online != Some(false) && !latest.upstream_moved);
+            let mut newer = state.clone();
+            let keep = possible
+                && tokio::select! {
+                    _ = token.cancelled() => return,
+                    keep = respond(event) => keep,
+                    // The network moved again: start over with the latest state.
+                    true = async {
+                        newer.wait_for(|s| s.generation != latest.generation).await.is_ok()
+                    } => continue,
+                };
+            if !keep {
                 token.cancel();
                 return;
             }
+            baseline = latest;
         }
     }))
 }
@@ -1048,11 +1151,49 @@ mod tests {
     async fn interruption_signals_cleanup_instead_of_aborting_it() {
         let (tx, rx) = watch::channel(NetworkState::default());
         let token = CancellationToken::new();
-        let _task = interrupt_on_change(rx, token.clone());
+        let _task = interrupt_on_change(rx, token.clone(), |_| async { false });
         tx.send_modify(|s| s.online = Some(true));
         tokio::task::yield_now().await;
         assert!(!token.is_cancelled());
         tx.send_modify(|s| s.generation += 1);
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn an_ipv6_only_change_is_answered_without_a_new_generation() {
+        let (tx, rx) = watch::channel(NetworkState::default());
+        let token = CancellationToken::new();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let _task = interrupt_on_change(rx, token.clone(), move |event| {
+            seen_tx.send(event).unwrap();
+            // Keep the connection for IPv6 only, give it up otherwise.
+            async move { event == NetworkEvent::Ipv6Only }
+        });
+        tx.send_modify(|s| s.ipv6_changes += 1);
+        assert_eq!(seen.recv().await, Some(NetworkEvent::Ipv6Only));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!token.is_cancelled());
+        // A real change afterwards still interrupts.
+        tx.send_modify(|s| s.generation += 1);
+        assert_eq!(seen.recv().await, Some(NetworkEvent::Changed));
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn a_newer_network_change_restarts_a_pending_response() {
+        let (tx, rx) = watch::channel(NetworkState::default());
+        let token = CancellationToken::new();
+        let _task = interrupt_on_change(rx, token.clone(), |_| std::future::pending());
+        tx.send_modify(|s| s.generation += 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!token.is_cancelled());
+        // Going offline must not wait for the unfinished handover.
+        tx.send_modify(|s| {
+            s.generation += 1;
+            s.online = Some(false);
+        });
         tokio::time::timeout(Duration::from_secs(1), token.cancelled())
             .await
             .unwrap();
@@ -1310,6 +1451,65 @@ mod minor_change_tests {
             t0 + Duration::from_secs(10)
         ));
     }
+    /// Live log 2026-12-31: the IPv6 default route returned together with a
+    /// new global address, while IPv4 stayed as it was.
+    #[test]
+    fn a_new_ipv6_prefix_only_asks_for_a_connection_test() {
+        let t0 = std::time::Instant::now();
+        let renewed = format!("{WITH_V6}|wlp1s0:2001:db8:5:1:a45d:6877:8ba4:5e2e/64");
+        let mut c = Changes {
+            v6_default_minor: true,
+            ..Changes::default()
+        };
+        assert!(!c.observe_at(snap(WITHOUT_V6), t0));
+        assert!(!confirm(
+            &mut c,
+            snap(&renewed),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(c.last_transition.is_none());
+        assert!(c.last_minor_transition.is_none());
+        assert_eq!(c.last_ipv6_transition.take().unwrap().1.identity, renewed);
+        // The old address expiring later is the same kind of change.
+        assert!(!confirm(
+            &mut c,
+            snap(WITH_V6),
+            t0 + Duration::from_secs(20)
+        ));
+        assert!(c.last_ipv6_transition.is_some());
+        // With an IPv6 or hostname endpoint it stays a real change.
+        let mut c = Changes::default();
+        assert!(!c.observe_at(snap(WITHOUT_V6), t0));
+        assert!(confirm(
+            &mut c,
+            snap(&renewed),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(c.last_ipv6_transition.is_none());
+    }
+    /// Live log 2026-12-31: a server given by name with one IPv4 address.
+    #[test]
+    fn a_name_with_only_ipv4_addresses_counts_as_ipv4() {
+        let t0 = std::time::Instant::now();
+        let v4: IpAddr = "192.0.2.1".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let renewed = format!("{WITH_V6}|wlp1s0:2001:db8:5::5/64");
+        let restarts = |lookups: &[&[IpAddr]]| {
+            let mut c = Changes::default();
+            assert!(!c.observe_at(snap(WITH_V6), t0));
+            for addresses in lookups {
+                c.note_upstream(addresses);
+            }
+            confirm(&mut c, snap(&renewed), t0 + Duration::from_secs(10))
+        };
+        assert!(!restarts(&[&[v4]]));
+        // Unknown, or reachable over IPv6: a real change.
+        assert!(restarts(&[]));
+        assert!(restarts(&[&[]]));
+        assert!(restarts(&[&[v4, v6]]));
+        // The connection may still use the IPv6 address found first.
+        assert!(restarts(&[&[v4, v6], &[v4]]));
+    }
     #[test]
     fn major_changes_still_detected() {
         let mut c = Changes {
@@ -1324,12 +1524,12 @@ mod minor_change_tests {
         // IPv4 address change.
         let addr = gw.replace("10.151.166.184", "10.151.166.200");
         assert!(confirm(&mut c, snap(&addr), t0 + Duration::from_secs(20)));
-        // Global IPv6 address change.
-        let g6 = addr.replace(
-            "2001:16a4:9:b8b2:184b:b1e7:acc1:239a",
-            "2001:16a4:9:b8b2::5",
-        );
-        assert!(confirm(&mut c, snap(&g6), t0 + Duration::from_secs(30)));
+        // IPv4 and IPv6 address change together.
+        let both = addr
+            .replace("10.151.166.200", "10.151.166.201")
+            .replace("acc1:239a", "acc1:1");
+        assert!(confirm(&mut c, snap(&both), t0 + Duration::from_secs(30)));
+        assert!(c.last_ipv6_transition.is_none());
         // Online -> offline, even if only v6 elements differ.
         let offline = Snapshot {
             identity: String::new(),

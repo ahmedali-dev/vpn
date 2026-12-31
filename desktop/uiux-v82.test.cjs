@@ -107,7 +107,7 @@ test('badges are chips and show no latency test results', () => {
   ]; selectedProfileId = 1; renderProfiles();`);
   const cards = el('profileCards').children;
   const kinds = cards[0]._badgeLine.children.map((c) => c.dataset.kind);
-  assert.deepEqual(kinds, ['favorite', 'group']);
+  assert.deepEqual(kinds, ['group']);
   assert.equal(cards[1]._badgeLine, undefined);
   // Connect keeps a visible label (Stitch card action); danger is separate.
   const actions = cards[0].children.find((c) => c.className === 'profileCardActions');

@@ -35,7 +35,7 @@
   --tn-radius-control: 12px;
   --tn-density: 1;
   --gap: calc(16px * var(--tn-density));
-  --rail: 64px;
+  --rail: 76px;
   --rail-open: 216px;
   --bar: 32px;
   --shadow: 0 12px 32px #141c2b1f;
@@ -53,4 +53,10 @@ html[data-theme="dark"] {
   --amber: #f2b453;
   --danger: #ff8593;
   --shadow: 0 12px 32px #0008;
+}
+
+/* the system asked for more contrast */
+@media (prefers-contrast: more) {
+  :root { --line: #5b6678; --muted: #3a4457; }
+  html[data-theme="dark"] { --line: #8b98b0; --muted: #d5dceb; }
 }

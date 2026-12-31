@@ -3,6 +3,80 @@
 All notable changes to TunnelNest. Versions follow `docs/RELEASE.md`
 (stable `X.Y.Z`, beta `X.Y.Z-beta.N`).
 
+## 11.0.0 — Safer network changes, steadier tunnel, Hysteria2 and TUIC
+
+Fixed
+- A paused download no longer freezes every other connection on its SSH
+  session, health ping included (russh 0.66.1 -> 0.67.1, which credits the
+  receive window only when the application reads).
+- Xray: downloads that end by closing the connection no longer hang at 100%
+  for the half-close time (30s by default). `uplinkOnly` is now 1s.
+- DNS: a SERVFAIL is never cached and never replaces a good cached answer.
+- A dead server behind Xray is detected. A core that merely runs is shown as
+  "Checking"; green needs data received through the tunnel. With no evidence,
+  one small HTTPS request goes through the tunnel (`-idle-check off` disables
+  it). Measured with a killed server: reconnect started after 10-22s.
+- The proxy address shown for imported links matched the editor default (1082)
+  instead of the port in use (1080).
+- Quitting after disconnecting could panic by joining a session twice.
+- Full-device mode: a network change removed the TUN until the reconnect
+  finished, so traffic could leave outside the tunnel. The TUN now stays and
+  blocks traffic, also when the server is an IP address and retries fail.
+- Linux: a server given by name is looked up again with the TUN in place, and a
+  changed server address no longer needs the TUN to be removed.
+- A new IPv6 address no longer interrupts a tunnel whose server is reached over
+  IPv4, also when it is given by name: the connection is kept while it works.
+- A failed move to a new network keeps a connection that still works and tries
+  again, instead of reconnecting.
+
+Faster
+- SSH receive window sized per connection from the round trip and the best
+  speed seen (1-8 MiB, was a fixed 8 MiB): much less delay while downloading.
+  `-ssh-window-kib` overrides it.
+- New connections avoid a session that carries a large download.
+- DNS lookups reuse resolver connections, identical lookups are sent once, and
+  the second resolver starts at once when the first one fails.
+
+New
+- Hysteria2 and TUIC links (`hysteria2://`, `hy2://`, `tuic://`) through the
+  bundled sing-box, UDP included. Certificates are always verified; port
+  hopping and certificate pins are rejected with a named error.
+- Live byte counters for Xray (gRPC StatsService) and sing-box.
+- Network changes in SSH mode: a new session is opened and swapped in while
+  the proxy port, TUN and routes stay up; full reconnect remains the fallback.
+- First-use SSH keys are remembered between sessions; a different key is
+  refused until the user confirms that the server was replaced.
+- Test connection in the editor: a real sign-in for SSH, a reachability check
+  for other protocols (UDP version negotiation for Hysteria2/TUIC).
+
+Design
+- Settings: maximum reconnect attempts and a fixed reconnect interval (ms).
+- Animated sidebar icon.
+- Status panel: one state, a plain sentence and at most one next step; live
+  speed with graph, delay, exit address and last verified time; connection
+  steps that show where a failure happened; countdown and Retry now.
+- Profile rows are shorter, with a menu for rare actions and one-click Switch.
+- Editor split into Basic, Security and Advanced, with presets for everyday
+  use, gaming and calls, large downloads and unstable networks.
+- Small windows (900px and below) hide the sidebar; a menu button in the
+  header slides it in.
+- Tray: state-coloured icon, Connect/Disconnect and recent profiles.
+- Notifications default to lost, restored and action needed.
+- Text of at least 12px, 44px touch targets in narrow windows, high-contrast
+  and forced-colour support, right-to-left layout.
+
+Tests
+- Fault tests: stalled reader, silent black hole, network change.
+- The rendered UI gate covers every state in light/dark, wide/narrow and both
+  reading directions.
+
+Packages
+- Linux x64 only (Ubuntu 24.04, Fedora 44 and 45); no ARM64 package in this
+  release.
+
+Not verified on devices: Windows, macOS, live full-device routing and long
+soak runs still need `docs/PLATFORM-ACCEPTANCE.md`.
+
 ## 10.0.0 — Faster connect, simpler add, new design
 
 - Design rebuilt: eight layered stylesheets replaced by five small ones (tokens, base, shell, dashboard, dialogs) with a new look. The status panel changes colour with the connection state and shows a device-to-server route line.

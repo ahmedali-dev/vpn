@@ -19,6 +19,8 @@ use serde_json::json;
 /// Tag of the main proxy outbound; its stats counters are
 /// `outbound>>>proxy>>>traffic>>>uplink|downlink`.
 pub const XRAY_PROXY_TAG: &str = "proxy";
+/// Seconds Xray may keep a connection after the server closed it.
+const XRAY_UPLINK_ONLY: u64 = 1;
 /// Tag of the local StatsService API inbound/outbound pair.
 pub const XRAY_API_TAG: &str = "api";
 
@@ -128,8 +130,11 @@ pub fn xray_config_with_stats(
     // handshake 60s, connIdle 300s, uplink/downlinkOnly 1s); bufferSize is
     // capped well below the 10240 KiB default to bound per-connection memory.
     // connIdle follows conn-idle-timeout (0/disabled maps to 24h, the
-    // closest Xray equivalent); uplinkOnly/downlinkOnly follow the
-    // half-close grace, matching SSH forwarding semantics.
+    // closest Xray equivalent). downlinkOnly (the client finished sending
+    // and waits for the reply) follows the half-close grace. uplinkOnly must
+    // stay short: Xray tells the client that the server has finished only
+    // when it expires, so a download that ends by closing the connection
+    // would appear stuck at 100% for that long.
     let conn_idle = c.conn_idle_timeout().map(|d| d.as_secs()).unwrap_or(86400);
     let half_close = c.conn_half_close_timeout().as_secs();
     // Phase 3 generated-config options (validated in config).
@@ -176,7 +181,7 @@ pub fn xray_config_with_stats(
         .iter()
         .map(|server| json!({"address": server, "timeoutMs": 4000}))
         .collect();
-    let mut config = json!({"log":{"loglevel":c.xray_log_level()},"dns":{"servers":dns_servers,"disableCache":false},"policy":{"levels":{"0":{"handshake":90,"connIdle":conn_idle,"uplinkOnly":half_close,"downlinkOnly":half_close,"bufferSize":2048}}},"inbounds":[{"listen":"127.0.0.1","port":c.socks_port(),"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":[{"protocol":p.protocol,"tag":XRAY_PROXY_TAG,"settings":settings,"streamSettings":stream},{"protocol":"freedom","tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","outboundTag":"direct","domain":["geosite:private"]}]}});
+    let mut config = json!({"log":{"loglevel":c.xray_log_level()},"dns":{"servers":dns_servers,"disableCache":false},"policy":{"levels":{"0":{"handshake":90,"connIdle":conn_idle,"uplinkOnly":half_close.min(XRAY_UPLINK_ONLY),"downlinkOnly":half_close,"bufferSize":2048}}},"inbounds":[{"listen":"127.0.0.1","port":c.socks_port(),"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":[{"protocol":p.protocol,"tag":XRAY_PROXY_TAG,"settings":settings,"streamSettings":stream},{"protocol":"freedom","tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","outboundTag":"direct","domain":["geosite:private"]}]}});
     if options.mux {
         // Xray v26.12.22 ignores outbound-level `mux`; multiplexing
         // is read from `settings.multiplex` with maxInnerConns
@@ -278,41 +283,14 @@ pub fn xray_config_with_stats(
 /// restarts; [`StatsDeltaTracker`] turns them into monotonic deltas.
 pub type CoreTrafficTotals = (u64, u64);
 
-/// Source of core traffic totals. The real implementation is a gRPC
-/// `StatsService.QueryStats` client against the loopback API inbound
-/// (counter names `outbound>>>proxy>>>traffic>>>uplink|downlink`).
-///
-/// No gRPC client crates (tonic/prost) are in Cargo.lock or the
-/// offline cargo cache, so the live client is **pending**: the
-/// production source below honestly reports unavailability, the
-/// poller logs that once, `bytes_available` stays false and the
-/// health gate keeps its previous Xray behaviour. Counters are
-/// never fabricated. Tests drive the same poller logic with a fake
-/// source. Wiring the gRPC client (Phase 2, needs network to fetch
-/// crates or a hand-rolled HTTP/2 client verified against a real
-/// core) only replaces [`UnavailableStatsSource`].
+/// Source of cumulative core traffic totals (see `stats.rs`). Tests drive
+/// the same poller logic with a fake source.
 pub trait CoreStatsSource: Send {
     fn poll(
         &mut self,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = anyhow::Result<CoreTrafficTotals>> + Send + '_>,
     >;
-}
-
-/// Production source until the gRPC client lands: always unavailable.
-pub struct UnavailableStatsSource;
-impl CoreStatsSource for UnavailableStatsSource {
-    fn poll(
-        &mut self,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = anyhow::Result<CoreTrafficTotals>> + Send + '_>,
-    > {
-        Box::pin(async {
-            anyhow::bail!(
-                "Xray StatsService gRPC client not available in this build; byte counters unavailable"
-            )
-        })
-    }
 }
 
 /// Converts cumulative core counters into deltas, tolerating counter
@@ -322,6 +300,11 @@ pub struct StatsDeltaTracker {
     last: Option<CoreTrafficTotals>,
 }
 impl StatsDeltaTracker {
+    /// For a core this process just started: its counters begin at zero, so
+    /// traffic before the first poll is counted too.
+    pub fn fresh() -> Self {
+        Self { last: Some((0, 0)) }
+    }
     pub fn delta(&mut self, totals: CoreTrafficTotals) -> CoreTrafficTotals {
         let delta = match self.last {
             None => (0, 0),
@@ -411,7 +394,7 @@ mod tests {
         ]);
         let v = xray_config(&c, &c.protocol().unwrap(), None);
         assert_eq!(v["policy"]["levels"]["0"]["connIdle"], 900);
-        assert_eq!(v["policy"]["levels"]["0"]["uplinkOnly"], 45);
+        assert_eq!(v["policy"]["levels"]["0"]["uplinkOnly"], 1);
         assert_eq!(v["policy"]["levels"]["0"]["downlinkOnly"], 45);
         let c = config(&["-conn-idle-timeout", "0"]);
         let v = xray_config(&c, &c.protocol().unwrap(), None);
@@ -427,11 +410,6 @@ mod tests {
         // Core restarted: counters reset, count from zero.
         assert_eq!(tracker.delta((10, 20)), (10, 20));
         assert_eq!(tracker.delta((10, 20)), (0, 0));
-    }
-    #[tokio::test]
-    async fn unavailable_stats_source_is_honest() {
-        let mut source = UnavailableStatsSource;
-        assert!(source.poll().await.is_err());
     }
     #[test]
     fn xray_options_are_off_by_default_and_generated_when_set() {

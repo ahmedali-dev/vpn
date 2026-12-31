@@ -542,6 +542,48 @@ impl Store {
         Ok(())
     }
 
+    // --- SSH host keys accepted at first use ---
+    //
+    // The endpoint is hashed, like the endpoint latency records, so the
+    // settings table never lists server names.
+
+    fn host_key_setting(host: &str, port: u16) -> String {
+        use sha2::{Digest, Sha256};
+        let host = host.trim().to_ascii_lowercase();
+        format!(
+            "ssh_first_key.{}",
+            hex::encode(Sha256::digest(format!("{host}:{port}").as_bytes()))
+        )
+    }
+    pub fn remembered_host_key(&self, host: &str, port: u16) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT value FROM app_settings WHERE key=?",
+                [Self::host_key_setting(host, port)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+    /// Remembers the first key only; an existing one is never replaced here.
+    pub fn remember_host_key(&self, host: &str, port: u16, fingerprint: &str) -> Result<()> {
+        ensure!(
+            fingerprint.starts_with("SHA256:") && fingerprint.len() <= 64,
+            "invalid host key fingerprint"
+        );
+        self.db.execute(
+            "INSERT OR IGNORE INTO app_settings(key,value) VALUES(?,?)",
+            params![Self::host_key_setting(host, port), fingerprint],
+        )?;
+        Ok(())
+    }
+    pub fn forget_host_key(&self, host: &str, port: u16) -> Result<bool> {
+        Ok(self.db.execute(
+            "DELETE FROM app_settings WHERE key=?",
+            [Self::host_key_setting(host, port)],
+        )? > 0)
+    }
+
     // --- UI preferences (Phase 8 backend) ---
     //
     // Stored in app_settings under `pref.<key>` as JSON. Only allowlisted
@@ -561,6 +603,9 @@ impl Store {
             // on authentication/identity permanent failures.
             "failoverEnabled": false,
             "autostartEnabled": false,
+            // 0 = unlimited attempts / automatic delays.
+            "reconnectMaxAttempts": 0,
+            "reconnectIntervalMs": 0,
         });
         let mut stmt = self
             .db
@@ -598,6 +643,22 @@ fn validate_pref(key: &str, value: &Value) -> Result<()> {
         "closePolicy" => &["disconnect", "minimize", "ask"],
         "shortcutsEnabled" | "failoverEnabled" | "autostartEnabled" => {
             ensure!(value.is_boolean(), "{key} must be a boolean");
+            return Ok(());
+        }
+        "reconnectMaxAttempts" => {
+            ensure!(
+                value.as_u64().is_some_and(|n| n <= 1000),
+                "{key} must be 0 (unlimited) to 1000"
+            );
+            return Ok(());
+        }
+        "reconnectIntervalMs" => {
+            ensure!(
+                value
+                    .as_u64()
+                    .is_some_and(|n| n == 0 || (500..=600_000).contains(&n)),
+                "{key} must be 0 (automatic) or 500 to 600000"
+            );
             return Ok(());
         }
         _ => anyhow::bail!("unknown preference key"),

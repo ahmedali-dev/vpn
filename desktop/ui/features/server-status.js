@@ -12,6 +12,8 @@ function serverStatusText(result) {
   if (!result) return "Not checked";
   if (result.state === "checking") return "Checking…";
   if (result.state === "online") return "Online · " + Math.round(result.ms) + " ms";
+  if (result.state === "stored") return "Usually " + Math.round(result.ms) + " ms";
+  if (result.state === "unknown") return "Not checked";
   return "Unreachable";
 }
 
@@ -22,9 +24,12 @@ function formatUptime(milliseconds) {
     .join(":");
 }
 
-function serverStatusChip(id) {
-  const result = serverResults.get(id);
-  if (!result) return null;
+/* The last measurement survives a restart: the backend stores it. */
+function serverStatusChip(profile) {
+  const stored = Number.isFinite(profile.lastLatencyMs) && profile.lastLatencyMs !== null
+    ? { state: "stored", ms: profile.lastLatencyMs, detail: "Last measured " + (profile.lastCheckedAt || "earlier") }
+    : { state: "unknown", detail: "Press Check servers to test it" };
+  const result = serverResults.get(profile.id) || stored;
   const chip = document.createElement("span");
   chip.className = "serverChip";
   chip.dataset.state = result.state;

@@ -35,35 +35,140 @@ impl Drop for TestServer {
         self.task.abort();
     }
 }
-fn certificate() -> (PKey<Private>, X509) {
+/// A private CA and a server certificate for `localhost` signed by it:
+/// (server key, server certificate, CA certificate).
+fn certificate() -> (PKey<Private>, X509, X509) {
+    let ca_key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let ca = issue("TunnelNest test CA", 1, &ca_key, None);
     let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let cert = issue("localhost", 2, &key, Some((&ca, &ca_key)));
+    (key, cert, ca)
+}
+fn issue(
+    common_name: &str,
+    serial: u32,
+    key: &PKey<Private>,
+    issuer: Option<(&X509, &PKey<Private>)>,
+) -> X509 {
     let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_text("CN", "localhost").unwrap();
+    name.append_entry_by_text("CN", common_name).unwrap();
     let name = name.build();
     let mut cert = X509::builder().unwrap();
     cert.set_version(2).unwrap();
     cert.set_subject_name(&name).unwrap();
-    cert.set_issuer_name(&name).unwrap();
-    cert.set_pubkey(&key).unwrap();
+    cert.set_issuer_name(issuer.map_or(&*name, |(ca, _)| ca.subject_name()))
+        .unwrap();
+    cert.set_pubkey(key).unwrap();
     cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
         .unwrap();
     cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
         .unwrap();
-    let serial = openssl::bn::BigNum::from_u32(1)
+    let serial = openssl::bn::BigNum::from_u32(serial)
         .unwrap()
         .to_asn1_integer()
         .unwrap();
     cert.set_serial_number(&serial).unwrap();
-    cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+    if issuer.is_some() {
+        let names = SubjectAlternativeName::new()
+            .dns("localhost")
+            .build(&cert.x509v3_context(None, None))
+            .unwrap();
+        cert.append_extension(names).unwrap();
+    } else {
+        cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+            .unwrap();
+    }
+    cert.sign(issuer.map_or(key, |(_, key)| key), MessageDigest::sha256())
         .unwrap();
-    let ext = SubjectAlternativeName::new()
-        .dns("localhost")
-        .build(&cert.x509v3_context(None, None))
-        .unwrap();
-    cert.append_extension(ext).unwrap();
-    cert.sign(&key, MessageDigest::sha256()).unwrap();
-    (key, cert.build())
+    cert.build()
 }
+/// Channels to this host receive an endless stream; any other host echoes.
+pub const DOWNLOAD_HOST: &str = "download.test";
+
+/// A network path between client and server whose faults tests control.
+#[allow(dead_code)]
+pub struct FaultyLink {
+    pub port: u16,
+    state: Arc<LinkState>,
+    task: JoinHandle<()>,
+}
+#[derive(Default)]
+struct LinkState {
+    delay_ms: std::sync::atomic::AtomicU64,
+    /// Connections accepted before this generation are black holes.
+    dead_below: std::sync::atomic::AtomicU64,
+    accepted: std::sync::atomic::AtomicU64,
+    refuse: std::sync::atomic::AtomicBool,
+}
+impl Drop for FaultyLink {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+#[allow(dead_code)]
+impl FaultyLink {
+    pub async fn to(server: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(LinkState::default());
+        let shared = state.clone();
+        let task = tokio::spawn(async move {
+            let mut jobs = JoinSet::new();
+            loop {
+                let (client, _) = listener.accept().await.unwrap();
+                if shared.refuse.load(Relaxed) {
+                    continue;
+                }
+                let id = shared.accepted.fetch_add(1, Relaxed);
+                let server = tokio::net::TcpStream::connect(("127.0.0.1", server))
+                    .await
+                    .unwrap();
+                let (cr, cw) = client.into_split();
+                let (sr, sw) = server.into_split();
+                jobs.spawn(carry(cr, sw, id, shared.clone()));
+                jobs.spawn(carry(sr, cw, id, shared.clone()));
+            }
+        });
+        Self { port, state, task }
+    }
+    pub fn delay(&self, delay: Duration) {
+        self.state.delay_ms.store(delay.as_millis() as u64, Relaxed);
+    }
+    /// Existing connections silently stop carrying data, as after switching
+    /// networks: no reset, no error. New connections work.
+    pub fn blackhole_existing(&self) {
+        let accepted = self.state.accepted.load(Relaxed);
+        self.state.dead_below.store(accepted, Relaxed);
+    }
+    pub fn refuse_new(&self) {
+        self.state.refuse.store(true, Relaxed);
+    }
+    pub fn accept_new(&self) {
+        self.state.refuse.store(false, Relaxed);
+    }
+}
+use std::sync::atomic::Ordering::Relaxed;
+async fn carry(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    id: u64,
+    state: Arc<LinkState>,
+) {
+    let mut buffer = vec![0u8; 32 * 1024];
+    while let Ok(size) = from.read(&mut buffer).await {
+        if size == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(state.delay_ms.load(Relaxed))).await;
+        while id < state.dead_below.load(Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if to.write_all(&buffer[..size]).await.is_err() {
+            break;
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Echo;
 impl server::Handler for Echo {
@@ -82,7 +187,7 @@ impl server::Handler for Echo {
     async fn channel_open_direct_tcpip(
         &mut self,
         channel: Channel<server::Msg>,
-        _: &str,
+        host: &str,
         _: u32,
         _: &str,
         _: u32,
@@ -90,6 +195,15 @@ impl server::Handler for Echo {
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
+        if host == DOWNLOAD_HOST {
+            // An endless download: the server writes as fast as it may.
+            tokio::spawn(async move {
+                let mut stream = channel.into_stream();
+                let chunk = vec![9u8; 64 * 1024];
+                while stream.write_all(&chunk).await.is_ok() {}
+            });
+            return Ok(());
+        }
         tokio::spawn(async move {
             // Concurrent echo with a real buffer: the previous
             // alternating 4 KiB read/write loop could stall bulk
@@ -128,19 +242,18 @@ impl server::Handler for Echo {
 }
 pub async fn server() -> TestServer {
     use std::io::Write;
-    let (key, cert) = certificate();
+    let (key, cert, authority) = certificate();
     let mut ca = tempfile::NamedTempFile::new().unwrap();
-    ca.write_all(&cert.to_pem().unwrap()).unwrap();
+    ca.write_all(&authority.to_pem().unwrap()).unwrap();
     ca.flush().unwrap();
     let pin = hex::encode(Sha256::digest(cert.to_der().unwrap()));
     let ssh = PrivateKey::random(&mut rand_10::rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = ssh.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let config = Arc::new(server::Config {
-        keys: vec![ssh],
-        auth_rejection_time: Duration::ZERO,
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        ..Default::default()
-    });
+    let mut config = server::Config::default();
+    config.keys = vec![ssh];
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    let config = Arc::new(config);
     let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
     acceptor.set_private_key(&key).unwrap();
     acceptor.set_certificate(&cert).unwrap();

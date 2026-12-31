@@ -15,11 +15,19 @@ pub enum Failure {
     Timeout,
     UdpClosed,
     ClientClosed,
+    /// The core could not open a connection to the server at all.
+    Unreachable,
 }
 impl Failure {
     pub fn classify(line: &str) -> Option<Self> {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("connection reset by peer") {
+        if lower.contains("failed to find an available destination")
+            || (lower.contains("open connection to") && lower.contains("using outbound/"))
+        {
+            // Checked first: these lines also quote the reason, for example
+            // "connection reset by peer" or "timed out".
+            Some(Self::Unreachable)
+        } else if lower.contains("connection reset by peer") {
             Some(Self::Reset)
         } else if lower.contains("websocket: close 1006") {
             Some(Self::WebSocket)
@@ -55,12 +63,15 @@ impl Failure {
         .any(|phrase| lower.contains(phrase))
     }
     pub fn upstream(self) -> bool {
-        matches!(self, Self::WebSocket | Self::Reset | Self::Timeout)
+        matches!(
+            self,
+            Self::WebSocket | Self::Reset | Self::Timeout | Self::Unreachable
+        )
     }
 }
 #[derive(Default)]
 pub struct TrafficErrors {
-    counts: [u64; 5],
+    counts: [u64; 6],
     recent: VecDeque<Instant>,
     last_probe: Option<Instant>,
     last_reason: String,
@@ -73,6 +84,7 @@ impl TrafficErrors {
             Failure::Timeout => 2,
             Failure::UdpClosed => 3,
             Failure::ClientClosed => 4,
+            Failure::Unreachable => 5,
         };
         self.counts[i] = self.counts[i].saturating_add(1);
         self.last_reason = reason.chars().take(512).collect();
@@ -100,7 +112,7 @@ impl TrafficErrors {
         due
     }
     pub fn snapshot(&self, now: Instant) -> Value {
-        json!({"websocketClosures":self.counts[0],"connectionResets":self.counts[1],"timeouts":self.counts[2],"udpClosedPipes":self.counts[3],"clientClosedPipes":self.counts[4],"recentUpstreamFailures":self.recent.iter().filter(|at|now.saturating_duration_since(**at)<=Duration::from_secs(15)).count(),"lastReason":self.last_reason})
+        json!({"websocketClosures":self.counts[0],"connectionResets":self.counts[1],"timeouts":self.counts[2],"udpClosedPipes":self.counts[3],"clientClosedPipes":self.counts[4],"serverUnreachable":self.counts[5],"recentUpstreamFailures":self.recent.iter().filter(|at|now.saturating_duration_since(**at)<=Duration::from_secs(15)).count(),"lastReason":self.last_reason})
     }
 }
 #[cfg(test)]
@@ -126,6 +138,16 @@ mod tests {
             assert!(!s.record(Failure::Reset, now + Duration::from_secs(31), "test".into()));
         }
         assert!(s.record(Failure::Reset, now + Duration::from_secs(31), "test".into()));
+    }
+    #[test]
+    fn core_dial_failures_are_upstream_failures() {
+        for line in [
+            "app/proxyman/outbound: failed to process outbound traffic > proxy/vless/outbound: failed to find an available destination > common/retry: [dial tcp 192.0.2.1:443: connect: connection refused]",
+            "ERROR connection: open connection to example.com:443 using outbound/hysteria2[proxy]: sendmsg: connection refused",
+        ] {
+            assert_eq!(Failure::classify(line), Some(Failure::Unreachable));
+        }
+        assert!(Failure::Unreachable.upstream());
     }
     #[test]
     fn secondary_errors_are_not_counted_as_new_upstream_failures() {

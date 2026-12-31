@@ -12,6 +12,8 @@
   "features/trust.js",
   "features/dashboard.js",
   "features/server-status.js",
+  "features/tunnel-panel.js",
+  "features/editor-sections.js",
   "features/support-bundle.js",
   "features/navigation.js",
   "features/updates.js",

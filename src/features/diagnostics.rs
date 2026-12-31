@@ -81,6 +81,10 @@ fn target(c: &Config) -> Result<Target> {
         }
     } else {
         let p = c.protocol()?;
+        ensure!(
+            !p.is_quic(),
+            "Hysteria2 and TUIC profiles use UDP; use Check servers, or connect to diagnose"
+        );
         Target {
             host: p.address,
             port: p.port as u16,
@@ -315,7 +319,78 @@ pub async fn latency(c: &Config) -> Result<Latency> {
         .map_err(|_| anyhow::anyhow!("latency probe timed out after 5 seconds"))?
 }
 
+/// A QUIC long-header packet with a reserved version. Every QUIC server must
+/// answer it with a Version Negotiation packet (RFC 9000, section 6), which
+/// proves the port is alive without sending credentials.
+fn quic_probe_packet(connection_id: [u8; 8]) -> Vec<u8> {
+    let mut packet = vec![0xc0, 0x1a, 0x2a, 0x3a, 0x4a, 8];
+    packet.extend_from_slice(&connection_id);
+    packet.push(0);
+    // Servers ignore first packets smaller than 1200 bytes.
+    packet.resize(1200, 0);
+    packet
+}
+/// True for a Version Negotiation reply to our connection id.
+fn is_quic_reply(reply: &[u8], connection_id: [u8; 8]) -> bool {
+    reply.len() >= 15
+        && reply[0] & 0x80 != 0
+        && reply[1..5] == [0; 4]
+        && reply[5] == 0
+        && reply[6] == 8
+        && reply[7..15] == connection_id
+}
+async fn quic_latency(address: std::net::SocketAddr) -> Result<i64> {
+    let local = if address.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = tokio::net::UdpSocket::bind(local).await?;
+    socket.connect(address).await?;
+    let mut buffer = [0u8; 1500];
+    // UDP may lose a packet, so ask up to three times.
+    for _ in 0..3 {
+        let id: [u8; 8] = rand::random();
+        let start = Instant::now();
+        socket.send(&quic_probe_packet(id)).await?;
+        let reply = tokio::time::timeout(Duration::from_millis(1200), async {
+            loop {
+                let size = socket.recv(&mut buffer).await?;
+                if is_quic_reply(&buffer[..size], id) {
+                    return std::io::Result::Ok(());
+                }
+            }
+        })
+        .await;
+        match reply {
+            Ok(Ok(())) => return Ok(start.elapsed().as_millis() as i64),
+            Ok(Err(error)) => return Err(error).context("server port refused the connection"),
+            Err(_) => {}
+        }
+    }
+    anyhow::bail!("server did not answer over UDP; it may be down, or this network blocks UDP")
+}
+
 async fn latency_inner(c: &Config) -> Result<Latency> {
+    if c.mode() != "ssh" && c.get("v2ray-config", "").is_empty() {
+        let p = c.protocol()?;
+        if p.is_quic() {
+            ensure!(
+                p.obfs_password.is_empty(),
+                "Obfuscated Hysteria2 servers do not answer checks; connect to test this one"
+            );
+            let address = lookup_host((p.address.as_str(), p.port as u16))
+                .await
+                .context("server name could not be resolved")?
+                .next()
+                .context("server name returned no addresses")?;
+            return Ok(Latency {
+                latency_ms: quic_latency(address).await?,
+                method: "quic",
+                note: None,
+            });
+        }
+    }
     let t = target(c)?;
     let addresses: Vec<_> = lookup_host((t.host.as_str(), t.port))
         .await
@@ -381,6 +456,68 @@ async fn latency_inner(c: &Config) -> Result<Latency> {
                     .into(),
             ),
         }),
+    }
+}
+
+/// Tests profile options before they are saved. SSH profiles complete a real
+/// sign-in with the profile's own trust rules and disconnect at once; other
+/// protocols are checked for reachability only, and the message says so.
+/// Nothing is routed and the local proxy port is not used.
+pub async fn test_profile(c: &Config) -> Value {
+    if c.mode() == "ssh" {
+        let started = Instant::now();
+        let report = crate::runtime::Reporter::default();
+        let first = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let host = c.get("H", "").to_owned();
+        let port = c.number("P", 0).unwrap_or(0) as u16;
+        let sni = match c.get("S", "") {
+            "" => host.clone(),
+            sni => sni.to_owned(),
+        };
+        let signed_in = tokio::time::timeout(Duration::from_secs(30), async {
+            let pin = transport::resolve_pin_candidates(
+                &host,
+                port,
+                "",
+                &sni,
+                c.get("ssh-cert-sha256", "auto"),
+                c.get("tls-ca", ""),
+                c.get("tls-version", "auto"),
+            )
+            .await?;
+            transport::connect_ssh_logged(c, pin.as_deref(), first, report.clone()).await
+        })
+        .await;
+        let connection = report.snapshot()["connection"].clone();
+        let failure = |error: String, code: &str| {
+            json!({"ok": false, "error": report.clean(&error), "errorCode": code,
+                   "untrustedFingerprint": connection["sshUntrustedFingerprint"]})
+        };
+        return match signed_in {
+            Ok(Ok(session)) => {
+                let _ = session
+                    .disconnect(russh::Disconnect::ByApplication, "test finished", "")
+                    .await;
+                json!({"ok": true, "level": "signed_in", "ms": started.elapsed().as_millis() as u64,
+                       "fingerprint": connection["sshFingerprint"], "trust": connection["sshTrust"]})
+            }
+            Ok(Err(error)) => failure(
+                format!("{error:#}"),
+                crate::recovery::category(&error).code(),
+            ),
+            Err(_) => failure(
+                "The server did not finish signing in within 30 seconds".into(),
+                "E-TRANSPORT",
+            ),
+        };
+    }
+    match latency(c).await {
+        Ok(probe) => {
+            json!({"ok": true, "level": "reachable", "ms": probe.latency_ms, "note": probe.note})
+        }
+        Err(error) => {
+            json!({"ok": false, "error": format!("{error:#}"), "errorCode": "E-TRANSPORT"})
+        }
     }
 }
 
@@ -769,6 +906,17 @@ mod tests {
         assert!(!report.to_string().contains("private-password"));
     }
 
+    #[test]
+    fn quic_probe_recognises_only_its_own_reply() {
+        let id = [7u8; 8];
+        assert_eq!(quic_probe_packet(id).len(), 1200);
+        let mut reply = vec![0x80, 0, 0, 0, 0, 0, 8];
+        reply.extend_from_slice(&id);
+        reply.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(is_quic_reply(&reply, id));
+        assert!(!is_quic_reply(&reply, [8; 8]));
+        assert!(!is_quic_reply(&reply[..10], id));
+    }
     #[test]
     fn benchmark_stats_percentiles_jitter_and_loss() {
         let stats = benchmark_stats(&[10.0, 20.0, 30.0, 40.0], 10);

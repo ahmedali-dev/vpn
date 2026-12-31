@@ -20,7 +20,7 @@ kbd {
   padding: 1px 6px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  font: 0.8em var(--mono);
+  font: 0.86em var(--mono);
   color: var(--muted);
 }
 .uiIcon { width: 18px; height: 18px; flex: none; }
@@ -162,4 +162,10 @@ html[data-theme="dark"] .notice.success { color: var(--mint); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms; animation-iteration-count: 1; transition-duration: 1ms; }
+}
+
+/* forced colours remove backgrounds: keep selection and state visible */
+@media (forced-colors: active) {
+  button, .stateTag, .profileCard, .stepMark { border: 1px solid ButtonBorder; }
+  :is(.selected, .picked, [aria-selected="true"], [aria-current="page"]) { outline: 2px solid Highlight; }
 }

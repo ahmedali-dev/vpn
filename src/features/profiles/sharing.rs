@@ -130,6 +130,13 @@ pub const FLAGS: &[&str] = &[
     "-mtu-auto-apply=false",
     // Append only (v5.3.4): bounded stage timeout, no secret.
     "-tls-handshake-timeout",
+    // Append only (v10.1): plain bounded numbers and an enum, never secrets.
+    "-ssh-window-kib",
+    "-quic-up-mbps",
+    "-quic-down-mbps",
+    "-idle-check",
+    "-reconnect-max-attempts",
+    "-reconnect-interval-ms",
 ];
 const MAX: usize = 65536;
 fn boolean(f: &str) -> bool {

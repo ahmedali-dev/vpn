@@ -4,9 +4,10 @@
 //! The result is cached by the orchestrator across reconnects: re-resolving
 //! on every attempt is slow, and while the TUN is held fail-closed the
 //! system resolver is hijacked into the (down) tunnel, so reconnects must
-//! dial the cached address. The cache is invalidated on network change
-//! (after one fail-closed attempt with the cached endpoint) and when slow
-//! retry begins without a held TUN.
+//! dial the cached address. After a network change server names are looked up
+//! again: past the held TUN on Linux (`held_lookup`), elsewhere after one
+//! fail-closed attempt with the cached endpoint. Slow retry without a held
+//! TUN also starts with a fresh lookup.
 //!
 //! Phase 2: the primary endpoint, every backup endpoint and the
 //! upstream proxy are resolved concurrently, and the exclusion set
@@ -132,6 +133,41 @@ impl EndpointCache {
                 self.proxy_dial_addresses.join(","),
             );
         }
+    }
+
+    /// Host names among the endpoints; IP addresses need no lookup.
+    pub fn host_names(&self, proxy_host: Option<&str>) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for host in self
+            .endpoints
+            .iter()
+            .map(|e| e.host.as_str())
+            .chain(proxy_host)
+        {
+            if host.parse::<IpAddr>().is_err() && !names.iter().any(|n| n == host) {
+                names.push(host.into());
+            }
+        }
+        names
+    }
+    /// Dials `host` at these addresses from now on. The exclusions only grow:
+    /// they must match the held TUN, which cannot drop its initial ones.
+    pub fn set_addresses(&mut self, host: &str, proxy_host: Option<&str>, ips: &[IpAddr]) {
+        let candidates = ordered_candidates(ips);
+        for endpoint in self.endpoints.iter_mut().filter(|e| e.host == host) {
+            endpoint.dial_addresses = candidates.clone();
+        }
+        if let Some(first) = self.endpoints.first() {
+            self.dial_addresses = first.dial_addresses.clone();
+            self.dial_address = self.dial_addresses.first().cloned();
+        }
+        if proxy_host == Some(host) {
+            self.proxy_dial_address = candidates.first().cloned();
+            self.proxy_dial_addresses = candidates;
+        }
+        self.excluded.extend(ips.iter().map(route));
+        self.excluded.sort();
+        self.excluded.dedup();
     }
 
     fn capture(c: &Config, excluded: Vec<String>, generation: u64) -> Self {
@@ -331,6 +367,77 @@ async fn doh_resolve(url: &str, host: &str) -> Result<Vec<IpAddr>> {
     }
     ensure!(!ips.is_empty(), "DoH bootstrap returned no addresses");
     Ok(ips)
+}
+
+fn route(ip: &IpAddr) -> String {
+    format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })
+}
+
+/// Host of the configured upstream proxy, if any.
+pub(super) fn proxy_host(c: &Config) -> Option<String> {
+    let proxy = c.get("proxy", "");
+    if proxy.is_empty() {
+        return None;
+    }
+    let parsed = parse_proxy(proxy).ok()?;
+    Some(parsed.host_str()?.trim_matches(['[', ']']).into())
+}
+
+/// Looks the server names up past the held TUN and lets it pass addresses that
+/// are new. True when every name was found; otherwise the caller goes on with
+/// the cached addresses and tries again before the next attempt.
+pub(super) async fn refresh_held(
+    cache: &mut EndpointCache,
+    hold: &mut super::tun_hold::TunHold,
+    c: &Config,
+    r: &Reporter,
+) -> Result<bool> {
+    use super::held_lookup;
+    let device = crate::tun::Settings::from_config(c)?;
+    let resolvers: Vec<std::net::SocketAddr> = held_lookup::physical_resolvers(|ip| {
+        let bits = if ip.is_ipv4() { 32 } else { 128 };
+        device.addresses.iter().any(|a| a.overlaps(ip, bits))
+    })
+    .into_iter()
+    .map(|ip| (ip, 53).into())
+    .collect();
+    let proxy = proxy_host(c);
+    let mut jobs = JoinSet::new();
+    for host in cache.host_names(proxy.as_deref()) {
+        let resolvers = resolvers.clone();
+        jobs.spawn(async move {
+            let found = held_lookup::lookup(&host, &resolvers).await;
+            (host, found)
+        });
+    }
+    let mut updated = cache.clone();
+    let mut complete = true;
+    while let Some(joined) = jobs.join_next().await {
+        match joined? {
+            (host, Ok(ips)) => {
+                r.event(
+                    "INFO",
+                    "DNS",
+                    format!(
+                        "Resolved {host} outside the held TUN: {ips:?}; other traffic stays blocked"
+                    ),
+                );
+                updated.set_addresses(&host, proxy.as_deref(), &ips);
+            }
+            (_, Err(error)) => {
+                complete = false;
+                r.event(
+                    "WARN",
+                    "DNS",
+                    format!("{error:#}; using the cached address, traffic stays blocked"),
+                );
+            }
+        }
+    }
+    // The cache may only name addresses the TUN really lets pass.
+    hold.allow_upstreams(updated.excluded.clone()).await?;
+    *cache = updated;
+    Ok(complete)
 }
 
 async fn resolve_one(host: String, port: u16) -> Result<Vec<IpAddr>> {
@@ -625,6 +732,43 @@ pub(super) async fn prepare_with_persistence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_server_is_dialled_at_its_new_address() {
+        let endpoint = |host: &str, ip: &str| ResolvedEndpoint {
+            host: host.into(),
+            port: 80,
+            dial_addresses: vec![ip.into()],
+        };
+        let mut cache = EndpointCache {
+            excluded: vec!["192.0.2.1/32".into(), "192.0.2.7/32".into()],
+            dial_address: Some("192.0.2.1".into()),
+            proxy_dial_address: None,
+            dial_addresses: vec!["192.0.2.1".into()],
+            proxy_dial_addresses: vec![],
+            endpoints: vec![
+                endpoint("vpn.example.com", "192.0.2.1"),
+                endpoint("192.0.2.7", "192.0.2.7"),
+            ],
+            generation: 1,
+        };
+        assert_eq!(
+            cache.host_names(Some("proxy.example.com")),
+            ["vpn.example.com", "proxy.example.com"]
+        );
+        let before = cache.excluded.clone();
+        cache.set_addresses("vpn.example.com", None, &["192.0.2.1".parse().unwrap()]);
+        // Same address: the held TUN needs no change.
+        assert_eq!(cache.excluded, before);
+        cache.set_addresses("vpn.example.com", None, &["192.0.2.2".parse().unwrap()]);
+        assert_eq!(cache.dial_address.as_deref(), Some("192.0.2.2"));
+        assert_eq!(cache.endpoints[0].dial_addresses, ["192.0.2.2"]);
+        assert_eq!(cache.endpoints[1].dial_addresses, ["192.0.2.7"]);
+        assert_eq!(
+            cache.excluded,
+            ["192.0.2.1/32", "192.0.2.2/32", "192.0.2.7/32"]
+        );
+    }
 
     #[test]
     fn doh_response_parsing_is_bounded_and_typed() {

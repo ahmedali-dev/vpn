@@ -12,7 +12,7 @@
     if (value.length > 24576)
       throw new Error("Profile code or link is too large.");
     if (/^TN(?:1|2|2P)\./.test(value)) return { kind: "shared", value };
-    if (/^(?:vmess|vless|trojan|ss):\/\/\S+$/i.test(value))
+    if (/^(?:vmess|vless|trojan|ss|hysteria2|hy2|tuic):\/\/\S+$/i.test(value))
       return { kind: "link", value };
     throw new Error(
       "Use a TunnelNest share code or a VMess, VLESS, Trojan, or Shadowsocks link.",

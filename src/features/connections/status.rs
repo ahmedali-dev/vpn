@@ -57,6 +57,8 @@ pub struct Quality {
     /// exit was verified while this is set.
     pub exit_ip_unverified: bool,
     pub refused_connections: u64,
+    /// The core reported a burst of upstream failures since the last check.
+    pub upstream_suspect: bool,
     /// Reported worst-case copy-buffer memory: max_conns x 2 x 64 KiB.
     pub copy_buffer_ceiling_bytes: Option<u64>,
     pub channel_log_gate: logging::ChannelLogGate,
@@ -99,6 +101,8 @@ pub struct Status {
     pub recovery: Value,
     pub traffic: crate::traffic::TrafficErrors,
     pub probe_requested: Arc<tokio::sync::Notify>,
+    /// Ends a reconnect wait early ("Retry now").
+    pub retry_requested: Arc<tokio::sync::Notify>,
     pub log_error: String,
     /// Session log file name (the writer thread owns the file).
     pub log_file_name: Option<String>,
@@ -558,8 +562,16 @@ impl Reporter {
     }
     pub fn health(&self, state: &str, error: &str) {
         let error = self.clean(error);
-        self.lock().health =
-            json!({"state":state,"error":error,"lastCheck":chrono::Utc::now().to_rfc3339()});
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut status = self.lock();
+        // Time of the last proof that the tunnel works, kept while the same
+        // connection has trouble.
+        let verified = match state {
+            "healthy" => json!(now),
+            "connecting" | "disconnected" => Value::Null,
+            _ => status.health["verifiedAt"].clone(),
+        };
+        status.health = json!({"state":state,"error":error,"lastCheck":now,"verifiedAt":verified});
     }
     pub(crate) async fn stage<T>(
         &self,
@@ -625,7 +637,9 @@ impl Reporter {
         status.recovery["lastStage"] = json!({"name":name,"durationMs":elapsed,"success":result.is_ok(),"category":result.as_ref().err().map(crate::recovery::category)});
         result
     }
-    pub(super) fn connected(&self) {
+    /// The session is up. `proven` is false when nothing has crossed the
+    /// tunnel yet, which is then reported as "unverified", never "healthy".
+    pub(super) fn connected(&self, proven: bool) {
         let now = chrono::Utc::now();
         let (startup_ms, recovery_ms) = {
             let mut status = self.lock();
@@ -670,8 +684,10 @@ impl Reporter {
                 "degraded",
                 "Connected; exit IP unverified (lookup failed on both providers; HTTPS, DNS and route checks passed)",
             );
-        } else {
+        } else if proven {
             self.health("healthy", "");
+        } else {
+            self.health("unverified", "");
         }
     }
     pub(super) fn traffic_failure(&self, kind: crate::traffic::Failure, message: &str) {
@@ -679,6 +695,7 @@ impl Reporter {
         let (due, notify) = {
             let mut s = self.lock();
             let due = s.traffic.record(kind, std::time::Instant::now(), reason);
+            s.quality.upstream_suspect |= due;
             (due, s.probe_requested.clone())
         };
         if due {
@@ -782,6 +799,22 @@ impl Reporter {
     /// is worth an independent SSH-liveness confirmation during a
     /// saturating upload (speed-test upload phase). `None` when
     /// counters are unavailable.
+    /// The user asked to act now: test a connected tunnel, or end the wait
+    /// before the next reconnect attempt.
+    pub fn nudge(&self) {
+        let mut status = self.lock();
+        if status.state == "connected" {
+            status.quality.upstream_suspect = true;
+            status.probe_requested.notify_one();
+        } else {
+            // No stored permit: outside a wait the request means nothing.
+            status.retry_requested.notify_waiters();
+        }
+    }
+    /// True once after a burst of upstream failures.
+    pub(super) fn take_upstream_suspect(&self) -> bool {
+        std::mem::take(&mut self.lock().quality.upstream_suspect)
+    }
     pub(super) fn upload_bytes(&self) -> Option<u64> {
         let s = self.lock();
         if !s.quality.bytes_available {
@@ -1130,7 +1163,7 @@ mod quality_tests {
         );
         r.record_probe(std::time::Duration::from_millis(5000), false, None);
         r.record_exit_ips("203.0.113.7".parse().ok(), "2001:db8::7".parse().ok());
-        r.connected();
+        r.connected(true);
         let (up, down) = r.byte_counters();
         up.store(1000, Ordering::Relaxed);
         down.store(2000, Ordering::Relaxed);

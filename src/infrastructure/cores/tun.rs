@@ -44,6 +44,52 @@ pub const DOH_BLOCK_DOMAINS: &[&str] = &[
     "doh.cleanbrowsing.org",
 ];
 
+/// Adds a rule-set file with the upstream addresses to a Linux TUN config.
+/// `route_exclude_address` is fixed for the lifetime of the TUN; sing-box
+/// reloads this file, so a server that moved can be reached without removing
+/// the TUN. The process has to keep the returned file.
+pub fn attach_upstreams_file(
+    config: &mut Value,
+    excluded: &[String],
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    let file = upstreams_file(None, excluded)?;
+    config["inbounds"][0]["route_exclude_address_set"] = json!(["upstreams"]);
+    config["route"]["rule_set"] = json!([
+        {"type":"local","tag":"upstreams","format":"source","path":file.path()}
+    ]);
+    Ok(file)
+}
+
+/// Replaces the content in one step: sing-box never reads half a file.
+pub fn replace_upstreams_file(
+    current: &mut tempfile::NamedTempFile,
+    excluded: &[String],
+) -> anyhow::Result<()> {
+    let next = upstreams_file(current.path().parent(), excluded)?;
+    std::fs::rename(next.path(), current.path())?;
+    // The new content now lives at the old path, which `current` removes.
+    let _ = next.into_temp_path().keep();
+    Ok(())
+}
+
+fn upstreams_file(
+    directory: Option<&std::path::Path>,
+    excluded: &[String],
+) -> anyhow::Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("tunnelnest-").suffix(".json");
+    let mut file = match directory {
+        Some(directory) => builder.tempfile_in(directory)?,
+        None => builder.tempfile()?,
+    };
+    file.write_all(&serde_json::to_vec(
+        &json!({"version":3,"rules":[{"ip_cidr":excluded}]}),
+    )?)?;
+    file.flush()?;
+    Ok(file)
+}
+
 pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> anyhow::Result<Value> {
     let ssh = c.mode() == "ssh";
     let ipv4 = ssh && c.boolean("ssh-ipv4-only");
@@ -210,6 +256,24 @@ mod tests {
         args.extend(extra.iter().map(|s| s.to_string()));
         Config::parse(&args).unwrap()
     }
+    #[test]
+    fn the_upstreams_file_is_replaced_in_place_and_removed() {
+        let mut v = tun_config(&config(&[]), &["192.0.2.1/32".into()], "linux").unwrap();
+        let mut file = attach_upstreams_file(&mut v, &["192.0.2.1/32".into()]).unwrap();
+        let path = std::path::PathBuf::from(v["route"]["rule_set"][0]["path"].as_str().unwrap());
+        assert_eq!(
+            v["inbounds"][0]["route_exclude_address_set"][0],
+            v["route"]["rule_set"][0]["tag"]
+        );
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+        assert_eq!(read()["rules"][0]["ip_cidr"], json!(["192.0.2.1/32"]));
+        let both = ["192.0.2.1/32".to_string(), "192.0.2.2/32".to_string()];
+        replace_upstreams_file(&mut file, &both).unwrap();
+        assert_eq!(read()["rules"][0]["ip_cidr"], json!(both));
+        drop(file);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn rule_precedence_is_pinned() {
         let c = config(&[

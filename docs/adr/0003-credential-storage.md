@@ -35,3 +35,11 @@ UI says so.
 - If encrypted-at-rest storage returns, it must be opt-in, recoverable
   (exportable share codes first), and must not repeat the silent-loss
   failure mode that motivated this ADR.
+
+## Amendment (11.0.0): remembered first-use SSH keys
+
+The fingerprint accepted by a first-use profile is stored in `app_settings`
+under a hash of host and port, and enforced on later connections. Fingerprints
+are public values. It is added at connect time only and is never written into a
+profile or a share. A mismatch is a permanent identity failure; only an explicit
+confirmation in the app forgets the old key.

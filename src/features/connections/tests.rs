@@ -645,7 +645,7 @@ mod recovery_diagnostics_tests {
                 "lastFailure":{"reason":"temporary failure"},"nextRetryAt":"old retry"});
         }
         r.stage("test stage", async { Ok(()) }).await.unwrap();
-        r.connected();
+        r.connected(true);
         let snapshot = r.snapshot();
         assert_eq!(snapshot["recovery"]["lastStage"]["name"], "test stage");
         assert_eq!(snapshot["recovery"]["lastStage"]["success"], true);
@@ -995,7 +995,7 @@ mod recovered_failure_tests {
         let r = Reporter::default();
         r.lock().recovery =
             json!({"lastFailure":{"category":"routing","reason":"TUN exited: exit status 0"}});
-        r.connected();
+        r.connected(true);
         let status = r.snapshot();
         assert_eq!(status["state"], "connected");
         assert_eq!(status["health"]["state"], "healthy");
@@ -1027,5 +1027,256 @@ mod recovered_failure_tests {
                 .contains("final TUN shutdown detail")
         );
         assert!(jobs.is_empty());
+    }
+}
+
+/// Faults that a loopback test server can reproduce: a stalled reader, a
+/// silent black hole, and a move to another network.
+#[cfg(test)]
+mod fault_tests {
+    use super::super::forwarding::{ForwardTimeouts, socks_server};
+    use super::super::handover::{Handover, HandoverSlot, hand_over, respond};
+    use super::*;
+    use crate::network::NetworkEvent;
+    use std::time::Instant;
+    use test_server::{DOWNLOAD_HOST, FaultyLink, TestServer};
+
+    struct Tunnel {
+        _server: TestServer,
+        link: FaultyLink,
+        config: Config,
+        pin: String,
+        pool: Arc<transport::SshPool>,
+        proxy: std::net::SocketAddr,
+        report: Reporter,
+        cancel: CancellationToken,
+    }
+    impl Drop for Tunnel {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+    async fn tunnel(sessions: usize) -> Tunnel {
+        let server = test_server::server().await;
+        let link = FaultyLink::to(server.port).await;
+        let (port, size) = (link.port.to_string(), sessions.to_string());
+        let config = Config::parse(
+            &[
+                "-H",
+                "127.0.0.1",
+                "-P",
+                &port,
+                "-S",
+                "localhost",
+                "-u",
+                "alice",
+                "-p",
+                "secret",
+                "-tls-ca",
+                server.ca.path().to_str().unwrap(),
+                "-ssh-host-key",
+                &server.ssh_fingerprint,
+                "-ssh-pool-size",
+                &size,
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let pin = server.certificate_pin.clone();
+        let report = Reporter::default();
+        let first = Arc::new(Mutex::new(None));
+        let pool = Arc::new(
+            transport::connect_ssh_pool_logged(&config, Some(&pin), first.clone(), report.clone())
+                .await
+                .unwrap(),
+        );
+        while pool.live_count() < sessions {
+            let session =
+                transport::connect_ssh_logged(&config, Some(&pin), first.clone(), report.clone())
+                    .await
+                    .unwrap();
+            assert!(pool.replace_closed(Arc::new(session)));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        tokio::spawn(socks_server(
+            listener,
+            pool.clone(),
+            64,
+            false,
+            cancel.clone(),
+            report.clone(),
+            Duration::from_secs(5),
+            ForwardTimeouts::default(),
+            Arc::new(Mutex::new(None)),
+            false,
+        ));
+        Tunnel {
+            _server: server,
+            link,
+            config,
+            pin,
+            pool,
+            proxy,
+            report,
+            cancel,
+        }
+    }
+    async fn open(proxy: std::net::SocketAddr, host: &str) -> std::io::Result<TcpStream> {
+        let mut client = TcpStream::connect(proxy).await?;
+        client.write_all(&[5, 1, 0]).await?;
+        let mut method = [0u8; 2];
+        client.read_exact(&mut method).await?;
+        let mut request = vec![5, 1, 0, 3, host.len() as u8];
+        request.extend_from_slice(host.as_bytes());
+        request.extend_from_slice(&443u16.to_be_bytes());
+        client.write_all(&request).await?;
+        let mut reply = [0u8; 10];
+        client.read_exact(&mut reply).await?;
+        if reply[1] != 0 {
+            return Err(std::io::Error::other(format!("SOCKS reply {}", reply[1])));
+        }
+        Ok(client)
+    }
+    async fn echo(client: &mut TcpStream) -> Result<Duration> {
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            client.write_all(&[7u8; 64]).await?;
+            let mut reply = [0u8; 64];
+            client.read_exact(&mut reply).await
+        })
+        .await??;
+        Ok(started.elapsed())
+    }
+
+    /// One application that stops reading (a paused video) used to fill its
+    /// queue and block the whole session, health ping included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paused_download_does_not_stall_other_connections() {
+        let t = tunnel(1).await;
+        let mut other = open(t.proxy, "echo.test").await.unwrap();
+        echo(&mut other).await.unwrap();
+        let _paused = open(t.proxy, DOWNLOAD_HOST).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        echo(&mut other).await.expect("existing connection stalled");
+        let mut fresh = open(t.proxy, "echo.test").await.unwrap();
+        echo(&mut fresh).await.expect("new connection stalled");
+        t.pool.ping_live(Duration::from_secs(3)).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_connections_avoid_the_session_with_a_large_download() {
+        let t = tunnel(2).await;
+        let mut download = open(t.proxy, DOWNLOAD_HOST).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut buffer = vec![0u8; 64 * 1024];
+            while download.read(&mut buffer).await.is_ok_and(|n| n > 0) {}
+        });
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        let mut quiet = Vec::new();
+        for _ in 0..6 {
+            quiet.push(open(t.proxy, "echo.test").await.unwrap());
+        }
+        let mut loads = t.pool.load_snapshot();
+        loads.sort();
+        assert_eq!(loads, [1, 6]);
+        reader.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_black_hole_is_detected_by_the_ping() {
+        let t = tunnel(2).await;
+        t.link.delay(Duration::from_millis(40));
+        t.pool.ping_live(Duration::from_secs(2)).await.unwrap();
+        t.link.blackhole_existing();
+        assert!(t.pool.ping_live(Duration::from_secs(1)).await.is_err());
+    }
+
+    fn slot(t: &Tunnel) -> HandoverSlot {
+        Arc::new(Mutex::new(Some(Handover {
+            pool: t.pool.clone(),
+            config: t.config.clone(),
+            pin: Some(t.pin.clone()),
+            first_key: Default::default(),
+        })))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_change_keeps_the_proxy_port_working() {
+        let t = tunnel(2).await;
+        let mut old = open(t.proxy, "echo.test").await.unwrap();
+        echo(&mut old).await.unwrap();
+        t.link.blackhole_existing();
+        assert!(hand_over(&slot(&t), &t.cancel, &t.report, &[]).await);
+        // Same proxy port, no restart: new connections use the new session.
+        for _ in 0..4 {
+            let mut client = open(t.proxy, "echo.test").await.unwrap();
+            echo(&mut client).await.unwrap();
+        }
+        // The other session is queued for replacement, not used.
+        assert_eq!(t.pool.suspect_slots(), [1]);
+    }
+
+    const SHORT: Duration = Duration::from_millis(100);
+
+    /// Live log 2026-12-31: the server closed the replacement early and a
+    /// working connection was torn down with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_handover_keeps_a_connection_that_still_works() {
+        let t = tunnel(2).await;
+        let mut client = open(t.proxy, "echo.test").await.unwrap();
+        t.link.refuse_new();
+        assert!(hand_over(&slot(&t), &t.cancel, &t.report, &[SHORT, SHORT]).await);
+        echo(&mut client).await.unwrap();
+        assert_eq!(t.pool.live_count(), 2);
+        assert!(!t.cancel.is_cancelled());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_handover_is_tried_again() {
+        let t = tunnel(2).await;
+        t.link.refuse_new();
+        let slot = slot(&t);
+        let delays = [Duration::from_secs(1)];
+        let (moved, ()) = tokio::join!(hand_over(&slot, &t.cancel, &t.report, &delays), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            t.link.accept_new();
+        });
+        assert!(moved);
+        // Only a completed move queues the other session for replacement.
+        assert_eq!(t.pool.suspect_slots(), [1]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_handover_on_a_dead_path_starts_the_normal_reconnect() {
+        let t = tunnel(1).await;
+        t.link.refuse_new();
+        t.link.blackhole_existing();
+        assert!(!hand_over(&slot(&t), &t.cancel, &t.report, &[SHORT]).await);
+        assert!(!hand_over(&HandoverSlot::default(), &t.cancel, &t.report, &[SHORT]).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ipv6_only_change_keeps_a_connection_that_answers() {
+        let t = tunnel(2).await;
+        let mut client = open(t.proxy, "echo.test").await.unwrap();
+        // A move would fail here, so success proves that none was tried.
+        t.link.refuse_new();
+        let event = NetworkEvent::Ipv6Only;
+        assert!(respond(event, &slot(&t), &t.cancel, &t.report).await);
+        echo(&mut client).await.unwrap();
+        assert!(t.pool.suspect_slots().is_empty());
+        // Before the connection is up there is nothing to interrupt.
+        assert!(respond(event, &HandoverSlot::default(), &t.cancel, &t.report).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ipv6_only_change_replaces_a_connection_that_went_silent() {
+        let t = tunnel(1).await;
+        t.link.blackhole_existing();
+        assert!(respond(NetworkEvent::Ipv6Only, &slot(&t), &t.cancel, &t.report).await);
+        let mut client = open(t.proxy, "echo.test").await.unwrap();
+        echo(&mut client).await.unwrap();
     }
 }

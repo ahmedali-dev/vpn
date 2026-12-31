@@ -30,7 +30,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             enabled: false,
-            connection_updates: true,
+            // Routine connects and disconnects are things the user just did.
+            connection_updates: false,
             problems: true,
             background_only: false,
         }
@@ -87,9 +88,7 @@ impl Event {
         prefs.enabled
             && !(prefs.background_only && focused)
             && match self {
-                Self::Connected | Self::Restored | Self::Disconnecting | Self::Stopped => {
-                    prefs.connection_updates
-                }
+                Self::Connected | Self::Disconnecting | Self::Stopped => prefs.connection_updates,
                 _ => prefs.problems,
             }
     }
@@ -442,18 +441,18 @@ mod tests {
             background_only: true,
             ..Default::default()
         };
-        assert!(!Event::Connected.allowed(p, true));
-        assert!(Event::Connected.allowed(p, false));
+        // By default: lost, restored and action needed, not every connect.
+        assert!(!Event::Connected.allowed(p, false));
+        assert!(Event::Restored.allowed(p, false));
+        assert!(!Event::Restored.allowed(p, true));
+        let all = Preferences {
+            connection_updates: true,
+            ..p
+        };
+        assert!(Event::Connected.allowed(all, false));
         assert!(!Event::Failed.allowed(
             Preferences {
                 problems: false,
-                ..p
-            },
-            false
-        ));
-        assert!(!Event::Restored.allowed(
-            Preferences {
-                connection_updates: false,
                 ..p
             },
             false

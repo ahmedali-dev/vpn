@@ -126,6 +126,23 @@ pub enum CopyEnd {
     HalfCloseTimeout,
 }
 
+/// [`copy_bidirectional_metered`] without the rate callback.
+#[cfg(test)]
+pub async fn copy_bidirectional_timed<A, B>(
+    a: A,
+    b: B,
+    timeouts: ForwardTimeouts,
+) -> std::io::Result<(u64, u64, CopyEnd)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    copy_bidirectional_metered(a, b, timeouts, |_, _| {}).await
+}
+
+/// Download rate from which a channel counts as bulk: 2 Mbit/s.
+pub const BULK_RATE: u64 = 250_000;
+
 /// Bidirectional copy with idle and half-close bounds, preserving the
 /// (a->b, b->a) byte counts `copy_bidirectional_with_sizes` returned.
 ///
@@ -138,10 +155,14 @@ pub enum CopyEnd {
 /// is dropped as idle. Timeouts return the counts moved so far with
 /// the reason, rather than an error: the application sees a closed
 /// socket either way, and the log can say why.
-pub async fn copy_bidirectional_timed<A, B>(
+///
+/// `on_rate` receives the (upload, download) rates in bytes/s about once a
+/// second.
+pub async fn copy_bidirectional_metered<A, B>(
     a: A,
     b: B,
     timeouts: ForwardTimeouts,
+    mut on_rate: impl FnMut(u64, u64),
 ) -> std::io::Result<(u64, u64, CopyEnd)>
 where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -207,12 +228,26 @@ where
 
     let mut up_done = false;
     let mut down_done = false;
+    let mut metered = (0u64, 0u64, 0u64);
     let end = loop {
         if up_done && down_done {
             break CopyEnd::Completed;
         }
         // Wake at the nearest deadline, at most every 250ms.
         let now_ms = started.elapsed().as_millis() as u64;
+        let window_ms = now_ms.saturating_sub(metered.0);
+        if window_ms >= 1000 {
+            let now = (
+                now_ms,
+                counts[0].load(Ordering::Relaxed),
+                counts[1].load(Ordering::Relaxed),
+            );
+            on_rate(
+                (now.1 - metered.1) * 1000 / window_ms,
+                (now.2 - metered.2) * 1000 / window_ms,
+            );
+            metered = now;
+        }
         let mut wake_ms = 250u64;
         if let Some(idle) = timeouts.idle {
             let deadline = last_activity_ms
@@ -787,7 +822,13 @@ pub(super) async fn socks_connection_timed(
     let (bytes_up, bytes_down) = r.byte_counters();
     bytes_up.fetch_add(initial.len() as u64, Ordering::Relaxed);
     let counting = CountingStream::new(stream, bytes_up, bytes_down);
-    let (uploaded, downloaded, end) = copy_bidirectional_timed(counting, channel, forward_timeouts)
+    let (uploaded, downloaded, end) =
+        copy_bidirectional_metered(counting, channel, forward_timeouts, |up, down| {
+            if let Some(guard) = load_guard.as_mut() {
+                guard.set_bulk(up.max(down) >= BULK_RATE);
+            }
+            crate::transport::record_channel_rate(down);
+        })
         .await
         .context("SSH data forwarding interrupted")?;
     drop(load_guard);

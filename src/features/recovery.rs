@@ -96,8 +96,23 @@ pub const SLOW_RETRY_BASE: Duration = Duration::from_secs(60);
 pub struct RetryPolicy {
     failures: u32,
     kex_disconnects: u32,
+    /// User settings; None = unlimited attempts / automatic backoff.
+    max_attempts: Option<u32>,
+    interval: Option<Duration>,
 }
 impl RetryPolicy {
+    pub fn configured(max_attempts: Option<u32>, interval: Option<Duration>) -> Self {
+        Self {
+            max_attempts,
+            interval,
+            ..Self::default()
+        }
+    }
+    /// The first failure starts the count, so `max_attempts` reconnects may
+    /// follow it before this is true.
+    pub fn exhausted(&self) -> bool {
+        self.max_attempts.is_some_and(|max| self.failures > max)
+    }
     /// A minute of connected service restores the fast budget.
     /// Jitter is supplied by the caller to make policy tests deterministic.
     /// Always returns a delay; only permanent errors or user disconnect stop
@@ -111,9 +126,12 @@ impl RetryPolicy {
             // (<300ms); if it also fails, `connected` is ~0 next time
             // and the normal exponential backoff applies from there.
             self.failures = 1;
-            return Some(NEAR_IMMEDIATE_RETRY);
+            return Some(self.interval.unwrap_or(NEAR_IMMEDIATE_RETRY));
         }
         self.failures += 1;
+        if self.interval.is_some() {
+            return self.interval;
+        }
         let jitter_factor = 0.8 + jitter.clamp(0.0, 1.0) * 0.4;
         if self.is_slow() {
             return Some(Duration::from_secs_f64(
@@ -322,6 +340,27 @@ impl HealthGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn user_limits_replace_the_automatic_schedule() {
+        let every = Duration::from_millis(1500);
+        let mut p = RetryPolicy::configured(Some(3), Some(every));
+        for _ in 0..3 {
+            assert_eq!(p.failed(Duration::ZERO, 0.9), Some(every));
+            assert!(!p.exhausted());
+        }
+        p.failed(Duration::ZERO, 0.5);
+        assert!(p.exhausted(), "three reconnects were allowed");
+        // A healthy minute restores the full number of attempts.
+        assert_eq!(p.failed(Duration::from_secs(60), 0.5), Some(every));
+        assert!(!p.exhausted());
+        // A server that is refusing us still gets its minimum pause.
+        assert!(p.failed_kex_disconnect(Duration::ZERO, 0.5) >= KEX_DISCONNECT_MIN_BACKOFF);
+        let mut unlimited = RetryPolicy::default();
+        for _ in 0..500 {
+            unlimited.failed(Duration::ZERO, 0.5);
+        }
+        assert!(!unlimited.exhausted());
+    }
     #[test]
     fn retry_budget_backoff_and_cap() {
         let mut p = RetryPolicy::default();
@@ -729,9 +768,7 @@ impl FailureCategory {
             FailureCategory::Core => {
                 "check the core log lines above and that the bundled core matches this build"
             }
-            FailureCategory::Connectivity => {
-                "check the physical network or try another; TunnelNest keeps retrying automatically"
-            }
+            FailureCategory::Connectivity => "check the physical network or try another",
             FailureCategory::Cleanup => {
                 "inspect remaining adapters/routes and restart TunnelNest before reconnecting"
             }
@@ -798,7 +835,7 @@ pub fn troubleshooting(category: FailureCategory) -> &'static str {
             "The networking core exited or failed validation. Check the core log lines above and that the bundled core matches this TunnelNest build."
         }
         FailureCategory::Connectivity => {
-            "Connectivity checks failed. Check the physical network, try another network, and confirm the server is online; TunnelNest keeps retrying automatically."
+            "Connectivity checks failed. Check the physical network, try another network, and confirm the server is online."
         }
         FailureCategory::Cleanup => {
             "TUN cleanup could not be verified. Inspect remaining adapters/routes and restart TunnelNest before reconnecting; do not install new routes over stale ones."

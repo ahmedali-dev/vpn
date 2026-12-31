@@ -31,7 +31,8 @@ function refreshTrust() {
     not_enabled: "TLS: disabled",
   };
   const ssh = {
-    session_only: "SSH: session-only first-key trust",
+    session_only: "SSH: first key accepted, remembered from now on",
+    remembered: "SSH: same key as last time",
     verified_fingerprint: "SSH: trusted fingerprint matched",
     verified_known_hosts: "SSH: verified against known_hosts",
     pending: "SSH: awaiting host-key check",

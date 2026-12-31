@@ -151,6 +151,8 @@ impl Redactor {
         }
         if let Ok(p) = c.protocol() {
             secrets.push(p.uuid);
+            secrets.push(p.password);
+            secrets.push(p.obfs_password);
         }
         if let Ok(proxy) = url::Url::parse(c.get("proxy", "")) {
             let user = unescape(proxy.username()).unwrap_or_default();
@@ -240,6 +242,9 @@ impl Redactor {
                     "vmess://",
                     "vless://",
                     "trojan://",
+                    "hysteria2://",
+                    "hy2://",
+                    "tuic://",
                     "ss://",
                     "tn1.",
                     "tn2.",
