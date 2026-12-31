@@ -9,6 +9,8 @@ Fixes
 - TunnelNest closed at start on Linux systems without an AppIndicator library.
   It now runs without a tray icon there. The DEB and RPM packages recommend
   the library, so a normal install gets the icon.
+- The window can be as narrow as 360 pixels. It insisted on 820, so a tiling
+  window manager cut off the right side instead of the layout adapting.
 
 ## 11.0.2 — A clearer Connection activity window
 

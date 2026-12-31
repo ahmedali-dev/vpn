@@ -311,6 +311,9 @@ fn window_state_path() -> Option<std::path::PathBuf> {
         .ok()
         .map(|path| path.with_file_name("window-state.json"))
 }
+/// The smallest window the layout supports. Tiling window managers ignore a
+/// larger minimum, and the page is then cut off instead of adapting.
+const MIN_WINDOW: (u32, u32) = (360, 480);
 fn load_window_state(path: &std::path::Path) -> Option<(i32, i32, u32, u32)> {
     let value: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     let x = value["x"].as_i64()?;
@@ -319,8 +322,8 @@ fn load_window_state(path: &std::path::Path) -> Option<(i32, i32, u32, u32)> {
     let height = value["height"].as_u64()?;
     if !(-10_000..=10_000).contains(&x)
         || !(-10_000..=10_000).contains(&y)
-        || !(820..=10_000).contains(&width)
-        || !(650..=10_000).contains(&height)
+        || !(u64::from(MIN_WINDOW.0)..=10_000).contains(&width)
+        || !(u64::from(MIN_WINDOW.1)..=10_000).contains(&height)
     {
         return None;
     }
@@ -330,7 +333,7 @@ fn save_window_state(window: &tauri::Window, path: &std::path::Path) {
     let (Ok(size), Ok(position)) = (window.inner_size(), window.outer_position()) else {
         return;
     };
-    if size.width < 820 || size.height < 650 {
+    if size.width < MIN_WINDOW.0 || size.height < MIN_WINDOW.1 {
         return;
     }
     let text = json!({
@@ -683,7 +686,7 @@ pub fn run() -> Result<()> {
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title(concat!("TunnelNest · v", env!("CARGO_PKG_VERSION")))
                 .inner_size(1320., 960.)
-                .min_inner_size(820., 650.)
+                .min_inner_size(MIN_WINDOW.0.into(), MIN_WINDOW.1.into())
                 // Let HTML drop zones receive files rather than native path-only events.
                 .disable_drag_drop_handler()
                 .initialization_script(include_str!(concat!(
@@ -1020,6 +1023,18 @@ async fn connect_privileged(control: url::Url, value: Value) -> Result<Value> {
 #[cfg(test)]
 mod tray_tests {
     use super::*;
+    #[test]
+    fn a_narrow_tiled_window_is_remembered() {
+        let path = std::env::temp_dir().join(format!("tn-window-{}.json", std::process::id()));
+        let load = |width: u32, height: u32| {
+            let state = json!({"x": 0, "y": 0, "width": width, "height": height});
+            std::fs::write(&path, state.to_string()).unwrap();
+            load_window_state(&path)
+        };
+        assert_eq!(load(536, 1050), Some((0, 0, 536, 1050)));
+        assert_eq!(load(200, 1050), None);
+        std::fs::remove_file(&path).unwrap();
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn a_missing_tray_library_is_reported_instead_of_panicking() {
