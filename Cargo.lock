@@ -5994,7 +5994,6 @@ dependencies = [
  "openssl",
  "percent-encoding",
  "rand 0.10.3",
- "rand 0.8.8",
  "reqwest 0.12.28",
  "rfd",
  "rusqlite",
