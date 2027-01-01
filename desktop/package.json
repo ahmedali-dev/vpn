@@ -13,6 +13,6 @@
     "@electron/packager": "20.3.0",
     "electron": "44.9.0",
     "jsqr": "^1.4.0",
-    "qrcode-generator": "^1.4.4"
+    "qrcode-generator": "^2.0.4"
   }
 }
