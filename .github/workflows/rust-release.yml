@@ -159,7 +159,7 @@ jobs:
           /usr/lib/tunnelnest/cores/xray version
       - name: Generate SBOM (CycloneDX)
         run: python3 scripts/generate_sbom.py --output dist/release/sbom-${{ matrix.distro }}-${{ matrix.target }}.cdx.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rust-${{ matrix.distro }}-${{ matrix.target }}
           path: dist/release/*
@@ -283,7 +283,7 @@ jobs:
           sleep 3
           kill -9 "$pid" 2>/dev/null || true
           echo "GUI stayed up under Xvfb and was quit by the smoke harness."
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gui-smoke-linux-screenshot

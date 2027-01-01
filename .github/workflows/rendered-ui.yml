@@ -44,7 +44,7 @@ jobs:
           python3 -m playwright install --with-deps chromium
       - name: Rendered UI checks (1280/390, dropdown, delete, a11y)
         run: python3 scripts/rendered_ui_test.py --require-browser --screenshots rendered-ui-screenshots
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: rendered-ui-screenshots
