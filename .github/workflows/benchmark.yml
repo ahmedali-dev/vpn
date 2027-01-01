@@ -29,7 +29,7 @@ jobs:
         run: rustup toolchain install --profile minimal --no-self-update
       - name: Run loopback benchmark harness
         run: python3 scripts/benchmark.py --output benchmark.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: benchmark-results
