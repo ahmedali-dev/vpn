@@ -206,7 +206,7 @@ jobs:
       - name: Attest build provenance
         # Major-version pin; exact SHA could not be verified offline and
         # must not be invented. Dependabot keeps actions current.
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: 'release-assets/*'
       - name: Create draft, upload all files, then publish
