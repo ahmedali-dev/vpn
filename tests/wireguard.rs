@@ -7,8 +7,8 @@
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -19,7 +19,27 @@ use tunnelnest::runtime::{Reporter, Session};
 
 const SIZE: usize = 24 * 1024 * 1024;
 
+/// The bundled sing-box, in `cores/` beside this test like in the installed app.
+/// The app refuses cores from any other place when it runs as administrator,
+/// and the release builds run these tests as administrator.
 fn sing_box() -> Option<PathBuf> {
+    static INSTALLED: OnceLock<Option<PathBuf>> = OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            let original = downloaded_sing_box()?;
+            let cores = std::env::current_exe().unwrap().with_file_name("cores");
+            std::fs::create_dir_all(&cores).unwrap();
+            let installed = cores.join(original.file_name().unwrap());
+            // Renamed into place: another test run may be using the old file.
+            let fresh = cores.join(format!("sing-box-{}", std::process::id()));
+            std::fs::copy(&original, &fresh).unwrap();
+            std::fs::rename(&fresh, &installed).unwrap();
+            Some(installed)
+        })
+        .clone()
+}
+
+fn downloaded_sing_box() -> Option<PathBuf> {
     let key = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "darwin-arm64",
         ("macos", "x86_64") => "darwin-x64",
