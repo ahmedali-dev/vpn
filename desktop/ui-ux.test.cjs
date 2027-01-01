@@ -145,13 +145,12 @@ test('prefs round-trip through backend; local values migrate one-way', async () 
   assert.equal(f.getPrefs().theme, 'dark');
   assert.equal(f.run('uiPrefs.theme'), 'dark');
 
-  f.setPrefs({ theme: 'light', sidebar: 'expanded', closePolicy: 'minimize', shortcutsEnabled: false });
+  f.setPrefs({ theme: 'light', closePolicy: 'minimize', shortcutsEnabled: false });
   await f.run('loadPrefs()');
   assert.equal(f.run('uiPrefs.theme'), 'light');
-  assert.equal(f.run('uiPrefs.sidebar'), 'expanded');
   assert.equal(f.run('uiPrefs.closePolicy'), 'minimize');
   assert.equal(f.run('uiPrefs.shortcutsEnabled'), false);
-  assert.equal(f.run('consoleShortcutAction("c", { enabled: uiPrefs.shortcutsEnabled })'), null);
+  assert.equal(f.run('shortcutAction("c", { enabled: uiPrefs.shortcutsEnabled })'), null);
 
   await f.run('setPref("theme", "system")');
   assert.equal(f.getPrefs().theme, 'system');
@@ -205,7 +204,7 @@ test('favorite/group render on cards and sort by name', async () => {
 });
 
 
-test('dirty guard blocks editor close until confirmed', () => {
+test('dirty guard blocks editor close until confirmed', async () => {
   const f = fixture();
   f.el('connectionView').open = true;
   f.el('host').value = 'alpha.example';
@@ -214,11 +213,12 @@ test('dirty guard blocks editor close until confirmed', () => {
   f.el('host').value = 'changed.example';
   f.run('editorUserEdited = true');
   assert.equal(f.run('isEditorDirty()'), true);
+  f.run('askUser = async () => confirmAnswer');
   f.context.confirmAnswer = false;
-  assert.equal(f.run('requestCloseEditor()'), false);
+  assert.equal(await f.run('requestCloseEditor()'), false);
   assert.equal(f.el('connectionView').open, true);
   f.context.confirmAnswer = true;
-  assert.equal(f.run('requestCloseEditor()'), true);
+  assert.equal(await f.run('requestCloseEditor()'), true);
   assert.equal(f.el('connectionView').open, false);
 });
 
@@ -279,7 +279,7 @@ test('share import sends sessionOnly and surfaces trust warnings', async () => {
   assert.equal(context.confirmAnswer, true);
 });
 
-test('fragment auto-name, quality formatting and sparkline points', () => {
+test('fragment auto-name, and quality formatting', () => {
   const { run } = fixture();
   assert.equal(run('linkFragmentName("vless://u@h:443#My%20Server")'), 'My Server');
   assert.equal(run('linkFragmentName("vless://u@h:443")'), '');
@@ -287,10 +287,6 @@ test('fragment auto-name, quality formatting and sparkline points', () => {
   assert.equal(run('formatBytes(null)'), null);
   assert.equal(run('formatDuration(3661)'), '1h 01m');
   assert.equal(run('formatLatency(41.6)'), '42 ms');
-  const points = run('sparklinePoints([{latencyMs:10},{latencyMs:20},{latencyMs:15}], 100, 40)');
-  assert.equal(points.length, 3);
-  assert.equal(run('sparklinePoints([{latencyMs:10}], 100, 40).length'), 0);
-  assert.equal(run('qualityUptimeSec({ uptimeSec: 90 })'), 90);
 });
 
 test('password fields are type=password with show/hide toggles in HTML', () => {

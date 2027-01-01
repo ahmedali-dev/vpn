@@ -112,6 +112,9 @@ function args() {
     add("-proxy", "proxy");
     add("-payload-file", "payloadFile");
     result.push("-payload-stage", $("payloadStage").value);
+  } else if ($("mode").value === "wireguard") {
+    result.push("-wg-config", $("wgConfig").value.trim());
+    add("-wg-sni", "wgSni");
   } else {
     if (exportLink()) result.push("-v2ray-link", exportLink());
     if (sniOverride || $("sni").value.trim() !== importedSni)
@@ -139,7 +142,8 @@ args = () => {
     ["-tun-stack", "tunStack"],
     ["-tun-mtu", "tunMTU"],
   ])
-    if ($(id).value) result.push(f, $(id).value.trim());
+    if ($(id).value && !(f === "-tun-mtu" && $("mode").value === "wireguard" && $(id).value === "1500"))
+      result.push(f, $(id).value.trim());
   const routing = TunnelNestProfileOptions.routeRules(
     $("routingRules").value || "",
   );
@@ -170,7 +174,7 @@ args = () => {
     if ($("sshAlpn")?.value.trim())
       result.push("-ssh-alpn", $("sshAlpn").value.trim());
     if ($("tlsRecordFragment")?.checked) result.push("-tls-record-fragment");
-  } else {
+  } else if ($("mode").value === "xray") {
     if ($("xrayMux")?.checked) {
       result.push("-xray-mux");
       result.push("-xray-mux-concurrency", $("xrayMuxConcurrency")?.value || "8");
@@ -192,11 +196,16 @@ args = () => {
     ])
       if ($(id)?.value.trim()) result.push(flag, $(id).value.trim());
   }
-  result.push("-tun-dns-server", $("tunDnsServer").value.trim() || "1.1.1.1");
+  // The DNS servers and packet size in a WireGuard file are used unless the
+  // user chose others here.
+  const wireguard = $("mode").value === "wireguard";
+  const dns = $("tunDnsServer").value.trim() || "1.1.1.1";
+  const ownDns = !wireguard || dns !== "1.1.1.1" || $("tunDnsServer2")?.value.trim() !== "9.9.9.9";
+  if (ownDns) result.push("-tun-dns-server", dns);
   // Always emit the secondary (blank = explicit disable) so the
   // backend default (9.9.9.9) only applies to profiles that never
   // set it, never overrides a deliberate blank.
-  if ($("tunDnsServer2"))
+  if (ownDns && $("tunDnsServer2"))
     result.push("-tun-dns-server-2", $("tunDnsServer2").value.trim());
   if ($("blockDoh")?.checked) result.push("-block-doh");
   if ($("preTunKillSwitch")?.checked) result.push("-pre-tun-kill-switch");

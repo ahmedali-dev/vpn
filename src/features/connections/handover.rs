@@ -146,9 +146,7 @@ pub(super) async fn hand_over(
     };
     // The other sessions belong to the old network too: stop preferring them;
     // replenishment then replaces them one at a time.
-    for index in 1..state.pool.len() {
-        state.pool.mark_suspect(index);
-    }
+    state.pool.retire_others(0);
     r.event(
         "INFO",
         "RECONNECT",

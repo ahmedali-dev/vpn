@@ -6,7 +6,7 @@
 html { background: var(--bg); }
 body {
   margin: 0;
-  background: var(--bg);
+  background: var(--page);
   color: var(--ink);
   font: calc(14px * var(--tn-font-scale)) / 1.5 var(--sans);
   -webkit-font-smoothing: antialiased;
@@ -151,7 +151,7 @@ button.selectOption[aria-selected="true"] { font-weight: 700; }
 /* messages */
 .notice { color: var(--muted); font-size: 0.93em; }
 .notice:empty { display: none; }
-.notice.error, .trustWarning, .credentialWarning, #error, #pageError { color: var(--danger); }
+.notice.error, .trustWarning, #error { color: var(--danger); }
 .notice.success { color: var(--accent); }
 html[data-theme="dark"] .notice.success { color: var(--mint); }
 .trustWarning {

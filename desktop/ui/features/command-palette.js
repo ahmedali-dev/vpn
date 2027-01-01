@@ -19,31 +19,31 @@
   function paletteActions() {
     const running = typeof isRunning === "function" && isRunning();
     const actions = [
-      { id: "connect", title: running ? "Disconnect tunnel" : "Connect selected profile", hint: "C", keywords: "connect disconnect start stop tunnel", run: () => clickId("quickConnect") },
+      { id: "connect", title: running ? "Disconnect" : "Connect", hint: "C", keywords: "connect disconnect start stop tunnel", run: () => clickId("quickConnect") },
       { id: "tun", title: "Toggle full-device VPN (TUN)", hint: "routing", keywords: "tun full device vpn routing proxy", run: () => { const t = document.getElementById("quickTun"); if (t && !t.disabled) t.click(); } },
       { id: "logs", title: "Open saved logs", hint: "logs", keywords: "logs saved history timeline", run: () => clickId("logsNav") },
-      { id: "activity", title: "Reopen connection activity log", hint: "live", keywords: "activity live log connection", run: () => clickId("reopenConnectionLog") },
-      { id: "settings", title: "Open settings", hint: "prefs", keywords: "settings preferences theme shortcuts", run: () => clickId("settingsNav") },
+      { id: "activity", title: "Show the connection log", hint: "Ctrl+L", keywords: "activity live log connection", run: () => showConnectionLog(true) },
+      { id: "servers", title: "Your servers: choose, edit, delete", hint: "Ctrl+Shift+S", keywords: "servers list choose edit delete remove", run: () => toggleServerPopup() },
+      { id: "settings", title: "Open settings", hint: "Ctrl+S", keywords: "settings preferences theme shortcuts", run: () => clickId("settingsNav") },
       { id: "reconnect", title: "Reconnect settings", hint: "settings", keywords: "reconnect retry attempts delay limit interval", run: () => { clickId("settingsNav"); clickId("settingsTab-connection"); } },
       { id: "theme", title: "Cycle light / dark theme", hint: "T", keywords: "theme dark light appearance", run: () => clickId("themeToggle") },
+      { id: "sidebar", title: "Minimize or open the sidebar", hint: "Ctrl+B", keywords: "sidebar minimize collapse expand open", run: () => toggleSidebar() },
       { id: "support", title: "Build support bundle preview", hint: "settings", keywords: "support bundle diagnostics export logs upload", run: () => { clickId("settingsNav"); clickId("settingsTab-support"); setTimeout(() => clickId("buildSupportBundle"), 60); } },
-      { id: "add", title: "Add or import a profile", hint: "new", keywords: "add import new profile ssh v2ray link", run: () => clickId("newProfileNav") },
-      { id: "search", title: "Search profiles", hint: "/", keywords: "search find profile library", run: () => { const s = document.getElementById("searchProfiles"); s?.focus(); s?.select?.(); } },
+      { id: "add", title: "Add a server", hint: "new", keywords: "add import new profile ssh v2ray link", run: () => document.querySelector("[data-add-server]")?.click() },
+      { id: "search", title: "Search servers", hint: "/", keywords: "search find profile library", run: () => { showPage("servers"); const s = document.getElementById("searchProfiles"); s?.focus(); s?.select?.(); } },
+      { id: "edit", title: "Edit the chosen server", hint: "edit", keywords: "edit change config settings server", run: () => { const p = shownProfile(); if (p) editProfile(p); } },
+      { id: "sni", title: "Change the SNI host", hint: "sni", keywords: "sni host name server", run: () => { showPage("home"); document.getElementById("homeSni")?.focus(); } },
+      { id: "test", title: "Test servers", hint: "servers", keywords: "test check servers login speed delay latency", run: () => { showPage("servers"); clickId("checkServers"); } },
       { id: "updates", title: "Check for updates", hint: "version", keywords: "update version release", run: () => clickId("checkUpdates") },
     ];
     const profiles = typeof savedProfiles !== "undefined" && Array.isArray(savedProfiles) ? savedProfiles : [];
     for (const p of profiles) {
       actions.push({
         id: "profile-" + p.id,
-        title: "Switch to profile: " + p.name,
-        hint: p.mode === "ssh" ? "SSH / TLS" : "V2Ray",
+        title: "Use server: " + p.name,
+        hint: p.mode === "ssh" ? "SSH" : p.mode === "wireguard" ? "WireGuard" : "Xray",
         keywords: "profile switch select " + p.name + " " + (p.group || ""),
-        run: () => {
-          const card = document.querySelector?.(`#profileCards [data-profile-id="${p.id}"] .profilePick`);
-          if (card) card.click();
-          else if (typeof selectedProfileId !== "undefined") { /* selection via card only; library renders all matches */ }
-          document.getElementById("profilesView")?.scrollIntoView({ behavior: "smooth", block: "start" });
-        },
+        run: () => { showPage("home"); chooseServer(p.id); },
       });
     }
     return actions;
@@ -120,7 +120,6 @@
     if (!dialog || !input || dialog.dataset?.paletteWired) return;
     if (dialog.dataset) dialog.dataset.paletteWired = "1";
     document.getElementById("commandPaletteNav")?.addEventListener("click", openPalette);
-    document.getElementById("railSettings")?.addEventListener("click", () => clickId("settingsNav"));
     input.addEventListener?.("input", () => { activeIndex = 0; renderPalette(); });
     input.addEventListener?.("keydown", (event) => {
       if (event.key === "ArrowDown") { event.preventDefault(); activeIndex = Math.min(activeIndex + 1, visible.length - 1); renderPaletteSelection(); }
@@ -130,7 +129,7 @@
     });
     dialog.addEventListener?.("click", (event) => { if (event.target === dialog) closePalette(); });
     document.addEventListener?.("keydown", (event) => {
-      if ((event.metaKey || event.ctrlKey) && (event.key === "k" || event.key === "K")) {
+      if ((event.metaKey || event.ctrlKey) && latinKey(event) === "k") {
         if (typeof uiPrefs !== "undefined" && uiPrefs.shortcutsEnabled === false) return;
         event.preventDefault();
         dialog.open ? closePalette() : openPalette();

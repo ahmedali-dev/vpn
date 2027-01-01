@@ -138,7 +138,13 @@ pub const FLAGS: &[&str] = &[
     "-reconnect-max-attempts",
     "-reconnect-interval-ms",
     "-reconnect-max-delay-ms",
+    // Append only (v12): like -v2ray-link this holds the login itself.
+    "-wg-config",
+    "-after-retry-limit",
+    "-wg-sni",
 ];
+/// Append only: the position is part of the share format.
+const MODES: &[&str] = &["ssh", "xray", "v2ray", "wireguard"];
 const MAX: usize = 65536;
 fn boolean(f: &str) -> bool {
     BOOL_FLAGS.contains(
@@ -178,8 +184,9 @@ pub fn validate(mut p: Profile) -> Result<Profile> {
     }
     let c = Config::parse(&p.args)?;
     ensure!(
-        ["ssh", "xray", "v2ray"].contains(&p.mode.as_str())
-            && (p.mode == "ssh") == (c.mode() == "ssh"),
+        MODES.contains(&p.mode.as_str())
+            && (p.mode == "ssh") == (c.mode() == "ssh")
+            && (p.mode == "wireguard") == (c.mode() == "wireguard"),
         "shared mode mismatch"
     );
     p.mode = c.mode().into();
@@ -273,11 +280,8 @@ fn field(c: &mut Cursor<&[u8]>, limit: usize) -> Result<Vec<u8>> {
 /// Pack only mode, name and arguments. Local metadata (favorite, group,
 /// latency, quality, trust flags) is deliberately excluded from share codes.
 fn pack(p: &Profile) -> Result<Vec<u8>> {
-    let mut out = vec![match p.mode.as_str() {
-        "ssh" => 0,
-        "xray" => 1,
-        _ => 2,
-    }];
+    let mode = MODES.iter().position(|mode| *mode == p.mode).unwrap_or(2);
+    let mut out = vec![mode as u8];
     put(&mut out, p.name.as_bytes());
     let mut i = 0;
     while i < p.args.len() {
@@ -321,10 +325,10 @@ fn pack(p: &Profile) -> Result<Vec<u8>> {
 fn unpack(data: &[u8]) -> Result<Profile> {
     let mut c = Cursor::new(data);
     let mode = byte(&mut c)?;
-    ensure!(mode <= 2, "invalid mode");
+    let mode = *MODES.get(mode as usize).context("invalid mode")?;
     let mut p = Profile {
         name: String::from_utf8(field(&mut c, 100)?)?,
-        mode: ["ssh", "xray", "v2ray"][mode as usize].into(),
+        mode: mode.into(),
         ..Default::default()
     };
     while (c.position() as usize) < data.len() {

@@ -224,7 +224,8 @@ impl CoreProcess {
         }
     }
 }
-async fn stop_child(mut child: Child) {
+/// Asks a core to end. Takes effect at once, without waiting for it.
+fn ask_to_stop(child: &mut Child) {
     #[cfg(unix)]
     if let Some(id) = child.id() {
         unsafe {
@@ -235,6 +236,12 @@ async fn stop_child(mut child: Child) {
     {
         let _ = child.start_kill();
     }
+}
+async fn stop_child(mut child: Child) {
+    ask_to_stop(&mut child);
+    wait_for_end(child).await;
+}
+async fn wait_for_end(mut child: Child) {
     if tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
         .await
         .is_err()
@@ -245,15 +252,17 @@ async fn stop_child(mut child: Child) {
 }
 impl Drop for CoreProcess {
     fn drop(&mut self) {
-        if let Some(child) = self.child.take() {
+        if let Some(mut child) = self.child.take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                // Not inside the task: a runtime that is shutting down never
+                // runs it, and the core would stay behind.
+                ask_to_stop(&mut child);
                 let config = (self._config.take(), self.upstreams.take());
                 runtime.spawn(async move {
-                    stop_child(child).await;
+                    wait_for_end(child).await;
                     drop(config);
                 });
             } else {
-                let mut child = child;
                 let _ = child.start_kill();
             }
         }
@@ -263,6 +272,39 @@ impl Drop for CoreProcess {
 #[cfg(test)]
 mod arguments_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_core_ends_although_the_runtime_is_shutting_down() {
+        for _ in 0..20 {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let pid = runtime.block_on(async {
+                let child = Command::new("sleep").arg("60").spawn().unwrap();
+                let pid = child.id().unwrap() as i32;
+                drop(CoreProcess {
+                    pid: child.id(),
+                    child: Some(child),
+                    _config: None,
+                    upstreams: None,
+                    started: std::time::Instant::now(),
+                    version: String::new(),
+                });
+                pid
+            });
+            drop(runtime);
+            let ended = (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let mut status = 0;
+                let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                waited != 0
+            });
+            assert!(ended, "the core is still running");
+        }
+    }
+
     #[test]
     fn core_commands_match_xray_singbox_and_both_v2ray_generations() {
         assert_eq!(

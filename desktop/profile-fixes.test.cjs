@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 function fixture(separate=false){
- const elements=new Map();const el=id=>{if(!elements.has(id))elements.set(id,{value:'',checked:false,hidden:false,textContent:'',addEventListener(name,fn){this[name]=fn},reset(){},append(){},dispatchEvent(){},classList:{add(){},remove(){},toggle(){}}});return elements.get(id)};
+ const elements=new Map();const el=id=>{if(!elements.has(id))elements.set(id,{dataset:{},value:'',checked:false,hidden:false,textContent:'',addEventListener(name,fn){this[name]=fn},reset(){},append(){},dispatchEvent(){},classList:{add(){},remove(){},toggle(){}}});return elements.get(id)};
  const context=vm.createContext({document:{getElementById:el,querySelectorAll:()=>[],addEventListener(){},querySelector:()=>el('connectionView')},location:{hash:'#test',pathname:'/'},history:{replaceState(){}},TextDecoder,TextEncoder,atob,btoa,URL,Event:class{},setTimeout(){},clearTimeout(){},TunnelNestProfileOptions:require('./ui/profile-options.js'),fetch:async()=>({ok:true,json:async()=>context.imported})});
  const source=require('./test-support/ui-source.cjs').applicationSource();
  if(separate){

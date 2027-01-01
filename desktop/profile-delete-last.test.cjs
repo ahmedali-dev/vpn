@@ -93,7 +93,7 @@ test('launch restores the last used server, not the alphabetically first', async
   const { el, run } = fixture();
   await run('loadProfiles()');
   assert.equal(run('selectedProfileId'), 2);
-  assert.equal(el('selectedProfileName').textContent, 'Zulu');
+  assert.equal(el('homeServer').value, 2);
 });
 
 test('confirming delete actually sends profiles/delete and removes the card', async () => {

@@ -92,7 +92,7 @@ fn upstreams_file(
 
 pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> anyhow::Result<Value> {
     let ssh = c.mode() == "ssh";
-    let ipv4 = ssh && c.boolean("ssh-ipv4-only");
+    let ipv4 = c.ipv4_only();
     let mut inbound = json!({"type":"tun","tag":"device","address":["172.30.111.1/30","fdfe:dcba:9876::1/126"],"mtu":c.number("tun-mtu",1500).unwrap_or(1500),"auto_route":true,"strict_route":true,"route_exclude_address":excluded});
     let settings = crate::tun::Settings::from_config(c)?;
     inbound["address"] = json!(
@@ -121,6 +121,7 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> anyhow::Re
     //   6. bypass-lan (private IPs direct) — user rules override it.
     //   7. SSH-mode UDP reject — last, so an explicit user direct rule for
     //      UDP still works while proxied UDP (impossible over SSH) rejects.
+    //      A WireGuard server without IPv6 rejects IPv6 at the same place.
     //   Final: proxy.
     let forwarder_port: u16 = c.get("dns-forwarder-port", "0").parse().unwrap_or(0);
     let mut rules = vec![json!({"port":53,"action":"hijack-dns"})];
@@ -155,6 +156,10 @@ pub fn tun_config(c: &Config, excluded: &[String], platform: &str) -> anyhow::Re
     if ssh {
         outbound["network"] = json!("tcp");
         rules.push(json!({"network":"udp","action":"reject"}));
+    } else if ipv4 {
+        // Refused at once, so that apps with a remembered IPv6 address change
+        // to IPv4. SSH finds the name of such a connection instead.
+        rules.push(json!({"ip_version":6,"action":"reject"}));
     }
     // HTTPS/SVCB records can contain IPv6 hints even when AAAA is filtered.
     // Empty successful answers let clients fall back to ordinary IPv4 DNS.
@@ -272,6 +277,29 @@ mod tests {
         assert_eq!(read()["rules"][0]["ip_cidr"], json!(both));
         drop(file);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_wireguard_server_without_ipv6_offers_ipv4_only() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let build = |address: &str| {
+            let text = format!(
+                "[Interface]\nAddress = {address}\nPrivateKey = {key}\n[Peer]\nPublicKey = {key}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = 192.0.2.1:1024\n"
+            );
+            let args = ["-mode", "wireguard", "-wg-config", &text, "-tun"].map(String::from);
+            tun_config(&Config::parse(&args).unwrap(), &[], "linux").unwrap()
+        };
+        let reject = json!({"ip_version":6,"action":"reject"});
+        let only_v4 = build("192.168.6.134/32");
+        assert_eq!(only_v4["dns"]["strategy"], "ipv4_only");
+        assert_eq!(only_v4["dns"]["rules"][0]["query_type"][0], "AAAA");
+        let rules = only_v4["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["action"], "hijack-dns");
+        assert_eq!(rules.last(), Some(&reject));
+
+        let both = build("192.168.6.134/32, fd00::2/128");
+        assert_eq!(both["dns"]["strategy"], "prefer_ipv4");
+        assert!(!both["route"]["rules"].as_array().unwrap().contains(&reject));
     }
 
     #[test]

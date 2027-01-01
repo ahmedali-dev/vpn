@@ -4,13 +4,16 @@
 
 use super::status::Reporter;
 use crate::config::Config;
-use crate::recovery::{HealthGate, ProbeFailureDecision, traffic_proves_liveness};
+pub use crate::domain::health::{
+    CoreCheck, CoreEvidence, ExitIpDecision, ProbePlan, ProbePlanner, exit_ip_decision,
+};
+use crate::recovery::{FailureCategory, HealthGate, ProbeFailureDecision, traffic_proves_liveness};
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::lookup_host;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -182,6 +185,10 @@ where
     .await
 }
 
+/// How long a connection is kept while this device has no internet. Longer than
+/// that, the server or a router in between has usually forgotten it.
+const INTERNET_WAIT: Duration = Duration::from_secs(90);
+
 /// Monitor with an independent SSH-liveness confirmation callback.
 ///
 /// Used only when a probe fails while upload throughput saturates
@@ -212,255 +219,382 @@ where
     LFut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
     let mut probes = JoinSet::new();
-    let mut gate = HealthGate::default();
+    let mut judge = Judge::new(r.clone(), health_period);
     let probe_requested = r.lock().probe_requested.clone();
-    // Suspect mode: after the first failed probe the cadence drops from the
-    // healthy period (30s) to SUSPECT_PROBE_INTERVAL (4s) until a probe
-    // succeeds, so a black-holed tunnel is confirmed in ~12s, not ~90s.
-    // Scale with the configured period so short test periods stay short;
-    // with the production 30s period this is exactly 4s.
-    let suspect_period = crate::recovery::SUSPECT_PROBE_INTERVAL.min(health_period / 4);
-    // Download-byte snapshot at the previous probe completion (or
-    // monitor start). A failed probe is judged against the download
-    // bytes that moved since then: under a saturating download the
-    // probe queues behind user data and times out on a healthy
-    // tunnel, so flowing downloads suppress the restart instead of
-    // counting toward it. Upload is deliberately excluded: it is
-    // counted on local socket read and keeps flowing into a dead
-    // tunnel, so it proves nothing.
-    let mut last_traffic: Option<(u64, std::time::Instant)> = r
-        .download_bytes()
-        .map(|bytes| (bytes, std::time::Instant::now()));
-    // Same snapshot for upload: never proof by itself, only the
-    // trigger for an SSH-liveness confirmation (see above).
-    let mut last_upload: Option<(u64, std::time::Instant)> = r
-        .upload_bytes()
-        .map(|bytes| (bytes, std::time::Instant::now()));
-    // Bounded degraded window: DNS/HTTPS-leg failures while SSH
-    // liveness passes are degraded, not restart reasons — but not
-    // forever. After ~10 routine cycles (5 min at the production
-    // 30s period) of continuous degradation, failures start
-    // counting toward restart (and endpoint failover may rotate),
-    // because a server that answers SSH but does not forward
-    // usefully will not heal by waiting. Live log 2026-12-18:
-    // attempt 15 restarted after 71s on 3 stalled probe cycles
-    // while the server was merely severely degraded.
-    let degraded_limit = (health_period * 10).max(Duration::from_secs(300));
-    let mut degraded_since: Option<std::time::Instant> = None;
-    let mut degraded_escalated = false;
     let health = tokio::time::sleep(health_period);
     tokio::pin!(health);
     let mut liveness = tokio::time::interval(liveness_period);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let result=async {
+    let result = async {
         loop {
-            tokio::select! {
-                _=cancel.cancelled()=>return Ok(()),
-                _=liveness.tick()=>alive()?,
-                _=&mut health, if probes.is_empty()=>{let fut=probe();probes.spawn(async move {let started=std::time::Instant::now();let result=fut.await;(started.elapsed(),result)});},
-                _=probe_requested.notified(), if probes.is_empty()=>{let fut=probe();probes.spawn(async move {let started=std::time::Instant::now();let result=fut.await;(started.elapsed(),result)});},
-                result=probes.join_next(), if !probes.is_empty()=>{
-                    let (probe_duration, checked)=result.context("health task missing")?.context("health task failed")?;
-                    let (probe_ok, probe_rtt) = match &checked {
-                        Ok(ProbeOutcome::Healthy(rtt))
-                        | Ok(ProbeOutcome::Degraded(_, rtt)) => (true, *rtt),
-                        Ok(ProbeOutcome::Unchanged) => {
-                            health.as_mut().reset(tokio::time::Instant::now()+health_period);
-                            continue;
-                        }
-                        Err(_) => (false, None),
-                    };
-                    r.record_probe(probe_duration, probe_ok, probe_rtt);
-                    // Bytes moved since the previous probe completed.
-                    let traffic_window = match (last_traffic, r.download_bytes()) {
-                        (Some((before, at)), Some(now_bytes)) => {
-                            Some((now_bytes.saturating_sub(before), at.elapsed()))
-                        }
-                        _ => None,
-                    };
-                    last_traffic =
-                        r.download_bytes().map(|bytes| (bytes, std::time::Instant::now()));
-                    match checked {
-                        Ok(ProbeOutcome::Unchanged)=>{},
-                        Ok(ProbeOutcome::Healthy(_))=>{
-                            if gate.suspect() {
-                                r.event("INFO","HEALTH","Probe recovered; returning to the routine health interval");
-                            }
-                            gate.recovered();
-                            degraded_since = None;
-                            degraded_escalated = false;
-                            if r.exit_ip_unverified() {
-                                r.health("degraded", "Connected; exit IP unverified (lookup failed on both providers; HTTPS, DNS and route checks passed)");
-                            } else {
-                                r.health("healthy","");
-                            }
-                            health.as_mut().reset(tokio::time::Instant::now()+health_period);
-                        },
-                        Ok(ProbeOutcome::Degraded(reason, _))=>{
-                            // Transport alive (HTTPS or SSH liveness
-                            // passed); DNS/forwarding leg failing.
-                            // Degraded, not counted — until the
-                            // bounded window expires (see above).
-                            let since = *degraded_since
-                                .get_or_insert_with(std::time::Instant::now);
-                            if since.elapsed() >= degraded_limit {
-                                if !degraded_escalated {
-                                    degraded_escalated = true;
-                                    r.event("ERROR","HEALTH",format!("DNS/HTTPS degraded for over {}s while SSH liveness passes; escalating: failures now count toward restart and endpoint failover. Consider switching server/profile if this persists: {reason}", degraded_limit.as_secs()));
-                                }
-                                r.health("degraded", &format!("DNS/HTTPS degraded beyond {}s while SSH liveness passes: {reason}", degraded_limit.as_secs()));
-                                if gate.failed() {
-                                    return Err(anyhow::anyhow!(
-                                        "DNS/HTTPS degraded beyond {}s while SSH liveness passes: {reason}",
-                                        degraded_limit.as_secs()
-                                    )
-                                    .context(crate::recovery::DegradedEscalation)
-                                    .context(crate::recovery::FailureCategory::Connectivity));
-                                }
-                                r.event("WARN","HEALTH",format!("Degraded probe failure {}/{} after escalation; next probe in {}s: {reason}",gate.failures(),crate::recovery::HEALTH_FAILURE_LIMIT,suspect_period.as_secs()));
-                            } else {
-                                gate.recovered();
-                                r.health("degraded", &format!("DNS/HTTPS failing while tunnel transport is alive: {reason}"));
-                                r.event("WARN","HEALTH",format!("Degraded probe failure (transport alive, not restarting; degraded for {}s of {}s window): {reason}",since.elapsed().as_secs(),degraded_limit.as_secs()));
-                            }
-                            health.as_mut().reset(tokio::time::Instant::now()+suspect_period);
-                        },
-                        Err(error)=>{
-                            let upload_window = match (last_upload, r.upload_bytes()) {
-                                (Some((before, at)), Some(now_bytes)) => {
-                                    Some((now_bytes.saturating_sub(before), at.elapsed()))
-                                }
-                                _ => None,
-                            };
-                            last_upload =
-                                r.upload_bytes().map(|bytes| (bytes, std::time::Instant::now()));
-                            let note = |window: Option<(u64, Duration)>, verb: &str| match window {
-                                Some((bytes, window)) => format!(
-                                    "{} KiB {verb} in {:.1}s (~{} KiB/s)",
-                                    bytes / 1024,
-                                    window.as_secs_f64(),
-                                    (bytes as f64 / window.as_secs_f64().max(0.001) / 1024.0) as u64
-                                ),
-                                None => "byte counters unavailable".to_string(),
-                            };
-                            let traffic_note = note(traffic_window, "downloaded");
-                            let upload_note = note(upload_window, "uploaded");
-                            let download_proves = traffic_window
-                                .is_some_and(|(bytes, window)| traffic_proves_liveness(bytes, window));
-                            // Independent SSH-liveness confirmation
-                            // before counting any probe failure
-                            // (except routing/core failures, where a
-                            // live SSH session does not excuse
-                            // missing routes or a dead core). This
-                            // covers saturating upload (speed-test)
-                            // and the degraded-server case: HTTPS/
-                            // DNS legs time out on a severely slow
-                            // link while the server still answers
-                            // keepalives. Liveness confirmed =
-                            // degraded suppression inside the
-                            // bounded window; no reply = counts
-                            // toward restart (black-hole detection
-                            // preserved). The callback owns its
-                            // short deadline; cancellation wins.
-                            let mut liveness_error: Option<String> = None;
-                            let mut degraded_window_expired = false;
-                            let upload_saturating = upload_window.is_some_and(
-                                |(bytes, window)| traffic_proves_liveness(bytes, window),
-                            );
-                            let decision = if download_proves {
-                                gate.failed_with_traffic(traffic_window)
-                            } else if let Some(confirm_fn) = upload_liveness.as_mut()
-                                && !matches!(
-                                    crate::recovery::category(&error),
-                                    crate::recovery::FailureCategory::Routing
-                                        | crate::recovery::FailureCategory::Core
-                                )
-                            {
-                                let confirm = confirm_fn();
-                                let confirmed = tokio::select! {
-                                    _ = cancel.cancelled() => return Ok(()),
-                                    result = confirm => result,
-                                };
-                                match confirmed {
-                                    Ok(()) => {
-                                        let since = *degraded_since
-                                            .get_or_insert_with(std::time::Instant::now);
-                                        if since.elapsed() >= degraded_limit {
-                                            degraded_window_expired = true;
-                                            if !degraded_escalated {
-                                                degraded_escalated = true;
-                                                r.event("ERROR","HEALTH",format!("DNS/HTTPS degraded for over {}s while SSH liveness passes; escalating: failures now count toward restart and endpoint failover. Consider switching server/profile if this persists.", degraded_limit.as_secs()));
-                                            }
-                                            gate.failed_with_traffic(traffic_window)
-                                        } else if upload_saturating {
-                                            gate.failed_with_upload_liveness(upload_window, true)
-                                        } else {
-                                            gate.failed_with_liveness()
-                                        }
-                                    }
-                                    Err(ping_error) => {
-                                        liveness_error = Some(format!("{ping_error:#}"));
-                                        if upload_saturating {
-                                            gate.failed_with_upload_liveness(upload_window, false)
-                                        } else {
-                                            gate.failed_with_traffic(traffic_window)
-                                        }
-                                    }
-                                }
-                            } else {
-                                gate.failed_with_traffic(traffic_window)
-                            };
-                            match decision {
-                                ProbeFailureDecision::SuppressedUnderLoad => {
-                                    // Flowing data proves the tunnel alive;
-                                    // the probe was queued behind bulk
-                                    // traffic. Degraded, not restarting.
-                                    r.health("degraded", &format!("probe failed under load while traffic is flowing: {error}"));
-                                    r.event("WARN","HEALTH",format!("Probe cycle failed after {}ms under load ({traffic_note}); traffic is flowing so the tunnel is alive — not counting toward restart, next probe in {}s: {error:#}",probe_duration.as_millis(),suspect_period.as_secs()));
-                                }
-                                ProbeFailureDecision::SuppressedUploadLiveness => {
-                                    // Upload saturates the pipe and the
-                                    // probe queued behind it, but the
-                                    // SSH server answered a keepalive:
-                                    // alive, degraded, not restarting.
-                                    r.health("degraded", &format!("probe failed under upload load; SSH liveness confirmed: {error}"));
-                                    r.event("WARN","HEALTH",format!("Probe cycle failed after {}ms under upload load ({upload_note}); SSH liveness confirmed, not counting toward restart, next probe in {}s: {error:#}",probe_duration.as_millis(),suspect_period.as_secs()));
-                                }
-                                ProbeFailureDecision::SuppressedLiveness => {
-                                    r.health("degraded", &format!("probe failed (DNS/HTTPS leg) but SSH liveness confirmed; degraded, not restarting: {error}"));
-                                    r.event("WARN","HEALTH",format!("Probe cycle failed after {}ms (DNS/HTTPS leg; {traffic_note}); SSH liveness confirmed so transport is alive — degraded, not counting toward restart, next probe in {}s: {error:#}",probe_duration.as_millis(),suspect_period.as_secs()));
-                                }
-                                ProbeFailureDecision::Counted | ProbeFailureDecision::Restart => {
-                                    r.health("degraded", &error.to_string());
-                                    if let Some(ping_error) = &liveness_error {
-                                        r.event("WARN","HEALTH",format!("Probe cycle failed {}/{} after {}ms; SSH liveness failed ({traffic_note}; upload flowing: {upload_note}); counting toward restart (possible black hole): {error:#}; liveness: {ping_error}; next probe in {}s (suspect mode)",gate.failures(),crate::recovery::HEALTH_FAILURE_LIMIT,probe_duration.as_millis(),suspect_period.as_secs()));
-                                    } else {
-                                        r.event("WARN","HEALTH",format!("Probe cycle failed {}/{} after {}ms with traffic stalled ({traffic_note}): {error:#}; next probe in {}s (suspect mode)",gate.failures(),crate::recovery::HEALTH_FAILURE_LIMIT,probe_duration.as_millis(),suspect_period.as_secs()));
-                                    }
-                                    if decision == ProbeFailureDecision::Restart {
-                                        let error = if degraded_window_expired {
-                                            error.context(crate::recovery::DegradedEscalation)
-                                        } else {
-                                            error
-                                        };
-                                        return Err(error.context(if liveness_error.is_some() {
-                                            "three consecutive health probe cycles failed; SSH liveness unconfirmed (possible black hole)"
-                                        } else {
-                                            "three consecutive health probe cycles failed with traffic stalled"
-                                        }));
-                                    }
-                                }
-                            }
-                            health.as_mut().reset(tokio::time::Instant::now()+suspect_period);
-                        }
-                    }
+            let due = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = liveness.tick() => {
+                    alive()?;
+                    false
                 }
+                _ = &mut health, if probes.is_empty() => true,
+                _ = probe_requested.notified(), if probes.is_empty() => true,
+                finished = probes.join_next(), if !probes.is_empty() => {
+                    let (took, checked) = finished
+                        .context("health task missing")?
+                        .context("health task failed")?;
+                    let next = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Ok(()),
+                        next = judge.judge(took, checked, upload_liveness.as_mut()) => next?,
+                    };
+                    health.as_mut().reset(tokio::time::Instant::now() + next);
+                    false
+                }
+            };
+            if due {
+                let check = probe();
+                probes.spawn(async move {
+                    let started = Instant::now();
+                    let result = check.await;
+                    (started.elapsed(), result)
+                });
             }
         }
-    }.await;
+    }
+    .await;
     probes.abort_all();
     while probes.join_next().await.is_some() {}
     result
+}
+
+/// Bytes moved during a time.
+type Window = Option<(u64, Duration)>;
+
+/// Measures how much a counter moved since the last check.
+struct Meter(Option<(u64, Instant)>);
+
+impl Meter {
+    fn start(bytes: Option<u64>) -> Self {
+        Self(bytes.map(|bytes| (bytes, Instant::now())))
+    }
+    fn lap(&mut self, bytes: Option<u64>) -> Window {
+        let before = std::mem::replace(self, Self::start(bytes)).0;
+        let ((before, at), now) = before.zip(bytes)?;
+        Some((now.saturating_sub(before), at.elapsed()))
+    }
+}
+
+fn describe(window: Window, verb: &str) -> String {
+    let Some((bytes, window)) = window else {
+        return "byte counters unavailable".into();
+    };
+    format!(
+        "{} KiB {verb} in {:.1}s (~{} KiB/s)",
+        bytes / 1024,
+        window.as_secs_f64(),
+        (bytes as f64 / window.as_secs_f64().max(0.001) / 1024.0) as u64
+    )
+}
+
+/// Turns check results into: wait, or end the attempt.
+///
+/// The rules for one failure are in [`HealthGate`]. This type remembers what
+/// they need over time and explains each decision in the log.
+struct Judge {
+    report: Reporter,
+    gate: HealthGate,
+    /// Only received data proves that the tunnel works. Sent data is counted
+    /// when an application writes it, also when it goes nowhere.
+    download: Meter,
+    upload: Meter,
+    healthy_period: Duration,
+    /// After a failure checks come faster, so a dead server is noticed in
+    /// about 15 seconds instead of 90.
+    suspect_period: Duration,
+    /// A server that answers but forwards badly may recover by itself. After
+    /// this time its failures count like any other.
+    degraded_limit: Duration,
+    degraded_since: Option<Instant>,
+    escalated: bool,
+    /// The failure limit was reached while this device had no internet.
+    internet_wait: Option<Instant>,
+}
+
+/// What is known about a failed check before it is judged.
+struct Evidence {
+    took: Duration,
+    download: Window,
+    upload: Window,
+    ping_error: Option<String>,
+    escalated: bool,
+}
+
+impl Judge {
+    fn new(report: Reporter, healthy_period: Duration) -> Self {
+        Self {
+            gate: HealthGate::default(),
+            download: Meter::start(report.download_bytes()),
+            upload: Meter::start(report.upload_bytes()),
+            healthy_period,
+            suspect_period: crate::recovery::SUSPECT_PROBE_INTERVAL.min(healthy_period / 4),
+            degraded_limit: (healthy_period * 10).max(Duration::from_secs(300)),
+            degraded_since: None,
+            escalated: false,
+            internet_wait: None,
+            report,
+        }
+    }
+
+    /// Returns the time until the next check, or why the attempt must end.
+    async fn judge<L, LFut>(
+        &mut self,
+        took: Duration,
+        checked: Result<ProbeOutcome>,
+        ping: Option<&mut L>,
+    ) -> Result<Duration>
+    where
+        L: FnMut() -> LFut,
+        LFut: std::future::Future<Output = Result<()>>,
+    {
+        let (passed, rtt) = match &checked {
+            Ok(ProbeOutcome::Unchanged) => return Ok(self.healthy_period),
+            Ok(ProbeOutcome::Healthy(rtt) | ProbeOutcome::Degraded(_, rtt)) => (true, *rtt),
+            Err(_) => (false, None),
+        };
+        self.report.record_probe(took, passed, rtt);
+        let mut evidence = Evidence {
+            took,
+            download: self.download.lap(self.report.download_bytes()),
+            upload: self.upload.lap(self.report.upload_bytes()),
+            ping_error: None,
+            escalated: false,
+        };
+        match checked {
+            Ok(ProbeOutcome::Degraded(reason, _)) => self.degraded(&reason),
+            Ok(_) => {
+                self.healthy();
+                Ok(self.healthy_period)
+            }
+            Err(error) => {
+                let decision = self.decide(&error, &mut evidence, ping).await;
+                self.failed(error, decision, &evidence)
+            }
+        }
+    }
+
+    fn healthy(&mut self) {
+        let r = &self.report;
+        if self.gate.suspect() {
+            r.event(
+                "INFO",
+                "HEALTH",
+                "Probe recovered; returning to the routine health interval",
+            );
+        }
+        r.clear_outage();
+        self.internet_wait = None;
+        self.gate.recovered();
+        self.degraded_since = None;
+        self.escalated = false;
+        if r.exit_ip_unverified() {
+            r.health("degraded", "Connected; exit IP unverified (lookup failed on both providers; HTTPS, DNS and route checks passed)");
+        } else {
+            r.health("healthy", "");
+        }
+    }
+
+    /// True once the limited time for a degraded connection is over.
+    fn degraded_too_long(&mut self) -> bool {
+        let since = *self.degraded_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < self.degraded_limit {
+            return false;
+        }
+        if !std::mem::replace(&mut self.escalated, true) {
+            self.report.event("ERROR", "HEALTH", format!("DNS/HTTPS degraded for over {}s while SSH liveness passes; escalating: failures now count toward restart and endpoint failover. Consider switching server/profile if this persists.", self.degraded_limit.as_secs()));
+        }
+        true
+    }
+
+    /// The connection is alive, but DNS or forwarding fails.
+    fn degraded(&mut self, reason: &str) -> Result<Duration> {
+        let limit = self.degraded_limit.as_secs();
+        if self.degraded_too_long() {
+            let message =
+                format!("DNS/HTTPS degraded beyond {limit}s while SSH liveness passes: {reason}");
+            self.report.health("degraded", &message);
+            if self.gate.failed() {
+                return Err(anyhow::anyhow!(message)
+                    .context(crate::recovery::DegradedEscalation)
+                    .context(FailureCategory::Connectivity));
+            }
+            self.report.event(
+                "WARN",
+                "HEALTH",
+                format!(
+                    "Degraded probe failure {}/{} after escalation; next probe in {}s: {reason}",
+                    self.gate.failures(),
+                    crate::recovery::HEALTH_FAILURE_LIMIT,
+                    self.suspect_period.as_secs()
+                ),
+            );
+        } else {
+            self.gate.recovered();
+            let so_far = self
+                .degraded_since
+                .map_or(0, |since| since.elapsed().as_secs());
+            self.report.health(
+                "degraded",
+                &format!("DNS/HTTPS failing while tunnel transport is alive: {reason}"),
+            );
+            self.report.event("WARN", "HEALTH", format!("Degraded probe failure (transport alive, not restarting; degraded for {so_far}s of {limit}s window): {reason}"));
+        }
+        Ok(self.suspect_period)
+    }
+
+    /// Does this failure count? Received data proves the tunnel alive, and so
+    /// does an answer to an SSH ping. A ping cannot excuse missing routes or
+    /// a dead core.
+    async fn decide<L, LFut>(
+        &mut self,
+        error: &anyhow::Error,
+        evidence: &mut Evidence,
+        ping: Option<&mut L>,
+    ) -> ProbeFailureDecision
+    where
+        L: FnMut() -> LFut,
+        LFut: std::future::Future<Output = Result<()>>,
+    {
+        let busy = |window: Window| {
+            window.is_some_and(|(bytes, window)| traffic_proves_liveness(bytes, window))
+        };
+        let (download, upload) = (evidence.download, evidence.upload);
+        let ping = ping.filter(|_| !busy(download) && !is_local_fault(error));
+        let Some(ping) = ping else {
+            return self.gate.failed_with_traffic(download);
+        };
+        let uploading = busy(upload);
+        match ping().await {
+            Ok(()) if self.degraded_too_long() => {
+                evidence.escalated = true;
+                self.gate.failed_with_traffic(download)
+            }
+            Ok(()) if uploading => self.gate.failed_with_upload_liveness(upload, true),
+            Ok(()) => self.gate.failed_with_liveness(),
+            Err(error) => {
+                evidence.ping_error = Some(format!("{error:#}"));
+                if uploading {
+                    self.gate.failed_with_upload_liveness(upload, false)
+                } else {
+                    self.gate.failed_with_traffic(download)
+                }
+            }
+        }
+    }
+
+    fn failed(
+        &mut self,
+        error: anyhow::Error,
+        decision: ProbeFailureDecision,
+        evidence: &Evidence,
+    ) -> Result<Duration> {
+        let r = &self.report;
+        let took = evidence.took.as_millis();
+        let next = self.suspect_period.as_secs();
+        let received = describe(evidence.download, "downloaded");
+        let sent = describe(evidence.upload, "uploaded");
+        let counts = matches!(
+            decision,
+            ProbeFailureDecision::Counted | ProbeFailureDecision::Restart
+        );
+        // Data or a live server proves that the path works; otherwise find
+        // out which part does not.
+        if counts {
+            r.check_outage();
+        } else {
+            r.clear_outage();
+        }
+        let (health, event) = match decision {
+            ProbeFailureDecision::SuppressedUnderLoad => (
+                format!("probe failed under load while traffic is flowing: {error}"),
+                format!(
+                    "Probe cycle failed after {took}ms under load ({received}); traffic is flowing so the tunnel is alive — not counting toward restart, next probe in {next}s: {error:#}"
+                ),
+            ),
+            ProbeFailureDecision::SuppressedUploadLiveness => (
+                format!("probe failed under upload load; SSH liveness confirmed: {error}"),
+                format!(
+                    "Probe cycle failed after {took}ms under upload load ({sent}); SSH liveness confirmed, not counting toward restart, next probe in {next}s: {error:#}"
+                ),
+            ),
+            ProbeFailureDecision::SuppressedLiveness => (
+                format!(
+                    "probe failed (DNS/HTTPS leg) but SSH liveness confirmed; degraded, not restarting: {error}"
+                ),
+                format!(
+                    "Probe cycle failed after {took}ms (DNS/HTTPS leg; {received}); SSH liveness confirmed so transport is alive — degraded, not counting toward restart, next probe in {next}s: {error:#}"
+                ),
+            ),
+            ProbeFailureDecision::Counted | ProbeFailureDecision::Restart => {
+                let count = format!(
+                    "Probe cycle failed {}/{} after {took}ms",
+                    self.gate.failures(),
+                    crate::recovery::HEALTH_FAILURE_LIMIT
+                );
+                (
+                    error.to_string(),
+                    match &evidence.ping_error {
+                        Some(ping) => format!(
+                            "{count}; SSH liveness failed ({received}; upload flowing: {sent}); counting toward restart (possible black hole): {error:#}; liveness: {ping}; next probe in {next}s (suspect mode)"
+                        ),
+                        None => format!(
+                            "{count} with traffic stalled ({received}): {error:#}; next probe in {next}s (suspect mode)"
+                        ),
+                    },
+                )
+            }
+        };
+        r.health("degraded", &health);
+        r.event("WARN", "HEALTH", event);
+        if decision != ProbeFailureDecision::Restart || self.wait_for_internet(&error) {
+            return Ok(self.suspect_period);
+        }
+        let error = if evidence.escalated {
+            error.context(crate::recovery::DegradedEscalation)
+        } else {
+            error
+        };
+        Err(error.context(if evidence.ping_error.is_some() {
+            "three consecutive health probe cycles failed; SSH liveness unconfirmed (possible black hole)"
+        } else {
+            "three consecutive health probe cycles failed with traffic stalled"
+        }))
+    }
+
+    /// Without internet a reconnect cannot work either, while the open
+    /// connections may survive a short outage. Wait for it, but not forever:
+    /// the test addresses could be blocked.
+    fn wait_for_internet(&mut self, error: &anyhow::Error) -> bool {
+        if is_local_fault(error) || !self.report.internet_down() {
+            return false;
+        }
+        if self.internet_wait.is_none() {
+            self.report.event(
+                "WARN",
+                "HEALTH",
+                format!(
+                    "Waiting up to {}s for the internet to return; open connections are kept",
+                    INTERNET_WAIT.as_secs()
+                ),
+            );
+        }
+        let since = *self.internet_wait.get_or_insert_with(Instant::now);
+        since.elapsed() < INTERNET_WAIT
+    }
+}
+
+/// Missing routes or a dead core: faults on this computer.
+fn is_local_fault(error: &anyhow::Error) -> bool {
+    matches!(
+        crate::recovery::category(error),
+        FailureCategory::Routing | FailureCategory::Core
+    )
 }
 
 /// Readiness probe *through* a SOCKS core, not just an open port: completes
@@ -473,15 +607,7 @@ pub async fn core_socks_ready(port: u16) -> bool {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
     let work = async {
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
-            .await
-            .ok()?;
-        stream.write_all(&[5, 1, 0]).await.ok()?;
-        let mut method = [0u8; 2];
-        stream.read_exact(&mut method).await.ok()?;
-        if method != [5, 0] {
-            return None;
-        }
+        let mut stream = socks_greeting(port).await?;
         // CONNECT 1.1.1.1:443 through the core; any well-formed reply (even a
         // refusal from the upstream) proves the core is processing requests.
         stream
@@ -497,6 +623,91 @@ pub async fn core_socks_ready(port: u16) -> bool {
         .ok()
         .flatten()
         .is_some()
+}
+
+/// Opens the local SOCKS port and completes its greeting.
+async fn socks_greeting(port: u16) -> Option<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    stream.write_all(&[5, 1, 0]).await.ok()?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await.ok()?;
+    (method == [5, 0]).then_some(stream)
+}
+
+/// True when the core accepts connections. Unlike [`core_socks_ready`] it
+/// needs nothing from the server.
+pub(super) async fn core_socks_open(port: u16) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), socks_greeting(port))
+        .await
+        .is_ok_and(|stream| stream.is_some())
+}
+
+/// Sends one connection request through the core, so that WireGuard has a
+/// reason to contact its server. The answer does not matter.
+pub(super) async fn wake_tunnel(port: u16, target: IpAddr) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request = async {
+        let mut stream = socks_greeting(port).await?;
+        let mut request = vec![5, 1, 0];
+        match target {
+            IpAddr::V4(ip) => {
+                request.push(1);
+                request.extend(ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                request.push(4);
+                request.extend(ip.octets());
+            }
+        }
+        request.extend([0x01, 0xbb]);
+        stream.write_all(&request).await.ok()?;
+        stream.read(&mut [0; 16]).await.ok()
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), request).await;
+}
+
+/// Sends one small name question through the core to `target`. The socket must
+/// stay open for as long as the answer is wanted; it is counted, not read.
+pub(super) async fn ask_through_tunnel(port: u16, target: IpAddr) -> Option<impl Send> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // "Who are the root name servers?": 12 bytes of head, the name ".", NS, IN.
+    const QUESTION: [u8; 17] = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1];
+    let ask = async {
+        let mut control = socks_greeting(port).await?;
+        control
+            .write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0])
+            .await
+            .ok()?;
+        let mut reply = [0; 10];
+        control.read_exact(&mut reply).await.ok()?;
+        if reply[..2] != [5, 0] || reply[3] != 1 {
+            return None;
+        }
+        let relay = u16::from_be_bytes([reply[8], reply[9]]);
+        let socket = tokio::net::UdpSocket::bind(("127.0.0.1", 0)).await.ok()?;
+        let mut packet = vec![0, 0, 0];
+        match target {
+            IpAddr::V4(ip) => {
+                packet.push(1);
+                packet.extend(ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                packet.push(4);
+                packet.extend(ip.octets());
+            }
+        }
+        packet.extend(53u16.to_be_bytes());
+        packet.extend(QUESTION);
+        socket.send_to(&packet, ("127.0.0.1", relay)).await.ok()?;
+        Some((control, socket))
+    };
+    tokio::time::timeout(Duration::from_secs(1), ask)
+        .await
+        .ok()
+        .flatten()
 }
 
 pub fn has_split_policy(c: &Config) -> Result<bool> {
@@ -671,42 +882,6 @@ pub(super) async fn verify_policy_routes(ips: &[IpAddr], excluded: &[String]) ->
     );
     Ok(())
 }
-/// What an exit-IP lookup outcome means for the connection.
-///
-/// The lookup endpoints (ipify / Cloudflare trace) being unreachable
-/// is not proof the tunnel leaks: when HTTPS through the tunnel,
-/// owned-route and DNS checks pass, the connection proceeds in a
-/// clearly-logged "exit IP unverified" state (unless the strict
-/// `require-exit-ip` setting is on). A lookup that *succeeds* with a
-/// mismatched address is a different signal entirely and always
-/// fails via [`matching_exit`]; this decision only covers lookup
-/// failure. It never claims verification that did not happen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitIpDecision {
-    /// Lookup succeeded; caller still compares addresses.
-    Verified,
-    /// Lookup failed but the other checks pass and strict mode is
-    /// off: proceed, logged and reported as unverified.
-    UnverifiedProceed,
-    /// Lookup failed and either strict mode is on or a prerequisite
-    /// check failed: do not connect on this evidence.
-    Fail,
-}
-pub fn exit_ip_decision(
-    lookup_ok: bool,
-    require_exit_ip: bool,
-    https_ok: bool,
-    routes_ok: bool,
-    dns_ok: bool,
-) -> ExitIpDecision {
-    if lookup_ok {
-        return ExitIpDecision::Verified;
-    }
-    if require_exit_ip || !https_ok || !routes_ok || !dns_ok {
-        return ExitIpDecision::Fail;
-    }
-    ExitIpDecision::UnverifiedProceed
-}
 
 pub(super) fn matching_exit(proxy: IpAddr, system: IpAddr) -> Result<()> {
     ensure!(
@@ -801,133 +976,6 @@ where
         }
     }
     bail!("all probe endpoints failed: {}", failures.join("; "))
-}
-
-/// Routine health probe planning (Phase 2 item 2.4).
-///
-/// In SSH mode the routine cycle is an SSH-level liveness ping
-/// (keepalive global request, no channel, no third party) plus the
-/// download-bytes gate in the monitor. Third-party HTTPS through
-/// the tunnel still runs at startup/reconnect (attempt verification)
-/// and every [`HTTPS_PROBE_EVERY_N_CYCLES`] routine cycles, and on
-/// the cycle after any failure (suspect mode), so forwarding/DNS
-/// breakage that SSH ping cannot see is still caught — at most
-/// N healthy cycles later, immediately once anything looks wrong.
-///
-/// Capability learning: the first cycle runs HTTPS + ping together.
-/// If ping fails while HTTPS passes, the server evidently does not
-/// answer keepalive global requests; ping mode is disabled for the
-/// session and HTTPS runs every cycle as before. A blackholed
-/// tunnel fails both, so detection timing is unchanged (see
-/// PHASE2-NOTES for the timing table).
-pub const HTTPS_PROBE_EVERY_N_CYCLES: u64 = 10;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProbePlan {
-    pub https: bool,
-    pub ssh_ping: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProbePlanner {
-    ssh_mode: bool,
-    cycle: u64,
-    ping_supported: Option<bool>,
-    last_failed: bool,
-}
-impl ProbePlanner {
-    pub fn new(ssh_mode: bool) -> Self {
-        Self {
-            ssh_mode,
-            cycle: 0,
-            ping_supported: None,
-            last_failed: false,
-        }
-    }
-    pub fn plan(&self) -> ProbePlan {
-        if !self.ssh_mode || self.ping_supported == Some(false) {
-            return ProbePlan {
-                https: true,
-                ssh_ping: false,
-            };
-        }
-        ProbePlan {
-            https: self.ping_supported.is_none()
-                || self.last_failed
-                || self.cycle.is_multiple_of(HTTPS_PROBE_EVERY_N_CYCLES),
-            ssh_ping: true,
-        }
-    }
-    /// Record a finished cycle. `ping_ok` is None when no ping ran.
-    pub fn record(&mut self, ping_ok: Option<bool>, https_ok: Option<bool>, overall_ok: bool) {
-        match (ping_ok, https_ok) {
-            // HTTPS passing while ping fails proves the tunnel is
-            // alive but keepalive replies are not coming (server
-            // ignores them, or stopped answering): fall back to
-            // HTTPS every cycle rather than counting false failures.
-            (Some(false), Some(true)) => self.ping_supported = Some(false),
-            (Some(true), _) if self.ping_supported.is_none() => self.ping_supported = Some(true),
-            _ => {}
-        }
-        self.last_failed = !overall_ok;
-        self.cycle += 1;
-    }
-    #[cfg(test)]
-    pub fn ping_supported(&self) -> Option<bool> {
-        self.ping_supported
-    }
-}
-
-/// Decides when a networking core needs an active check. An external core
-/// keeps running, and answers its local port, whether or not the server is
-/// reachable, so its health needs evidence. Received data is the best
-/// evidence and costs nothing; a request is only sent without it.
-#[derive(Debug, Default)]
-pub struct CoreEvidence {
-    last: Option<(u64, u64)>,
-    verified: bool,
-    quiet_cycles: u32,
-}
-#[derive(Debug, PartialEq, Eq)]
-pub enum CoreCheck {
-    /// Data arrived since the last cycle: the tunnel works.
-    Proven,
-    /// Idle and verified before: leave it alone.
-    Quiet,
-    /// No proof: send one small request through the tunnel.
-    Test,
-}
-/// An idle, verified tunnel is tested again after this many 30s cycles.
-pub const QUIET_CYCLES: u32 = 4;
-impl CoreEvidence {
-    /// `traffic` is the cumulative (upload, download) byte count, or None
-    /// when the core provides no counters. `suspect`: the core reported
-    /// failures to reach the server.
-    pub fn next(&mut self, traffic: Option<(u64, u64)>, suspect: bool) -> CoreCheck {
-        let previous = std::mem::replace(&mut self.last, traffic);
-        if let (Some((_, before)), Some((_, now))) = (previous, traffic)
-            && now > before
-        {
-            self.quiet_cycles = 0;
-            self.verified = true;
-            return CoreCheck::Proven;
-        }
-        // Data went out and nothing came back: suspicious, test now.
-        let unanswered = suspect
-            || match (previous, traffic) {
-                (Some((before, _)), Some((now, _))) => now > before,
-                _ => false,
-            };
-        self.quiet_cycles += 1;
-        if self.verified && !unanswered && self.quiet_cycles < QUIET_CYCLES {
-            return CoreCheck::Quiet;
-        }
-        self.quiet_cycles = 0;
-        CoreCheck::Test
-    }
-    pub fn tested(&mut self, passed: bool) {
-        self.verified = passed;
-    }
 }
 
 /// One small HTTPS request through the local proxy port. Returns the exit
@@ -1441,7 +1489,7 @@ mod probe_planner_tests {
         // Requests without replies: the server may be gone.
         assert_eq!(e.next(Some((500, 900)), false), CoreCheck::Test);
         e.tested(true);
-        for _ in 1..QUIET_CYCLES {
+        for _ in 1..crate::domain::health::QUIET_CYCLES {
             assert_eq!(e.next(Some((500, 900)), false), CoreCheck::Quiet);
         }
         assert_eq!(e.next(Some((500, 900)), false), CoreCheck::Test);

@@ -382,7 +382,7 @@ fn prefs_allowlist_validation_and_persistence() {
         let mut store = Store::open_with_key_provider(&path, Box::new(NoKeyProvider)).unwrap();
         assert_eq!(
             store.prefs().unwrap(),
-            json!({"theme":"system","sidebar":"expanded","closePolicy":"disconnect","shortcutsEnabled":true,"failoverEnabled":false,"autostartEnabled":false,"reconnectMaxAttempts":0,"reconnectIntervalMs":0,"reconnectMaxDelayMs":0})
+            json!({"theme":"system","sidebar":"expanded","connectionLog":"shown","closePolicy":"disconnect","shortcutsEnabled":true,"failoverEnabled":false,"autostartEnabled":false,"reconnectMaxAttempts":0,"reconnectIntervalMs":0,"reconnectMaxDelayMs":0,"afterRetryLimit":"release"})
         );
         let prefs = store.set_pref("theme", &json!("dark")).unwrap();
         assert_eq!(prefs["theme"], "dark");

@@ -58,7 +58,34 @@ fn db_contains(path: &std::path::Path, needle: &str) -> bool {
 }
 
 #[test]
-fn promise_new_profiles_default_to_verified_tls() {
+fn compatibility_is_kept_only_where_a_certificate_is_read() {
+    let trust = |link: &str| {
+        let args = [
+            "-mode",
+            "xray",
+            "-v2ray-link",
+            link,
+            "-v2ray-cert-sha256",
+            "insecure",
+        ];
+        let config = Config::parse(&args.map(String::from)).unwrap();
+        config.get("v2ray-cert-sha256", "").to_string()
+    };
+    const ID: &str = "00000000-0000-0000-0000-000000000001";
+    assert_eq!(
+        trust(&format!("vless://{ID}@a.example:443?security=tls")),
+        "insecure"
+    );
+    // Every new server starts with Compatibility, so these must still save.
+    assert_eq!(
+        trust(&format!("vless://{ID}@a.example:80?security=none&type=ws")),
+        "auto"
+    );
+    assert_eq!(trust("hysteria2://pw@a.example:443"), "auto");
+}
+
+#[test]
+fn saved_profiles_without_a_choice_stay_verified() {
     // Backend default when the client sends no certificate mode at all.
     let cfg = Config::parse(&ssh_args(&[])).unwrap();
     assert_eq!(cfg.get("ssh-cert-sha256", "auto"), "auto");

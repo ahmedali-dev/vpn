@@ -24,6 +24,9 @@ use tokio::{
 use tokio_openssl::SslStream;
 
 pub struct TestServer {
+    /// Says this after the TLS handshake and closes, instead of speaking SSH.
+    #[allow(dead_code)] // not every test file uses it
+    pub refuse_with: Arc<std::sync::Mutex<Option<&'static str>>>,
     pub port: u16,
     pub certificate_pin: String,
     pub ssh_fingerprint: String,
@@ -99,6 +102,8 @@ struct LinkState {
     dead_below: std::sync::atomic::AtomicU64,
     accepted: std::sync::atomic::AtomicU64,
     refuse: std::sync::atomic::AtomicBool,
+    /// Cancelled to end the connections that exist at that moment.
+    open: std::sync::Mutex<tokio_util::sync::CancellationToken>,
 }
 impl Drop for FaultyLink {
     fn drop(&mut self) {
@@ -140,6 +145,14 @@ impl FaultyLink {
         let accepted = self.state.accepted.load(Relaxed);
         self.state.dead_below.store(accepted, Relaxed);
     }
+    /// The path works again: held data is delivered late, nothing is lost.
+    pub fn end_outage(&self) {
+        self.state.dead_below.store(0, Relaxed);
+    }
+    /// The server or a router ends every existing connection.
+    pub fn close_existing(&self) {
+        std::mem::take(&mut *self.state.open.lock().unwrap()).cancel();
+    }
     pub fn refuse_new(&self) {
         self.state.refuse.store(true, Relaxed);
     }
@@ -154,8 +167,9 @@ async fn carry(
     id: u64,
     state: Arc<LinkState>,
 ) {
+    let open = state.open.lock().unwrap().clone();
     let mut buffer = vec![0u8; 32 * 1024];
-    while let Ok(size) = from.read(&mut buffer).await {
+    while let Some(Ok(size)) = open.run_until_cancelled(from.read(&mut buffer)).await {
         if size == 0 {
             break;
         }
@@ -194,6 +208,11 @@ impl server::Handler for Echo {
         reply: server::ChannelOpenHandle,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if host.contains(':') {
+            // Like a server without IPv6.
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
         reply.accept().await;
         if host == DOWNLOAD_HOST {
             // An endless download: the server writes as fast as it may.
@@ -240,6 +259,22 @@ impl server::Handler for Echo {
         Ok(())
     }
 }
+async fn serve(
+    mut tls: SslStream<tokio::net::TcpStream>,
+    config: Arc<server::Config>,
+    refusal: Option<&'static str>,
+) {
+    if std::pin::Pin::new(&mut tls).accept().await.is_err() {
+        return;
+    }
+    if let Some(words) = refusal {
+        let _ = tls.write_all(words.as_bytes()).await;
+        let _ = tls.shutdown().await;
+    } else if let Ok(session) = server::run_stream(config, tls, Echo).await {
+        let _ = session.await;
+    }
+}
+
 pub async fn server() -> TestServer {
     use std::io::Write;
     let (key, cert, authority) = certificate();
@@ -260,13 +295,24 @@ pub async fn server() -> TestServer {
     let acceptor = acceptor.build();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let refuse_with = Arc::default();
+    let refusal: Arc<std::sync::Mutex<Option<&'static str>>> = Arc::clone(&refuse_with);
     let task = tokio::spawn(async move {
         let mut jobs = JoinSet::new();
         loop {
-            tokio::select! {v=listener.accept()=>{if let Ok((stream,_))=v{let ssl=openssl::ssl::Ssl::new(acceptor.context()).unwrap();let config=config.clone();jobs.spawn(async move{let mut tls=SslStream::new(ssl,stream).unwrap();if std::pin::Pin::new(&mut tls).accept().await.is_ok()&& let Ok(s)=server::run_stream(config,tls,Echo).await{let _=s.await;}});}},_=jobs.join_next(),if !jobs.is_empty()=>()}
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+                    let tls = SslStream::new(ssl, stream).unwrap();
+                    jobs.spawn(serve(tls, config.clone(), *refusal.lock().unwrap()));
+                }
+                _ = jobs.join_next(), if !jobs.is_empty() => {}
+            }
         }
     });
     TestServer {
+        refuse_with,
         port,
         certificate_pin: pin,
         ssh_fingerprint: fingerprint,

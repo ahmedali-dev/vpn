@@ -142,12 +142,23 @@ pub struct Redactor {
     secrets: Vec<String>,
 }
 impl Redactor {
+    /// Also hides the logins of another server.
+    pub fn add(&mut self, c: &Config) {
+        self.secrets.extend(Self::for_config(c).secrets);
+        self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.secrets.dedup();
+    }
     pub fn for_config(c: &Config) -> Self {
         let mut secrets = vec![];
         for key in ["u", "p", "v2ray-uuid", "v2ray-link", "ssh-key-passphrase"] {
             if let Some(v) = c.flags.get(key) {
                 secrets.push(v.clone());
             }
+        }
+        if c.mode() == "wireguard"
+            && let Ok(config) = c.wireguard()
+        {
+            secrets.extend(config.secrets());
         }
         if let Ok(p) = c.protocol() {
             secrets.push(p.uuid);

@@ -359,6 +359,9 @@ pub fn targets(config: &Config) -> Result<Vec<(String, u16)>> {
     if config.mode() == "ssh" {
         targets.push((config.get("H", "").into(), config.number("P", 0)? as u16));
         targets.extend(config.backup_endpoints()?);
+    } else if config.mode() == "wireguard" {
+        let peers = config.wireguard()?.peers;
+        targets.extend(peers.into_iter().map(|peer| (peer.host, peer.port)));
     } else if config.get("v2ray-config", "").is_empty() {
         let p = config.protocol()?;
         targets.push((p.address, p.port as u16));

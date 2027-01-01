@@ -1,4 +1,4 @@
-// Status bar, prompt and stages are driven by real app state, shortcuts
+// The main screen is driven by real app state, shortcuts
 // never fire while typing or in a modal, and log level filtering works.
 const test = require('node:test'), assert = require('node:assert/strict'), vm = require('node:vm');
 
@@ -85,33 +85,33 @@ function fixture() {
 }
 
 
-test('status bar, prompt and stages follow real selection/state', async () => {
+test('the main screen follows the selected server and the real state', async () => {
   const { el, run } = fixture();
   await run('loadProfiles()');
   // Last-used profile (Zulu, TUN on) is selected on launch.
-  assert.equal(el('sbState').textContent, 'NOT CONNECTED');
-  assert.equal(el('consolePromptText').textContent, 'tunnelnest connect zulu --tun');
-  assert.equal(el('stageConnect').dataset.state, 'todo');
+  assert.equal(el('badge').textContent, 'Not connected');
+  assert.equal(el('quickConnectText').textContent, 'Connect');
+  assert.equal(el('quickTun').checked, true);
   run('connectionState = "verifying"; activeProfileId = 2; updateDashboard()');
-  assert.equal(el('sbState').textContent, 'CONNECTING');
-  assert.equal(el('stageConnect').dataset.state, 'done');
-  assert.equal(el('stageVerify').dataset.state, 'active');
-  run('connectionState = "connected"; latestStatus = { health: { state: "healthy" } }; updateDashboard()');
-  assert.equal(el('sbState').textContent, 'CONNECTED');
-  assert.equal(el('consolePromptText').textContent, 'tunnelnest status --watch');
-  assert.equal(el('stageConnected').dataset.state, 'done');
-  assert.equal(el('consoleStatusBar').dataset.state, 'connected');
+  assert.equal(el('quickConnectText').textContent, 'Cancel');
+  run('connectionState = "connected"; latestStatus = { health: { state: "healthy" }, interruptions: 2, quality: { probeRttP50Ms: 41.6, bytesAvailable: true, bytesUp: 512, bytesDown: 1024 } }; updateDashboard()');
+  assert.equal(el('badge').textContent, 'Connected');
+  assert.equal(el('badge').dataset.state, 'protected');
+  assert.equal(el('quickConnectText').textContent, 'Disconnect');
+  assert.equal(el('liveDelay').textContent, '42 ms');
+  assert.equal(el('liveData').textContent, '1.5 KiB');
+  assert.equal(el('liveCuts').textContent, '2');
 });
 
 test('shortcuts are guarded while typing, in modals, or with modifiers', () => {
   const { run } = fixture();
-  assert.equal(run('consoleShortcutAction("c")'), 'connect');
-  assert.equal(run('consoleShortcutAction("/")'), 'search');
-  assert.equal(run('consoleShortcutAction("T")'), 'theme');
-  assert.equal(run('consoleShortcutAction("c", { typing: true })'), null);
-  assert.equal(run('consoleShortcutAction("/", { modalOpen: true })'), null);
-  assert.equal(run('consoleShortcutAction("t", { modified: true })'), null);
-  assert.equal(run('consoleShortcutAction("x")'), null);
+  assert.equal(run('shortcutAction("c")'), 'connect');
+  assert.equal(run('shortcutAction("/")'), 'search');
+  assert.equal(run('shortcutAction("T")'), 'theme');
+  assert.equal(run('shortcutAction("c", { typing: true })'), null);
+  assert.equal(run('shortcutAction("/", { modalOpen: true })'), null);
+  assert.equal(run('shortcutAction("t", { modified: true })'), null);
+  assert.equal(run('shortcutAction("x")'), null);
 });
 
 test('log level filter keeps only matching real log lines', () => {

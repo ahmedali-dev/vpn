@@ -4,6 +4,7 @@
 //! New fields are additive with serde defaults, so profile JSON written by older
 //! builds (without them) still parses under `deny_unknown_fields`.
 
+use super::service::PublicName;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Default, Serialize, Deserialize, Debug)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -49,6 +50,12 @@ pub struct Profile {
     /// True when the profile arguments enable SSH trust-on-first-use
     /// (`-ssh-trust-on-first-use`), so the UI can warn on import.
     pub trust_on_first_use: bool,
+    /// The SNI host in use: null when this kind of server has none, "" when
+    /// the server's own name is used. Derived like the fields above.
+    pub sni: Option<String>,
+    /// True when `sni` is the host of a WebSocket without TLS. It does the
+    /// same job there: the name the network sees.
+    pub sni_is_host: bool,
 }
 
 impl Profile {
@@ -60,6 +67,9 @@ impl Profile {
         let (insecure, trust_on_first_use) = super::service::trust_flags(&self.args);
         self.insecure = insecure;
         self.trust_on_first_use = trust_on_first_use;
+        let name = super::service::public_name(&self.args);
+        self.sni_is_host = matches!(name, Some(PublicName::Host(_)));
+        self.sni = name.map(PublicName::into_inner);
     }
 }
 

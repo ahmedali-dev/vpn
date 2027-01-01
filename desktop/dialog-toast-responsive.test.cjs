@@ -125,12 +125,10 @@ test('toast auto-dismiss fires after ttl and removes the node', () => {
   assert.equal(stack.children.length, 0);
 });
 
-test('modal dialog yields the connection log; log is not a modal', () => {
+test('a dialog counts as modal while it is open', () => {
   const { el, run } = fixture();
-  el('connectionLogDialog').open = true; // fullscreen log showing
   assert.equal(run('modalDialogOpen()'), false);
   run('openDialog($("profileDeleteDialog"), "cancelProfileDelete")');
-  assert.equal(el('connectionLogDialog').open, false, 'log yielded');
-  assert.equal(el('profileDeleteDialog').open, true, 'delete dialog front');
+  assert.equal(el('profileDeleteDialog').open, true);
   assert.equal(run('modalDialogOpen()'), true);
 });

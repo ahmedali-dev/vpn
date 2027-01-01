@@ -7,7 +7,6 @@ pub mod connections;
 pub mod diagnostics;
 pub mod notifications;
 pub mod profiles;
-pub mod recovery;
 pub mod routing;
 pub mod support_bundle;
 pub mod traffic;

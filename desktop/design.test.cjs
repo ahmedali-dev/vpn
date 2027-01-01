@@ -14,7 +14,7 @@ test('stylesheets are complete, ordered, registered and offline', () => {
   assert.deepEqual(fs.readdirSync(path.join(__dirname, 'ui')).filter((n) => n.endsWith('.css')).sort(),
     [...SHEETS].sort());
   const assets = fs.readFileSync(path.join(__dirname, '..', 'src/interfaces/control/assets.rs'), 'utf8');
-  for (const name of SHEETS) assert.ok(assets.includes(`"/${name}"`), name);
+  for (const name of SHEETS) assert.ok(assets.includes(`"${name}"`), name);
   assert.ok(!/https?:\/\/|@import/.test(all), 'no external requests');
 });
 
@@ -31,7 +31,7 @@ test('hidden wins, and it is the only !important', () => {
 test('layering: dialogs, connection log, toasts', () => {
   const d = css['dialogs.css'];
   assert.match(d, /dialog \{[^}]*position: fixed;[^}]*inset: 0;[^}]*z-index: 1000;[^}]*margin: auto;/s);
-  assert.match(d, /#connectionLogDialog \{ z-index: 950;/);
+  assert.match(d, /\.logCard\.isFullScreen \{[^}]*z-index: 950;/);
   assert.match(d, /\.consoleToasts \{[^}]*z-index: 1100;[^}]*pointer-events: none;/s);
   assert.match(d, /\.consoleToast \{[^}]*pointer-events: auto;/s);
   assert.match(d, /@media \(max-width: 640px\)[^}]*dialog[^}]*width: 100vw;[^}]*height: 100dvh;/s);
@@ -57,15 +57,29 @@ test('profile cards: no crushed names, actions pinned to the bottom', () => {
 
 test('command palette markup is wired', () => {
   const html = ui('index.html');
-  for (const id of ['commandPalette', 'commandPaletteInput', 'commandPaletteList', 'commandPaletteNav', 'railSettings'])
+  for (const id of ['commandPalette', 'commandPaletteInput', 'commandPaletteList', 'commandPaletteNav'])
     assert.ok(html.includes(`id="${id}"`), id);
   assert.match(html, /role="listbox"/);
   assert.match(html, /aria-activedescendant/);
 });
 
 test('status panel keeps its titles', () => {
-  assert.match(ui('features', 'navigation.js'), /connectionTitle"\)\.textContent = "Active Tunnel"/);
+  assert.match(ui('features', 'navigation.js'), /function showPage/);
   assert.match(ui('features', 'tunnel-panel.js'), /protected: \{ title: "Connected"/);
+});
+
+test('every element and file the scripts use exists', () => {
+  const html = ui('index.html');
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length, 'no id is used twice');
+  const scripts = [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]);
+  const assets = fs.readFileSync(path.join(__dirname, '..', 'src/interfaces/control/assets.rs'), 'utf8');
+  for (const file of scripts) {
+    assert.ok(assets.includes(`"${file}"`), file + ' is served');
+    for (const [, id] of ui(file).matchAll(/\$\("([\w-]+)"\)/g))
+      assert.ok(ids.includes(id), `${file} uses #${id}`);
+  }
+  for (const file of JSON.parse(ui('script-manifest.json'))) assert.ok(scripts.includes(file), file);
 });
 
 test('palette fuzzy search ranks real actions', () => {
@@ -84,7 +98,7 @@ test('palette fuzzy search ranks real actions', () => {
 });
 
 test('log blocks parse real lines and copy per line', () => {
-  const dash = ui('features','dashboard.js');
+  const dash = ui('features','live-log.js');
   assert.match(ui('features','log-view.js'), /function parseLogLine/);
   assert.match(dash, /logBlock/); assert.match(dash, /logCopy/);
   assert.match(dash, /Copy this log line/);
@@ -93,4 +107,19 @@ test('log blocks parse real lines and copy per line', () => {
 test('the desktop package and the engine have the same version', () => {
   const cargo = fs.readFileSync(path.join(__dirname,'..','Cargo.toml'),'utf8').match(/^version = "([^"]+)"/m)[1];
   assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname,'package.json'),'utf8')).version, cargo);
+});
+
+test('Ocean has no pink, and its texts are easy to read', () => {
+  const block = (selector) => Object.fromEntries([...css['tokens.css'].split(`\n${selector} {`)[1].split('}')[0]
+    .matchAll(/(--[\w-]+): (#[0-9a-f]{6});/g)].map((m) => [m[1], m[2]]));
+  const light = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4))
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const contrast = (a, b) => { const [x, y] = [light(a), light(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+  for (const selector of ['html[data-ui-theme="ocean"]', 'html[data-ui-theme="ocean"][data-theme="dark"]']) {
+    const c = block(selector), red = parseInt(c['--sni'].slice(1, 3), 16), green = parseInt(c['--sni'].slice(3, 5), 16);
+    assert.ok(red < green, 'the SNI colour is aqua');
+    for (const text of ['--sni', '--ink', '--muted', '--amber']) assert.ok(contrast(c[text], c['--sni-soft']) >= 4.5, `${selector} ${text}`);
+    for (const text of ['--ink', '--muted']) assert.ok(contrast(c[text], c['--soft']) >= 4.5, `${selector} ${text}`);
+  }
 });

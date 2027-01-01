@@ -9,12 +9,14 @@ use super::helper::close_helper;
 use super::helper::helper_request;
 use super::helper::mirror_logs;
 use super::helper::valid_helper;
-use super::http::Reconnect;
+use super::http::{Reconnect, Start};
 use crate::config::Config;
+use crate::features::profiles::service;
 use crate::logging;
 use crate::runtime::Reporter;
 use crate::runtime::Session;
 use crate::runtime::is_admin;
+use crate::runtime::server::{MAX_BACKUPS, Server, ServerArgs};
 use crate::store::Store;
 use anyhow::Context;
 use anyhow::Result;
@@ -36,6 +38,26 @@ const RECONNECT_OPTIONS: [(&str, &str); 3] = [
     ("reconnect-interval-ms", "reconnectIntervalMs"),
     ("reconnect-max-delay-ms", "reconnectMaxDelayMs"),
 ];
+
+/// F-2 fail-fast: in the elevated helper, profile-supplied core paths must
+/// resolve inside the bundled core locations. `find_core` enforces this again
+/// when it starts one; here the user gets the refusal before a session starts.
+fn check_cores(c: &Config) -> Result<()> {
+    let sing_box =
+        c.mode() != "ssh" && c.get("v2ray-config", "").is_empty() && c.protocol()?.uses_sing_box();
+    if c.tun() || sing_box {
+        crate::core::find_core(c.get("tun-binary", ""), &["sing-box"])?;
+    }
+    if c.mode() != "ssh" && !sing_box {
+        let names: &[&str] = if c.mode() == "v2ray" {
+            &["v2ray", "xray"]
+        } else {
+            &["xray"]
+        };
+        crate::core::find_core(c.get("v2ray-binary", ""), names)?;
+    }
+    Ok(())
+}
 
 impl Control {
     pub fn new(
@@ -220,82 +242,47 @@ impl Control {
         }
         Ok(())
     }
-    pub(super) async fn start(&self, mut args: Vec<String>) -> Result<()> {
-        let mut c = Config::parse(&args)?;
-        // App-wide reconnect settings; a value set on the profile wins.
-        if !self.helper_only {
-            let prefs = crate::runtime::lock_poison_tolerant(&self.store)
-                .as_ref()
-                .and_then(|store| store.prefs().ok())
-                .unwrap_or_default();
-            let own = RECONNECT_OPTIONS.map(|(flag, _)| {
-                c.flags
-                    .contains_key(flag)
-                    .then(|| c.number(flag, 0).unwrap_or(0))
-            });
-            *crate::runtime::lock_poison_tolerant(&self.profile_reconnect) = own;
-            for (flag, key) in RECONNECT_OPTIONS {
-                if let Some(value) = prefs[key].as_u64().filter(|n| *n > 0)
-                    && !c.flags.contains_key(flag)
-                {
-                    args.extend([format!("-{flag}"), value.to_string()]);
-                }
-            }
-            c = Config::parse(&args)?;
+    pub(super) async fn start(&self, request: Start) -> Result<()> {
+        let mut first = ServerArgs {
+            id: request.id,
+            name: request.name,
+            args: request.args,
+        };
+        let mut backups = request.backups;
+        if self.helper_only {
+            ensure!(backups.len() <= MAX_BACKUPS, "too many backup servers");
+        } else {
+            ensure!(
+                backups.is_empty(),
+                "backups are chosen from the saved servers"
+            );
+            self.add_app_settings(&mut first.args)?;
+            self.add_known_key(&mut first.args)?;
+            backups = self.backup_servers(&mut first)?;
         }
-        // First-use trust is only as good as its memory: enforce the key
-        // accepted by an earlier session.
-        if !self.helper_only
-            && c.mode() == "ssh"
-            && c.boolean("ssh-trust-on-first-use")
-            && c.get("ssh-host-key", "").is_empty()
-            && c.get("ssh-remembered-key", "").is_empty()
-        {
-            let known = crate::runtime::lock_poison_tolerant(&self.store)
-                .as_ref()
-                .and_then(|store| {
-                    store
-                        .remembered_host_key(c.get("H", ""), c.number("P", 0).ok()? as u16)
-                        .ok()?
-                });
-            if let Some(key) = known {
-                args.extend(["-ssh-remembered-key".into(), key]);
-                c = Config::parse(&args)?;
-            }
-        }
-        ensure!(!c.boolean("ui"), "nested control servers are forbidden");
+        let servers = std::iter::once(&first)
+            .chain(&backups)
+            .map(Server::parse)
+            .collect::<Result<Vec<_>>>()?;
+        let chosen = &servers[0].config;
         ensure!(
-            !self.helper_only || c.tun(),
+            !self.helper_only || chosen.tun(),
             "privileged helper only accepts full-device connections"
         );
-        // F-2 fail-fast: in the elevated helper, profile-supplied core paths
-        // must resolve inside the bundled core locations. find_core enforces
-        // this again at spawn time; checking here gives the user the refusal
-        // before a session starts instead of mid-attempt.
         if self.helper_only || is_admin() {
-            if c.tun() {
-                crate::core::find_core(c.get("tun-binary", ""), &["sing-box"])?;
-            }
-            let quic = c.mode() != "ssh"
-                && c.get("v2ray-config", "").is_empty()
-                && c.protocol()?.is_quic();
-            if quic {
-                crate::core::find_core(c.get("tun-binary", ""), &["sing-box"])?;
-            } else if c.mode() != "ssh" {
-                let names: &[&str] = if c.mode() == "v2ray" {
-                    &["v2ray", "xray"]
-                } else {
-                    &["xray"]
-                };
-                crate::core::find_core(c.get("v2ray-binary", ""), names)?;
+            for server in &servers {
+                check_cores(&chosen.with_server_of(&server.config))?;
             }
         }
-        if c.tun() && !is_admin() {
+        if chosen.tun() && !is_admin() {
             let url = self
                 .helper_url()
                 .await
                 .context("authorize the administrator helper for full-device routing")?;
-            helper_request(&url, "start", Some(json!({"args":args}))).await?;
+            let request = json!({
+                "args": first.args, "id": first.id, "name": first.name, "backups": backups,
+            });
+            helper_request(&url, "start", Some(request)).await?;
             return Ok(());
         }
         let mut session = self.session.lock().await;
@@ -306,10 +293,104 @@ impl Control {
         if let Some(helper) = self.helper.lock().await.take() {
             close_helper(helper).await;
         }
-        let report = Reporter::persistent_in(&self.log_dir()?, &c);
+        let report = Reporter::persistent_in(&self.log_dir()?, chosen);
         *crate::runtime::lock_poison_tolerant(&self.helper_failure) = None;
-        *session = Some(Session::start_with_report(c, report));
+        *session = Some(Session::start_with_backups(servers, report));
         Ok(())
+    }
+    /// App-wide connection settings; a value set on the profile wins.
+    fn add_app_settings(&self, args: &mut Vec<String>) -> Result<()> {
+        let c = Config::parse(args)?;
+        let prefs = crate::runtime::lock_poison_tolerant(&self.store)
+            .as_ref()
+            .and_then(|store| store.prefs().ok())
+            .unwrap_or_default();
+        let own = RECONNECT_OPTIONS.map(|(flag, _)| {
+            c.flags
+                .contains_key(flag)
+                .then(|| c.number(flag, 0).unwrap_or(0))
+        });
+        *crate::runtime::lock_poison_tolerant(&self.profile_reconnect) = own;
+        for (flag, key) in RECONNECT_OPTIONS {
+            if let Some(value) = prefs[key].as_u64().filter(|n| *n > 0)
+                && !c.flags.contains_key(flag)
+            {
+                args.extend([format!("-{flag}"), value.to_string()]);
+            }
+        }
+        if prefs["afterRetryLimit"] == "block" && !c.flags.contains_key("after-retry-limit") {
+            args.extend(["-after-retry-limit".into(), "block".into()]);
+        }
+        Ok(())
+    }
+    /// First-use trust is only as good as its memory: enforce the key accepted
+    /// by an earlier session.
+    pub(super) fn add_known_key(&self, args: &mut Vec<String>) -> Result<()> {
+        let c = Config::parse(args)?;
+        if c.mode() != "ssh"
+            || !c.boolean("ssh-trust-on-first-use")
+            || !c.get("ssh-host-key", "").is_empty()
+            || !c.get("ssh-remembered-key", "").is_empty()
+        {
+            return Ok(());
+        }
+        let port = c.number("P", 0)? as u16;
+        let known = crate::runtime::lock_poison_tolerant(&self.store)
+            .as_ref()
+            .and_then(|store| store.remembered_host_key(c.get("H", ""), port).ok()?);
+        if let Some(key) = known {
+            args.extend(["-ssh-remembered-key".into(), key]);
+        }
+        Ok(())
+    }
+    /// The servers that take over when `first` stays down, if the user wants
+    /// that. Also fills in the name of `first`.
+    fn backup_servers(&self, first: &mut ServerArgs) -> Result<Vec<ServerArgs>> {
+        let (profiles, checks, wanted) = {
+            let guard = crate::runtime::lock_poison_tolerant(&self.store);
+            let Some(store) = guard.as_ref() else {
+                return Ok(Vec::new());
+            };
+            (
+                store.list()?,
+                store.checks()?,
+                store.prefs()?["failoverEnabled"] == true,
+            )
+        };
+        let Some(chosen) = profiles.iter().find(|p| p.id == first.id) else {
+            return Ok(Vec::new());
+        };
+        first.name = chosen.name.clone();
+        if !wanted {
+            return Ok(Vec::new());
+        }
+        let refused = |id: i64| {
+            checks
+                .get(&id.to_string())
+                .is_some_and(|check| check["login"] == "rejected")
+        };
+        let mut backups = Vec::new();
+        for profile in service::backups(chosen, &profiles, refused) {
+            let mut args = profile.args.clone();
+            self.add_known_key(&mut args)?;
+            // The helper runs as another user and would look in its own home.
+            if profile.mode == "ssh"
+                && !args.iter().any(|arg| arg == "-ssh-known-hosts")
+                && let Some(home) = dirs::home_dir()
+            {
+                let known_hosts = home.join(".ssh/known_hosts");
+                args.extend([
+                    "-ssh-known-hosts".into(),
+                    known_hosts.to_string_lossy().into(),
+                ]);
+            }
+            backups.push(ServerArgs {
+                id: profile.id,
+                name: profile.name.clone(),
+                args,
+            });
+        }
+        Ok(backups)
     }
     pub(super) async fn attach(&self, raw: &str) -> Result<()> {
         ensure!(!self.helper_only, "helpers cannot attach another helper");

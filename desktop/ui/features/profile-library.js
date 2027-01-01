@@ -66,6 +66,13 @@ function dismissToast(toast) {
   const timer = setTimeout(remove, 220);
   timer?.unref?.();
 }
+/* A problem that lasts is reported again and again; it is shown once. */
+let shownProblem = "";
+function showProblem(text) {
+  if (text === shownProblem) return;
+  shownProblem = text;
+  if (text) showToast(text, "error");
+}
 function showToast(message, kind = "info") {
   try {
     if (!document.createElement) return null;
@@ -102,7 +109,8 @@ function showToast(message, kind = "info") {
     // Force reflow so the entrance transition runs from the hidden state.
     void toast.offsetWidth;
     toast.classList?.add?.("toastShown");
-    const ttl = kind === "error" ? 6000 : 3500;
+    // Long messages stay longer, so they can be read to the end.
+    const ttl = Math.max(kind === "error" ? 6000 : 3500, String(message).length * 60);
     toast._toastTimer = setTimeout(() => dismissToast(toast), ttl);
     toast._toastTimer?.unref?.();
     toast.addEventListener?.("mouseenter", () => {
@@ -133,7 +141,13 @@ function profileDetails(p) {
     port = get("-P") || "443",
     network = "SSH over TLS",
     sni = get("-S");
-  if (p.mode !== "ssh") {
+  if (p.mode === "wireguard") {
+    const endpoint = /^\s*Endpoint\s*=\s*(.+):(\d+)\s*$/im.exec(get("-wg-config"));
+    server = endpoint?.[1] || "WireGuard server";
+    port = endpoint?.[2] || "";
+    network = "WireGuard";
+    sni = "";
+  } else if (p.mode !== "ssh") {
     server = "Imported connection";
     network = "Xray";
     sni = get("-v2ray-sni");
@@ -253,10 +267,6 @@ function renderProfiles() {
     quickRoutingOverride = null;
   }
   cards.replaceChildren();
-  $("profileCount").textContent =
-    usableProfiles.length +
-    " saved connection" +
-    (savedProfiles.length === 1 ? "" : "s");
   const query = $("searchProfiles").value.trim().toLowerCase();
   // Search, groups and sorting only help once there is something to search.
   const tools = document.getElementById("libraryTools");
@@ -269,16 +279,16 @@ function renderProfiles() {
     const d = profileDetails(p);
     const filterOk = profileFilter === "all" ||
       (profileFilter === "favorites" ? isFavoriteProfile(p)
-        : profileFilter === "ssh" ? p.mode === "ssh" : p.mode !== "ssh");
+        : p.mode === profileFilter);
     const groupOk = !profileGroupFilter || (p.group || "") === profileGroupFilter;
-    const haystack = [p.name, d.server, p.group || "", p.mode === "ssh" ? "ssh" : "v2ray xray"]
+    const haystack = [p.name, d.server, p.group || "", p.mode === "xray" ? "v2ray xray" : p.mode]
       .join(" ").toLowerCase();
     return filterOk && groupOk && haystack.includes(query);
   }), profileSortMode, recent);
   try {
     const count = $("profileMatchCount");
     if (count) count.textContent = query || profileFilter !== "all" || profileGroupFilter
-      ? `${matches.length} of ${usableProfiles.length} profiles match`
+      ? `${matches.length} of ${usableProfiles.length} servers match`
       : "";
     const clear = $("clearProfileSearch");
     if (clear) clear.hidden = !$("searchProfiles").value;
@@ -288,12 +298,12 @@ function renderProfiles() {
     empty.className = "emptyProfiles";
     const strong = document.createElement("strong");
     strong.textContent = savedProfiles.length
-      ? "No matching profiles"
-      : "No saved profiles yet";
+      ? "No matching servers"
+      : "No servers yet";
     const hint = document.createElement("span");
     hint.textContent = savedProfiles.length
       ? "Try another search or filter."
-      : "Add an SSH or V2Ray profile to get started.";
+      : "Add an SSH, Xray or WireGuard server to get started.";
     empty.append(strong, hint);
     // v8.2: empty / no-results states always offer the next action.
     const emptyActions = document.createElement("div");
@@ -322,9 +332,8 @@ function renderProfiles() {
         $("searchProfiles").focus?.({ preventScroll: true });
       });
     } else {
-      addEmptyButton("Add SSH profile", "primary", () => newProfile("ssh"));
-      addEmptyButton("Add V2Ray profile", "secondary", () => newProfile("xray"));
-      addEmptyButton("Import profile", "secondary", () => openImportDialog());
+      addEmptyButton("Add a server", "primary", () => newProfile("ssh"));
+      addEmptyButton("Import", "secondary", () => openImportDialog());
     }
     empty.append(emptyActions);
     cards.append(empty);
@@ -349,21 +358,14 @@ function renderProfiles() {
     pick.textContent = p.name;
     pick.title = p.name;
     pick.setAttribute("aria-pressed", String(p.id === selectedProfileId));
-    pick.onclick = () => {
-      if (isRunning() || busy) return;
-      selectedProfileId = p.id;
-      quickRoutingOverride = null;
-      rememberRecentProfile(p.id);
-      renderProfiles();
-    };
+    pick.onclick = () => chooseServer(p.id);
     title.querySelector("h3").append(pick);
-    title.querySelector("p").textContent = d.server + ":" + d.port;
-    title.querySelector("p").title = d.server + ":" + d.port;
-    title.querySelector(".profileMode").innerHTML =
-      actionIcon(p.mode === "ssh" ? "ssh" : "network") +
-      "<span>" +
-      profileKind(p) +
-      "</span>";
+    title.querySelector("p").textContent = [d.server, d.port].filter(Boolean).join(":");
+    title.querySelector("p").title = title.querySelector("p").textContent;
+    const mode = title.querySelector(".profileMode"), kind = document.createElement("span");
+    mode.innerHTML = actionIcon(p.mode === "ssh" ? "ssh" : "network");
+    kind.textContent = profileKind(p);
+    mode.append(kind);
     title.querySelector(".cardStatus").textContent = selected
       ? "● " + connectionState[0].toUpperCase() + connectionState.slice(1)
       : "";
@@ -372,8 +374,7 @@ function renderProfiles() {
       : p.id === selectedProfileId
         ? "selected"
         : "ready";
-    const serverChip = typeof serverStatusChip === "function" && serverStatusChip(p);
-    if (serverChip && !selected) title.querySelector(".cardTop").append?.(serverChip);
+    title.querySelector(".cardTop").append?.(serverCheckChip(p));
     // v8.2: badges are individual chips; latency is colour-coded
     // (good <80ms, ok <180ms, slow otherwise) with the number always shown.
     const badges = [];
@@ -395,20 +396,6 @@ function renderProfiles() {
       }
       card.dataset.badges = badges.map((b) => b.text).join(" · ");
       card._badgeLine = badgeLine;
-    }
-    const meta = document.createElement("div");
-    meta.className = "cardMeta";
-    for (const [label, value] of [
-      ["TRANSPORT", d.network],
-      ["TLS SNI", d.sni || "Automatic"],
-      ...(p.group ? [["GROUP", p.group]] : []),
-    ]) {
-      const item = document.createElement("span");
-      item.textContent = label;
-      const valueNode = document.createElement("strong");
-      valueNode.textContent = value;
-      item.append(valueNode);
-      meta.append(item);
     }
     const actions = document.createElement("div");
     actions.className = "profileCardActions";
@@ -432,55 +419,7 @@ function renderProfiles() {
     del.className = "textbutton danger";
     del.type = "button";
     del.innerHTML = actionIcon("trash") + "<span>Delete</span>";
-    del.onclick = async () => {
-      const connected = activeProfileId === p.id && isRunning();
-      if (!(await confirmProfileDelete(p.name, connected))) return;
-      del.disabled = true;
-      try {
-        showOperationMessage(
-          connected
-            ? `Disconnecting “${p.name}” before deleting…`
-            : `Deleting “${p.name}” from this device…`,
-        );
-        if (connected) {
-          await api("stop", {});
-          for (let attempt = 0; attempt < 12 && isRunning(); attempt++) {
-            await new Promise((resolve) => setTimeout(resolve, 250));
-            await poll();
-          }
-          if (isRunning())
-            throw new Error("The connection is still stopping. The profile was not deleted; wait for disconnect and retry.");
-        }
-        await api("profiles/delete", { id: p.id });
-        if (activeProfileId === p.id) activeProfileId = 0;
-        if (currentProfileId === p.id) currentProfileId = 0;
-        if (selectedProfileId === p.id) selectedProfileId = 0;
-        try {
-          const recent = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]");
-          localStorage.setItem(
-            "tunnelnest.recentProfiles",
-            JSON.stringify(recent.filter((id) => Number(id) !== Number(p.id))),
-          );
-          if (Number(localStorage.getItem("tunnelnest.lastProfileId") || 0) === Number(p.id))
-            localStorage.removeItem("tunnelnest.lastProfileId");
-        } catch {}
-        await loadProfiles();
-        // Whatever is selected now (next recent/first) becomes the
-        // remembered profile, so a relaunch opens on the same server.
-        if (selectedProfileId) rememberRecentProfile(selectedProfileId);
-        showOperationMessage(`“${p.name}” deleted from this device.`, "success");
-        try {
-          const next = document.querySelector?.('#profileCards [data-action="delete"]') ||
-            $("searchProfiles");
-          next?.focus?.({ preventScroll: true });
-        } catch {}
-      } catch (e) {
-        const reason = typeof e === "string" ? e : e?.message || "Unexpected error. Please retry.";
-        showOperationMessage(`Could not delete “${p.name}”: ${reason}`, "error");
-      } finally {
-        del.disabled = false;
-      }
-    };
+    del.onclick = () => deleteProfile(p, del);
     const share = document.createElement("button");
     share.className = "secondary";
     share.type = "button";
@@ -517,7 +456,7 @@ function renderProfiles() {
     actions.append(run, star, ...profileMenu(p, [edit, share, del]));
     card.append(title);
     if (card._badgeLine) card.append(card._badgeLine);
-    card.append(meta, actions);
+    card.append(actions);
     if (activeProfileId === p.id) {
       const failure = profileFailure(latestStatus, connectionState);
       if (failure?.reason) {
@@ -538,7 +477,8 @@ function renderProfiles() {
   updateDashboard();
 }
 function profileKind(p) {
-  if (p.mode === "ssh") return "SSH / TLS";
+  if (p.mode === "ssh") return "SSH";
+  if (p.mode === "wireguard") return "WireGuard";
   const args = p.args || [], at = args.indexOf("-v2ray-link");
   const scheme = String(at < 0 ? "" : args[at + 1]).split(":")[0].toLowerCase();
   return { vless: "VLESS", vmess: "VMess", trojan: "Trojan", ss: "Shadowsocks", hysteria2: "Hysteria2", hy2: "Hysteria2", tuic: "TUIC" }[scheme] || "V2Ray";
@@ -590,9 +530,59 @@ document.addEventListener?.("click", (event) => {
   document.querySelectorAll(".moreActions").forEach((more) => more.setAttribute("aria-expanded", "false"));
 });
 /* Opens a saved profile in the editor, optionally at one field. */
-function editProfile(p, field) {
+/* Asks first. A running server is disconnected before it is deleted. */
+async function deleteProfile(p, button) {
+  const connected = activeProfileId === p.id && isRunning();
+  if (!(await confirmProfileDelete(p.name, connected))) return;
+  button.disabled = true;
+  try {
+    showOperationMessage(
+      connected
+        ? `Disconnecting “${p.name}” before deleting…`
+        : `Deleting “${p.name}” from this device…`,
+    );
+    if (connected) {
+      await api("stop", {});
+      for (let attempt = 0; attempt < 12 && isRunning(); attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        await poll();
+      }
+      if (isRunning())
+        throw new Error("The connection is still stopping. The profile was not deleted; wait for disconnect and retry.");
+    }
+    await api("profiles/delete", { id: p.id });
+    if (activeProfileId === p.id) activeProfileId = 0;
+    if (currentProfileId === p.id) currentProfileId = 0;
+    if (selectedProfileId === p.id) selectedProfileId = 0;
+    try {
+      const recent = JSON.parse(localStorage.getItem("tunnelnest.recentProfiles") || "[]");
+      localStorage.setItem(
+        "tunnelnest.recentProfiles",
+        JSON.stringify(recent.filter((id) => Number(id) !== Number(p.id))),
+      );
+      if (Number(localStorage.getItem("tunnelnest.lastProfileId") || 0) === Number(p.id))
+        localStorage.removeItem("tunnelnest.lastProfileId");
+    } catch {}
+    await loadProfiles();
+    // Whatever is selected now (next recent/first) becomes the
+    // remembered profile, so a relaunch opens on the same server.
+    if (selectedProfileId) rememberRecentProfile(selectedProfileId);
+    showOperationMessage(`“${p.name}” deleted from this device.`, "success");
+    try {
+      const next = document.querySelector?.('#profileCards [data-action="delete"]') ||
+        $("searchProfiles");
+      next?.focus?.({ preventScroll: true });
+    } catch {}
+  } catch (e) {
+    const reason = typeof e === "string" ? e : e?.message || "Unexpected error. Please retry.";
+    showOperationMessage(`Could not delete “${p.name}”: ${reason}`, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+async function editProfile(p, field) {
   if (p.locked) return;
-  if ($("connectionView").open && currentProfileId !== p.id && !confirmDiscardEditor()) return;
+  if (currentProfileId !== p.id && editorHasChanges() && !(await confirmDiscardEditor())) return;
   currentProfileId = p.id;
   applyArgs(p.args);
   $("profileName").value = p.name;
@@ -611,7 +601,18 @@ async function switchProfile(p) {
       ? `Switching to “${p.name}”. Traffic uses your normal connection for a moment.`
       : `Switching to “${p.name}”…`,
   );
+  await reconnectWith(p);
+}
+/* Connects again, with full-device VPN as it is now: protection must never
+   end only because the server or its SNI host changed. */
+async function reconnectWith(p) {
+  const tun = latestStatus?.tunActive === true || lastStartedArgs.includes("-tun");
   await stopConnection();
+  if (isRunning()) return;
+  if (tun) {
+    selectedProfileId = p.id; // choosing another server resets the override
+    quickRoutingOverride = true;
+  }
   await runProfile(p);
 }
 async function runProfile(p) {
@@ -626,7 +627,7 @@ async function runProfile(p) {
     if ($("sessionOnly")) $("sessionOnly").checked = true;
     showEditor();
     $("error").textContent =
-      "Enter SSH credentials or paste the protocol link again; credentials were not saved between sessions.";
+      "Enter the login or paste the link again; it was not saved between sessions.";
     return;
   }
   if (selected && isRunning()) {
@@ -653,6 +654,7 @@ async function loadProfiles() {
     $("legacyNotice").hidden = !legacy.pending;
     $("legacyCount").textContent = legacy.count ? `${legacy.count} old encrypted profile${legacy.count === 1 ? "" : "s"} found.` : "Old vault data found.";
     savedProfiles = (await api("profiles")) || [];
+    await loadServerChecks();
     // Restore the last used/selected server (backend copy first, so it
     // survives closing the app; localStorage only as a fallback).
     if (!savedProfiles.some((p) => p.id === selectedProfileId && !p.locked)) {
@@ -664,7 +666,7 @@ async function loadProfiles() {
     }
     renderProfiles();
   } catch (e) {
-    $("pageError").textContent = "Profiles unavailable: " + e.message;
+    showProblem("The saved servers could not be read: " + e.message);
   }
 }
 $("removeLegacyProfiles").onclick = () => openDialog($("legacyDeleteDialog"), "cancelLegacyRemoval");
@@ -681,13 +683,11 @@ $("confirmLegacyRemoval").onclick = async () => {
   } finally { $("confirmLegacyRemoval").disabled = false; }
 };
 $("dismissOperationFeedback").onclick = hideOperationMessage;
-$("profilesNav").onclick = showProfiles;
-$("newProfileNav").onclick = () => toggleProfileActions();
 $("saveProfile").onclick = async () => {
   if ($("saveProfile").disabled) return;
   if (Object.keys(validateEditor()).length) return;
   const values = args();
-  const fragmentName = $("mode").value !== "ssh" ? linkFragmentName($("link").value) : "";
+  const fragmentName = $("mode").value === "xray" ? linkFragmentName($("link").value) : "";
   const name = $("profileName").value.trim() || fragmentName ||
     profileServerAddress(values) || "New connection";
   $("profileName").value = name;
@@ -704,8 +704,9 @@ $("saveProfile").onclick = async () => {
       args: values,
     });
     currentProfileId = p.id;
-    selectedProfileId = p.id;
+    if (!isRunning()) selectedProfileId = p.id;
     rememberRecentProfile(p.id);
+    rememberHost(p.sni);
     editorBaseline = null;
     editorUserEdited = false;
     await loadProfiles();

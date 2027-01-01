@@ -29,6 +29,7 @@ function refreshTrust() {
     configured_pin: "TLS: configured certificate pin",
     reality_key: "REALITY: configured server key",
     not_enabled: "TLS: disabled",
+    wireguard_key: "WireGuard: server key from your file",
   };
   const ssh = {
     session_only: "SSH: first key accepted, remembered from now on",

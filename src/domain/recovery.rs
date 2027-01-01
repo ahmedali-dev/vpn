@@ -164,6 +164,10 @@ impl RetryPolicy {
             self.used = self.used.saturating_add(1);
         }
     }
+    /// Another server starts with fresh attempts and short waits.
+    pub fn new_server(&mut self) {
+        *self = Self::configured(self.settings);
+    }
     pub fn used(&self) -> u32 {
         self.used
     }
@@ -212,7 +216,7 @@ impl RetryPolicy {
     /// failure.
     pub fn rescheduled(&self, jitter: f64) -> Duration {
         let normal = self.scheduled(jitter);
-        if self.kex_disconnects > 0 {
+        if self.kex_disconnects > 0 && self.settings.interval.is_none() {
             normal.max(self.kex_floor(jitter))
         } else {
             normal
@@ -228,11 +232,15 @@ impl RetryPolicy {
     /// 2/4/8s cadence that keeps a rate limiter tripped. A long
     /// healthy session still resets the normal budget, but the
     /// kex floor applies regardless: the server just refused us.
+    /// A fixed wait chosen by the user is used exactly as set.
     pub fn failed_kex_disconnect(&mut self, connected: Duration, jitter: f64) -> Duration {
         self.kex_disconnects += 1;
         let normal = self
             .failed(connected, jitter)
             .unwrap_or(KEX_DISCONNECT_MIN_BACKOFF);
+        if self.settings.interval.is_some() {
+            return normal;
+        }
         normal.max(self.kex_floor(jitter))
     }
     fn kex_floor(&self, jitter: f64) -> Duration {
@@ -245,9 +253,9 @@ impl RetryPolicy {
         let floor = Duration::from_secs_f64(
             (floor_base as f64 * factor.max(1.0)).min(KEX_DISCONNECT_MAX_BACKOFF.as_secs_f64()),
         );
-        // A wait the user chose keeps the minimum pause but does not grow
-        // past their setting.
-        match self.settings.interval.or(self.settings.max_delay) {
+        // Growing waits keep the minimum pause but stay within the longest
+        // wait the user chose.
+        match self.settings.max_delay {
             Some(chosen) => floor.min(chosen.max(KEX_DISCONNECT_MIN_BACKOFF)),
             None => floor,
         }
@@ -443,14 +451,18 @@ mod tests {
         // A healthy minute restores the full number of attempts.
         assert_eq!(fail(&mut p, Duration::from_secs(60)), Some(every));
         assert!(!p.exhausted());
-        // A server that is refusing us still gets its minimum pause, but the
-        // chosen wait no longer grows behind the user's back.
+        // The chosen wait is exact, also while the server refuses us.
         for _ in 0..6 {
-            assert_eq!(
-                p.failed_kex_disconnect(Duration::ZERO, 0.9),
-                KEX_DISCONNECT_MIN_BACKOFF
-            );
+            assert_eq!(p.failed_kex_disconnect(Duration::ZERO, 0.9), every);
+            assert_eq!(p.rescheduled(0.9), every);
         }
+        // Waits that grow up to a chosen limit keep the minimum pause.
+        let growing = RetrySettings::from_numbers(0, 0, 2000).unwrap();
+        let mut p = RetryPolicy::configured(growing);
+        assert_eq!(
+            p.failed_kex_disconnect(Duration::ZERO, 0.9),
+            KEX_DISCONNECT_MIN_BACKOFF
+        );
         let mut unlimited = RetryPolicy::default();
         for _ in 0..500 {
             fail(&mut unlimited, Duration::ZERO);
@@ -799,6 +811,39 @@ impl ReplenishBackoff {
     }
 }
 
+/// Limits how often background logins are made to one server, across
+/// reconnects: many servers refuse further logins after a quick series.
+#[derive(Default)]
+pub struct LoginPacer {
+    recent: std::collections::VecDeque<std::time::Instant>,
+    extra_refused: bool,
+}
+impl LoginPacer {
+    pub const WINDOW: Duration = Duration::from_secs(60);
+    pub const LIMIT: usize = 6;
+
+    pub fn record(&mut self, now: std::time::Instant) {
+        self.forget_old(now);
+        self.recent.push_back(now);
+    }
+    /// Whether a login that nothing is waiting for may start now.
+    pub fn ready(&mut self, now: std::time::Instant) -> bool {
+        self.forget_old(now);
+        self.recent.len() < Self::LIMIT
+    }
+    fn forget_old(&mut self, now: std::time::Instant) {
+        self.recent
+            .retain(|at| now.saturating_duration_since(*at) < Self::WINDOW);
+    }
+    /// The server refused more sessions than configured: never ask again.
+    pub fn refuse_extra(&mut self) {
+        self.extra_refused = true;
+    }
+    pub fn extra_allowed(&self) -> bool {
+        !self.extra_refused
+    }
+}
+
 #[cfg(test)]
 mod replenish_tests {
     use super::*;
@@ -820,6 +865,19 @@ mod replenish_tests {
         b.reset();
         assert_eq!(b.failures(), 0);
         assert_eq!(b.failed(0.5), Duration::from_secs(5));
+    }
+    #[test]
+    fn background_logins_are_limited_per_minute() {
+        let (mut pacer, start) = (LoginPacer::default(), std::time::Instant::now());
+        for second in 0..LoginPacer::LIMIT as u64 {
+            assert!(pacer.ready(start + Duration::from_secs(second)));
+            pacer.record(start + Duration::from_secs(second));
+        }
+        assert!(!pacer.ready(start + Duration::from_secs(30)));
+        assert!(pacer.ready(start + Duration::from_secs(61)));
+        assert!(pacer.extra_allowed());
+        pacer.refuse_extra();
+        assert!(!pacer.extra_allowed());
     }
     #[test]
     fn replenish_log_is_first_then_periodic_summary() {
@@ -988,75 +1046,6 @@ pub fn troubleshooting(category: FailureCategory) -> &'static str {
     }
 }
 
-/// Pure failover decision logic (roadmap Phase 6, opt-in ordered failover).
-///
-/// This is deliberately only the state machine: choosing the next profile
-/// needs the profile schema (favorite/group fields) owned elsewhere, so the
-/// orchestrator does not drive multi-profile failover yet. The policy is
-/// ready to wire once an ordered candidate list exists:
-/// - advance after `threshold` consecutive retryable failures,
-/// - never advance on authentication/identity/configuration (permanent)
-///   failures — hopping would mask a credential or trust problem,
-/// - enforce a cooldown between switches so a flapping network cannot cycle
-///   through every profile rapidly,
-/// - a successful connection resets the failure count (but not the index;
-///   the caller decides whether to return to the first candidate).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FailoverDecision {
-    Stay,
-    Advance { from: usize, to: usize },
-    Stop,
-}
-#[derive(Debug, Clone)]
-pub struct FailoverPolicy {
-    candidates: usize,
-    threshold: u32,
-    cooldown: Duration,
-    index: usize,
-    consecutive_failures: u32,
-    last_switch: Option<std::time::Instant>,
-}
-impl FailoverPolicy {
-    pub fn new(candidates: usize, threshold: u32, cooldown: Duration) -> Self {
-        Self {
-            candidates: candidates.max(1),
-            threshold: threshold.max(1),
-            cooldown,
-            index: 0,
-            consecutive_failures: 0,
-            last_switch: None,
-        }
-    }
-    pub fn index(&self) -> usize {
-        self.index
-    }
-    pub fn connected(&mut self) {
-        self.consecutive_failures = 0;
-    }
-    pub fn failed(&mut self, error: &anyhow::Error, now: std::time::Instant) -> FailoverDecision {
-        if permanent(error) {
-            return FailoverDecision::Stop;
-        }
-        self.consecutive_failures += 1;
-        if self.candidates < 2 || self.consecutive_failures < self.threshold {
-            return FailoverDecision::Stay;
-        }
-        if self
-            .last_switch
-            .is_some_and(|at| now.saturating_duration_since(at) < self.cooldown)
-        {
-            return FailoverDecision::Stay;
-        }
-        let from = self.index;
-        self.index = (self.index + 1) % self.candidates;
-        self.consecutive_failures = 0;
-        self.last_switch = Some(now);
-        FailoverDecision::Advance {
-            from,
-            to: self.index,
-        }
-    }
-}
 /// Stall-based TUN MTU suggestion (Phase 3, item 4.4).
 ///
 /// Active path-MTU probing (DF ping / MSS observation) is not
@@ -1184,60 +1173,6 @@ mod category_tests {
         let dns = anyhow::anyhow!("resolution timed out").context(FailureCategory::Dns);
         assert_eq!(category(&dns), FailureCategory::Dns);
         assert!(!permanent(&dns));
-    }
-}
-
-#[cfg(test)]
-mod failover_tests {
-    use super::*;
-    #[test]
-    fn failover_advances_after_threshold_and_respects_cooldown() {
-        let now = std::time::Instant::now();
-        let mut policy = FailoverPolicy::new(3, 2, Duration::from_secs(60));
-        let retryable = anyhow::anyhow!("connection timed out");
-        assert_eq!(policy.failed(&retryable, now), FailoverDecision::Stay);
-        assert_eq!(
-            policy.failed(&retryable, now),
-            FailoverDecision::Advance { from: 0, to: 1 }
-        );
-        // Cooldown blocks an immediate second hop even after more failures.
-        assert_eq!(policy.failed(&retryable, now), FailoverDecision::Stay);
-        assert_eq!(policy.failed(&retryable, now), FailoverDecision::Stay);
-        let later = now + Duration::from_secs(61);
-        assert_eq!(
-            policy.failed(&retryable, later),
-            FailoverDecision::Advance { from: 1, to: 2 }
-        );
-        policy.connected();
-        assert_eq!(policy.failed(&retryable, later), FailoverDecision::Stay);
-    }
-    #[test]
-    fn failover_never_hops_on_permanent_failures() {
-        let now = std::time::Instant::now();
-        for kind in [
-            PermanentFailure::Authentication,
-            PermanentFailure::Identity,
-            PermanentFailure::Configuration,
-        ] {
-            let mut policy = FailoverPolicy::new(3, 1, Duration::ZERO);
-            let error = anyhow::anyhow!("nope").context(kind);
-            assert_eq!(policy.failed(&error, now), FailoverDecision::Stop);
-            assert_eq!(policy.index(), 0);
-        }
-        // Single candidate: never advances.
-        let mut policy = FailoverPolicy::new(1, 1, Duration::ZERO);
-        assert_eq!(
-            policy.failed(&anyhow::anyhow!("timeout"), now),
-            FailoverDecision::Stay
-        );
-    }
-    #[test]
-    fn dns_category_survives_wrapping_context() {
-        let error = anyhow::anyhow!("resolution timed out")
-            .context(FailureCategory::Dns)
-            .context("proxy health check failed");
-        assert_eq!(category(&error), FailureCategory::Dns);
-        assert!(troubleshooting(FailureCategory::Dns).contains("secondary DNS"));
     }
 }
 

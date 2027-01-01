@@ -58,6 +58,7 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "profiles",
         "profiles/legacy",
         "profiles/last",
+        "profiles/checks",
         "diagnostics",
         "logs",
         "prefs",
@@ -72,12 +73,14 @@ pub async fn request_control(control: &url::Url, path: &str, body: Option<Value>
         "import",
         "profiles/save",
         "profiles/favorite",
+        "profiles/sni",
         "profiles/delete",
         "profiles/remember",
         "profiles/clear-legacy",
         "profiles/share",
         "profiles/diagnose",
         "profiles/import-shared",
+        "profiles/check",
         "profiles/latency",
         "profiles/benchmark",
         "profiles/benchmark-group",
@@ -167,6 +170,7 @@ async fn connect_full_device(
     window: WebviewWindow,
     state: tauri::State<'_, DesktopState>,
     args: Vec<String>,
+    id: Option<i64>,
 ) -> std::result::Result<Value, String> {
     let result = async {
         validate_window(&window)?;
@@ -178,7 +182,7 @@ async fn connect_full_device(
             !state.busy.swap(true, Ordering::SeqCst),
             "Administrator authorization is already in progress"
         );
-        let result = connect_privileged(state.control.clone(), json!(args)).await;
+        let result = connect_privileged(state.control.clone(), args, id.unwrap_or(0)).await;
         state.busy.store(false, Ordering::SeqCst);
         result
     }
@@ -599,6 +603,76 @@ async fn close_policy_is_minimize(control: &url::Url) -> bool {
     matches!(value, "minimize" | "hide" | "tray" | "background")
 }
 
+/// Start-at-login follows the saved preference. A failure must not keep the
+/// window from opening.
+async fn sync_autostart(control: url::Url) {
+    let Ok(prefs) = request_control(&control, "prefs", None).await else {
+        return;
+    };
+    let enabled = prefs["autostartEnabled"].as_bool().unwrap_or(false);
+    if let Err(error) = crate::interfaces::lifecycle::apply_autostart(enabled) {
+        eprintln!("could not sync start-at-login preference: {error:#}");
+    }
+}
+
+async fn stop_on_signal(cancel: CancellationToken) {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+    cancel.cancel();
+}
+
+/// What closing the window does: quit, or keep the connection running.
+#[derive(Clone)]
+struct Closing {
+    control: url::Url,
+    cancel: CancellationToken,
+    quitting: Arc<AtomicBool>,
+    tray: Arc<AtomicBool>,
+    /// The saved choice is being read; further clicks do nothing.
+    deciding: Arc<AtomicBool>,
+    state_path: Option<std::path::PathBuf>,
+}
+
+impl Closing {
+    fn on_event(&self, window: &tauri::Window, event: &WindowEvent) {
+        let save = || {
+            if let Some(path) = &self.state_path {
+                save_window_state(window, path);
+            }
+        };
+        match event {
+            WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Focused(false) => save(),
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                save();
+                if self.quitting.load(Ordering::SeqCst) {
+                    self.cancel.cancel();
+                } else if !self.deciding.swap(true, Ordering::SeqCst) {
+                    tauri::async_runtime::spawn(self.clone().close(window.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    async fn close(self, window: tauri::Window) {
+        if !close_policy_is_minimize(&self.control).await {
+            self.cancel.cancel();
+        } else if self.tray.load(Ordering::SeqCst) {
+            let _ = window.hide();
+        } else {
+            // Without a tray icon a hidden window could not be reached.
+            let _ = window.minimize();
+        }
+        self.deciding.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn run() -> Result<()> {
     ensure!(
         !crate::runtime::is_admin(),
@@ -634,32 +708,16 @@ pub fn run() -> Result<()> {
         }
     };
     let control_url = valid_helper(&raw)?;
-    // Start-at-login sync from stored prefs (best-effort; a failure here
-    // must not block the app from opening).
-    {
-        let control = control_url.clone();
-        runtime.spawn(async move {
-            if let Ok(prefs) = request_control(&control, "prefs", None).await {
-                let enabled = prefs["autostartEnabled"].as_bool().unwrap_or(false);
-                if let Err(error) = crate::interfaces::lifecycle::apply_autostart(enabled) {
-                    eprintln!("could not sync start-at-login preference: {error:#}");
-                }
-            }
-        });
-    }
-    let close_cancel = cancel.clone();
-    let quitting = Arc::new(AtomicBool::new(false));
-    let tray_available = Arc::new(AtomicBool::new(false));
-    let close_deciding = Arc::new(AtomicBool::new(false));
-    let state_path = window_state_path();
-    let setup_state_path = state_path.clone();
-    let setup_cancel = cancel.clone();
-    let setup_quitting = quitting.clone();
-    let setup_tray_available = tray_available.clone();
-    let close_control = control_url.clone();
-    let close_quitting = quitting.clone();
-    let close_tray_available = tray_available.clone();
-    let close_deciding_flag = close_deciding.clone();
+    runtime.spawn(sync_autostart(control_url.clone()));
+    let closing = Closing {
+        control: control_url.clone(),
+        cancel: cancel.clone(),
+        quitting: Arc::default(),
+        tray: Arc::default(),
+        deciding: Arc::default(),
+        state_path: window_state_path(),
+    };
+    let setup = closing.clone();
     let notification_center = Arc::new(Center::open(
         crate::store::Store::default_path()?.with_file_name("notifications.json"),
     ));
@@ -696,62 +754,18 @@ pub fn run() -> Result<()> {
                 .on_navigation(app_navigation_allowed)
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
-            if let Some(path) = &setup_state_path
+            if let Some(path) = &setup.state_path
                 && let Some((x, y, width, height)) = load_window_state(path)
                 && let Some(window) = app.get_webview_window("main")
             {
                 let _ = window.set_size(PhysicalSize::new(width, height));
                 let _ = window.set_position(PhysicalPosition::new(x, y));
             }
-            setup_tray_available.store(
-                build_tray(app.handle(), setup_cancel.clone(), setup_quitting.clone()),
-                Ordering::SeqCst,
-            );
+            let tray = build_tray(app.handle(), setup.cancel.clone(), setup.quitting.clone());
+            setup.tray.store(tray, Ordering::SeqCst);
             Ok(())
         })
-        .on_window_event(move |window, event| {
-            match event {
-                WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::Focused(false) => {
-                    if let Some(path) = &state_path {
-                        save_window_state(window, path);
-                    }
-                }
-                WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    if let Some(path) = &state_path {
-                        save_window_state(window, path);
-                    }
-                    if close_quitting.load(Ordering::SeqCst) {
-                        close_cancel.cancel();
-                        return;
-                    }
-                    if close_deciding_flag.swap(true, Ordering::SeqCst) {
-                        return;
-                    }
-                    let window = window.clone();
-                    let control = close_control.clone();
-                    let cancel = close_cancel.clone();
-                    let tray = close_tray_available.clone();
-                    let deciding = close_deciding_flag.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if close_policy_is_minimize(&control).await {
-                            // Opt-in only: keep the connection running.
-                            // Hide to tray when present, else minimize
-                            // so the window stays reachable.
-                            if tray.load(Ordering::SeqCst) {
-                                let _ = window.hide();
-                            } else {
-                                let _ = window.minimize();
-                            }
-                        } else {
-                            cancel.cancel();
-                        }
-                        deciding.store(false, Ordering::SeqCst);
-                    });
-                }
-                _ => {}
-            }
-        })
+        .on_window_event(move |window, event| closing.on_event(window, event))
         .build(tauri::generate_context!());
     let app = match app {
         Ok(app) => app,
@@ -787,18 +801,7 @@ pub fn run() -> Result<()> {
         exited.store(true, Ordering::SeqCst);
         handle.exit(code);
     });
-    let signal_cancel = cancel.clone();
-    runtime.spawn(async move {
-        #[cfg(unix)]
-        if let Ok(mut term) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! {_=tokio::signal::ctrl_c()=>(),_=term.recv()=>()}
-        }
-        #[cfg(not(unix))]
-        let _ = tokio::signal::ctrl_c().await;
-        signal_cancel.cancel();
-    });
+    runtime.spawn(stop_on_signal(cancel.clone()));
     let exit_cancel = cancel.clone();
     app.run(move |_app_handle, event| {
         #[cfg(target_os = "macos")]
@@ -908,15 +911,16 @@ fn shell_quote(s: &str) -> String {
 fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
-async fn connect_privileged(control: url::Url, value: Value) -> Result<Value> {
-    let mut args: Vec<String> = serde_json::from_value(value)?;
+async fn connect_privileged(control: url::Url, mut args: Vec<String>, id: i64) -> Result<Value> {
     let config = Config::parse(&args)?;
     ensure!(
         args.len() <= 128 && config.tun() && !config.boolean("ui"),
         "invalid full-device request"
     );
     for (flag, name) in [("tun-binary", "sing-box"), ("v2ray-binary", "xray")] {
-        if !config.flags.contains_key(flag) && (flag == "tun-binary" || config.mode() != "ssh") {
+        if !config.flags.contains_key(flag)
+            && (flag == "tun-binary" || ["xray", "v2ray"].contains(&config.mode()))
+        {
             args.extend([
                 format!("-{flag}"),
                 crate::core::find_core("", &[name])?
@@ -1011,7 +1015,7 @@ async fn connect_privileged(control: url::Url, value: Value) -> Result<Value> {
             Some(json!({"url":helper.as_str()})),
         )
         .await?;
-        helper_request(&control, "start", Some(json!({"args":args}))).await
+        helper_request(&control, "start", Some(json!({"args":args,"id":id}))).await
     }
     .await;
     if result.is_err() {

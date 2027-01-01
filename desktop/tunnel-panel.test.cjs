@@ -102,3 +102,16 @@ test('presets are valid settings and are recognised again', () => {
   }
   assert.equal(usagePresetFor({ ...USAGE_PRESETS.balanced, sshPoolSize: '1' }), 'custom');
 });
+
+test('a separate check names the part that does not work', () => {
+  const during = (cause) => describe({ health: { state: 'degraded' }, outage: { cause } }, 'connected');
+  assert.equal(during('internet').title, 'No internet');
+  assert.match(during('server').hint, /Your internet works, but the VPN server is not answering.*reconnects if this continues/);
+  assert.match(during('tunnel').hint, /no data gets through/);
+  assert.equal(during(undefined).title, 'Needs attention'); // unknown stays unknown
+  const status = { outage: { cause: 'internet' }, errorCode: 'E-TRANSPORT', recovery: {} };
+  assert.match(describe(status, 'reconnecting').hint, /Your internet connection is not working/);
+  assert.match(describe(status, 'error').hint, /Your internet connection is not working/);
+  // A healthy tunnel never shows an old cause.
+  assert.equal(describe({ health: { state: 'healthy' }, outage: { cause: 'server' } }, 'connected').title, 'Connected');
+});

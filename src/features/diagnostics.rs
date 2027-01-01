@@ -82,8 +82,8 @@ fn target(c: &Config) -> Result<Target> {
     } else {
         let p = c.protocol()?;
         ensure!(
-            !p.is_quic(),
-            "Hysteria2 and TUIC profiles use UDP; use Check servers, or connect to diagnose"
+            !p.is_udp(),
+            "WireGuard, Hysteria2 and TUIC use UDP; use Check servers, or connect to diagnose"
         );
         Target {
             host: p.address,
@@ -374,6 +374,10 @@ async fn quic_latency(address: std::net::SocketAddr) -> Result<i64> {
 async fn latency_inner(c: &Config) -> Result<Latency> {
     if c.mode() != "ssh" && c.get("v2ray-config", "").is_empty() {
         let p = c.protocol()?;
+        ensure!(
+            !p.is_wireguard(),
+            "WireGuard servers answer only a real connection; use Test server instead"
+        );
         if p.is_quic() {
             ensure!(
                 p.obfs_password.is_empty(),
@@ -509,6 +513,17 @@ pub async fn test_profile(c: &Config) -> Value {
                 "The server did not finish signing in within 30 seconds".into(),
                 "E-TRANSPORT",
             ),
+        };
+    }
+    if c.mode() == "wireguard" {
+        return match crate::runtime::server_check::check_server(c, false).await {
+            Ok(check) if check.error.is_none() => {
+                json!({"ok": true, "level": "signed_in", "ms": check.delay_ms})
+            }
+            Ok(check) => json!({"ok": false, "error": check.error, "errorCode": check.error_code}),
+            Err(error) => {
+                json!({"ok": false, "error": format!("{error:#}"), "errorCode": "E-TRANSPORT"})
+            }
         };
     }
     match latency(c).await {

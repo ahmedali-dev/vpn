@@ -436,6 +436,10 @@ impl Store {
             "DELETE FROM app_settings WHERE key='last_profile_id' AND value=?",
             [id.to_string()],
         )?;
+        self.db.execute(
+            "DELETE FROM app_settings WHERE key=?",
+            [Self::check_setting(id)],
+        )?;
         self.session.remove(&id);
         Ok(())
     }
@@ -542,6 +546,45 @@ impl Store {
         Ok(())
     }
 
+    // --- Results of "Test servers" ---
+
+    fn check_setting(id: i64) -> String {
+        format!("server_check.{id}")
+    }
+    /// Keeps the last test of a server. It holds no login and no address.
+    pub fn save_check(&self, id: i64, result: &Value) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO app_settings(key,value) VALUES(?,?) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![Self::check_setting(id), result.to_string()],
+        )?;
+        Ok(())
+    }
+    /// The last tests by profile id. A test from before the last change of the
+    /// profile says nothing about it and is left out.
+    pub fn checks(&self) -> Result<serde_json::Map<String, Value>> {
+        let mut out = serde_json::Map::new();
+        for profile in self.list()? {
+            let saved: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key=?",
+                    [Self::check_setting(profile.id)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(check) = saved.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+                continue;
+            };
+            let at = |text: &str| chrono::DateTime::parse_from_rfc3339(text).ok();
+            let tested = at(check["checkedAt"].as_str().unwrap_or_default());
+            if tested.is_some() && tested >= at(&profile.updated_at) {
+                out.insert(profile.id.to_string(), check);
+            }
+        }
+        Ok(out)
+    }
+
     // --- SSH host keys accepted at first use ---
     //
     // The endpoint is hashed, like the endpoint latency records, so the
@@ -591,22 +634,24 @@ impl Store {
     // full object with defaults filled in, so the UI has a stable shape.
 
     /// All preferences as a JSON object:
-    /// `{theme, sidebar, closePolicy, shortcutsEnabled}`.
+    /// `{theme, sidebar, connectionLog, closePolicy, shortcutsEnabled}`.
     pub fn prefs(&self) -> Result<Value> {
         let mut out = serde_json::json!({
             "theme": "system",
             "sidebar": "expanded",
+            "connectionLog": "shown",
             // Preserves the historical close=disconnect behaviour by default.
             "closePolicy": "disconnect",
             "shortcutsEnabled": true,
-            // Opt-in group failover (Phase 6): off by default; never hops
-            // on authentication/identity permanent failures.
+            // Change to a backup server when the chosen one stays down.
             "failoverEnabled": false,
             "autostartEnabled": false,
             // 0 = unlimited attempts / automatic delays.
             "reconnectMaxAttempts": 0,
             "reconnectIntervalMs": 0,
             "reconnectMaxDelayMs": 0,
+            // With full-device mode: "block" keeps traffic stopped.
+            "afterRetryLimit": "release",
         });
         let mut stmt = self
             .db
@@ -658,6 +703,8 @@ fn validate_pref(key: &str, value: &Value) -> Result<()> {
     let allowed: &[&str] = match key {
         "theme" => &["light", "dark", "system"],
         "sidebar" => &["expanded", "collapsed"],
+        "connectionLog" => &["shown", "hidden"],
+        "afterRetryLimit" => &["release", "block"],
         "closePolicy" => &["disconnect", "minimize", "ask"],
         "shortcutsEnabled" | "failoverEnabled" | "autostartEnabled" => {
             ensure!(value.is_boolean(), "{key} must be a boolean");

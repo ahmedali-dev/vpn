@@ -10,15 +10,12 @@ async function startConnection(values) {
   lastStartedArgs = [...values];
   latestStatus = null;
   busy = true;
-  connectionLogDismissed = false; // show the log, docked, as connecting starts
-  connectionLogCompact = true;
   connectionState = "connecting";
   lastLogs = "";
   clearOffset = 0;
   updateDashboard();
   $("logs").textContent = "Starting connection…";
   $("error").textContent = "";
-  $("pageError").textContent = "";
   showProfiles();
   renderProfiles();
   try {
@@ -28,11 +25,10 @@ async function startConnection(values) {
       !helperAvailable &&
       window.tunnelDesktop
     ) {
-      $("pageError").textContent =
-        "Approve the system administrator prompt to start full-device VPN.";
-      await window.tunnelDesktop.connectPrivileged(values);
+      showToast("Enter your password in the system window to start full-device VPN.");
+      await window.tunnelDesktop.connectPrivileged(values, activeProfileId || undefined);
     } else {
-      await api("start", { args: values });
+      await api("start", { args: values, id: activeProfileId || undefined });
     }
     rememberRecentProfile(activeProfileId);
   } catch (error) {
@@ -42,9 +38,9 @@ async function startConnection(values) {
       ? "The SSH server rejected the password. Check the username and password, and confirm that password login is enabled."
       : /host key (is not trusted|mismatch)/i.test(detail)
         ? detail +
-          " To continue: edit this profile, open Trusted SSH fingerprint, and either paste the fingerprint you verified or tick the first-use session trust option."
+          " To continue: edit this server, open Trusted SSH fingerprint, and either paste the fingerprint you verified or tick the first-use session trust option."
         : detail;
-    $("pageError").textContent = friendlyError;
+    showToast(friendlyError, "error");
     $("error").textContent = friendlyError;
     $("logs").textContent = "Connection failed: " + friendlyError;
   } finally {
@@ -62,10 +58,9 @@ async function stopConnection() {
     await api("stop", {});
     await poll();
   } catch (e) {
-    $("pageError").textContent = e.message;
+    showToast(e.message, "error");
   }
 }
-$("summaryDisconnect").onclick = stopConnection;
 
 $("closeEditor").onclick = requestCloseEditor;
 $("cancelEditor").onclick = requestCloseEditor;

@@ -107,7 +107,7 @@ $("exportDiagnostics").onclick = async () => {
       "TunnelNest-diagnostics.json",
     );
   } catch (error) {
-    $("pageError").textContent = error.message;
+    showToast(error.message, "error");
   }
 };
 $("clear").onclick = () => {

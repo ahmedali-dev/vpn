@@ -4,6 +4,7 @@
 
 use super::BoxStream;
 use super::authority;
+use super::first_words::FirstWords;
 use super::http_proxy::expand_payload;
 use super::http_proxy::http_connect;
 use super::tls::{TlsOptions, tls_logged, tls_logged_with_options};
@@ -22,6 +23,7 @@ use russh::keys::HashAlg;
 use russh::keys::PublicKeyOrCertificate;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -157,6 +159,71 @@ pub async fn connect_candidates(host: &str, port: u16, candidates_csv: &str) -> 
 pub async fn ssh_transport(c: &Config, pin: Option<&str>) -> Result<BoxStream> {
     ssh_transport_logged(c, pin, &Reporter::default(), &mut Duration::default()).await
 }
+/// Connects to the server through the user's HTTP or HTTPS proxy. `payload`
+/// replaces the normal CONNECT request.
+async fn open_through_proxy(c: &Config, r: &Reporter, payload: Option<&str>) -> Result<BoxStream> {
+    let host = c.get("H", "");
+    let port = c.number("P", 0)? as u16;
+    let dial = c.get("dial-address", host);
+    let u = parse_proxy(c.get("proxy", ""))?;
+    let ph = u
+        .host_str()
+        .context("proxy host missing")?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let pp = u.port_or_known_default().context("proxy port missing")?;
+    let proxy_candidates = c.get("proxy-dial-addresses", "").to_string();
+    let proxy_dial = c.get("proxy-dial-address", &ph).to_string();
+    let mut stream: BoxStream = Box::new(
+        r.stage("Proxy TCP connection", async move {
+            connect_candidates(&proxy_dial, pp, &proxy_candidates).await
+        })
+        .await?,
+    );
+    let ph = ph.as_str();
+    if u.scheme() == "https" {
+        stream = tls_logged(stream, ph, None, "", "auto", Some(r))
+            .await
+            .context("HTTPS upstream proxy TLS failed")?;
+    }
+    let auth = if !u.username().is_empty() {
+        format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            STANDARD.encode(format!(
+                "{}:{}",
+                unescape(u.username())?,
+                unescape(u.password().unwrap_or(""))?
+            ))
+        )
+    } else {
+        String::new()
+    };
+    let request = if let Some(payload) = payload {
+        expand_payload(payload, host, port, &auth)
+    } else {
+        format!(
+            "CONNECT {} HTTP/1.1\r\nHost: {}\r\n{}\r\n",
+            authority(dial, port),
+            authority(host, port),
+            auth
+        )
+    };
+    r.event(
+        "INFO",
+        "PROXY",
+        format!(
+            "Sending CONNECT via {ph}:{pp}; custom payload={}; credentials configured={}",
+            payload.is_some(),
+            !u.username().is_empty()
+        ),
+    );
+    http_connect(&mut stream, &request)
+        .await
+        .context("upstream proxy CONNECT failed")?;
+    r.event("INFO", "PROXY", "CONNECT accepted (2xx)");
+    Ok(stream)
+}
+
 pub(super) async fn ssh_transport_logged(
     c: &Config,
     pin: Option<&str>,
@@ -190,61 +257,7 @@ pub(super) async fn ssh_transport_logged(
     let dial_started = std::time::Instant::now();
     let proxied = !c.get("proxy", "").is_empty();
     if proxied {
-        let u = parse_proxy(c.get("proxy", ""))?;
-        let ph = u
-            .host_str()
-            .context("proxy host missing")?
-            .trim_matches(['[', ']'])
-            .to_string();
-        let pp = u.port_or_known_default().context("proxy port missing")?;
-        let proxy_candidates = c.get("proxy-dial-addresses", "").to_string();
-        let proxy_dial = c.get("proxy-dial-address", &ph).to_string();
-        stream = Box::new(
-            r.stage("Proxy TCP connection", async move {
-                connect_candidates(&proxy_dial, pp, &proxy_candidates).await
-            })
-            .await?,
-        );
-        let ph = ph.as_str();
-        if u.scheme() == "https" {
-            stream = tls_logged(stream, ph, None, "", "auto", Some(r))
-                .await
-                .context("HTTPS upstream proxy TLS failed")?;
-        }
-        let auth = if !u.username().is_empty() {
-            format!(
-                "Proxy-Authorization: Basic {}\r\n",
-                STANDARD.encode(format!(
-                    "{}:{}",
-                    unescape(u.username())?,
-                    unescape(u.password().unwrap_or(""))?
-                ))
-            )
-        } else {
-            String::new()
-        };
-        let request = if before {
-            expand_payload(&payload, host, port, &auth)
-        } else {
-            format!(
-                "CONNECT {} HTTP/1.1\r\nHost: {}\r\n{}\r\n",
-                authority(dial, port),
-                authority(host, port),
-                auth
-            )
-        };
-        r.event(
-            "INFO",
-            "PROXY",
-            format!(
-                "Sending CONNECT via {ph}:{pp}; custom payload={before}; credentials configured={}",
-                !u.username().is_empty()
-            ),
-        );
-        http_connect(&mut stream, &request)
-            .await
-            .context("upstream proxy CONNECT failed")?;
-        r.event("INFO", "PROXY", "CONNECT accepted (2xx)");
+        stream = open_through_proxy(c, r, if before { Some(&payload) } else { None }).await?;
     } else {
         let candidates = c.get("dial-addresses", "").to_string();
         let dial_owned = dial.to_string();
@@ -770,6 +783,7 @@ pub async fn connect_ssh_logged(
             .to_string_lossy()
             .into()
     });
+    let (stream, first_words) = FirstWords::listen(stream);
     let host_key_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let handler = HostVerifier {
         host: c.get("H", "").into(),
@@ -837,6 +851,7 @@ pub async fn connect_ssh_logged(
                         });
                     let error = error.context("SSH key exchange or host-key verification failed");
                     if closed_early && !crate::recovery::permanent(&error) {
+                        r.event("WARN", "SSH", first_words.describe());
                         Err(error.context(crate::recovery::ServerClosedDuringKex))
                     } else {
                         Err(error)
@@ -920,61 +935,84 @@ pub fn auto_window(rtt: Duration, best_rate: u64) -> u32 {
 /// default 2; raise it in the profile if the server allows more
 /// concurrent sessions).
 pub struct SshPool {
-    inner: std::sync::RwLock<PoolInner>,
-    target: usize,
-    next: std::sync::atomic::AtomicUsize,
+    slots: std::sync::RwLock<Vec<Slot>>,
+    target: AtomicUsize,
+    /// The size without extra sessions.
+    configured: usize,
+    next: AtomicUsize,
+    /// Signalled when a session is installed.
+    installed: tokio::sync::Notify,
 }
-struct PoolInner {
-    sessions: Vec<Arc<client::Handle<HostVerifier>>>,
-    /// Active channel count per session slot, parallel to `sessions`.
-    loads: Vec<Arc<std::sync::atomic::AtomicUsize>>,
-    /// Per-slot suspect deadline: a session whose channel-open timed
-    /// out is deprioritised (not removed) until this instant, so new
-    /// channels prefer a healthy session while the slow one can still
-    /// serve if it is the only one left.
-    suspect_until: Vec<Option<std::time::Instant>>,
+pub type SshSession = Arc<client::Handle<HostVerifier>>;
+struct Slot {
+    session: SshSession,
+    load: Arc<SessionLoad>,
+    /// A session whose channel-open timed out is deprioritised (not removed)
+    /// until this instant, so new channels prefer a healthy session while the
+    /// slow one can still serve if it is the only one left.
+    suspect_until: Option<std::time::Instant>,
+    /// Belongs to a network the device left: replace it even if it answers.
+    retire: bool,
 }
-
+impl Slot {
+    fn new(session: SshSession) -> Self {
+        Self {
+            session,
+            load: Arc::default(),
+            suspect_until: None,
+            retire: false,
+        }
+    }
+}
+/// What the channels of one session are doing. It stays with the session when
+/// the session is swapped out of the pool.
+#[derive(Default)]
+pub struct SessionLoad {
+    /// Channel count plus [`BULK_WEIGHT`] for each bulk channel.
+    weight: AtomicUsize,
+    /// Bytes moved by the channels in either direction.
+    moved: AtomicU64,
+}
 /// How long a channel-open timeout marks its session suspect.
 pub const SUSPECT_COOLDOWN: Duration = Duration::from_secs(60);
-/// How long a proactively replaced suspect session may keep
-/// serving its already-open channels before it is disconnected
-/// anyway. New channels never land on it after the swap; this
-/// only bounds how long the old session lingers server-side.
+/// How long a replaced session may keep channels that move no data. A session
+/// that still carries a transfer is kept for as long as the transfer runs.
 pub const SUSPECT_REPLACEMENT_GRACE: Duration = Duration::from_secs(120);
+/// A replaced session is in use when it moves this much per window; less is
+/// only keep-alive chatter of idle connections.
+const DRAIN_WINDOW: Duration = Duration::from_secs(30);
+const DRAIN_MIN_BYTES: u64 = 64 * 1024;
 
-/// A suspect session swapped out of the pool by
-/// [`SshPool::replace_slot`]. Existing channels hold their own
-/// `Arc` to the session and keep working; the caller disconnects
-/// it gracefully once its channel load reaches zero (or after
-/// [`SUSPECT_REPLACEMENT_GRACE`]), never immediately.
+/// A session swapped out of the pool by [`SshPool::replace_slot`]. New channels
+/// never use it; the ones already open keep working until they finish.
 pub struct ReplacedSshSession {
-    pub session: Arc<client::Handle<HostVerifier>>,
-    /// The swapped-out slot's load counter. Guards held by its
-    /// existing channels decrement this counter, not the fresh
-    /// counter installed in the pool slot.
-    pub load: Arc<std::sync::atomic::AtomicUsize>,
+    pub session: SshSession,
+    load: Arc<SessionLoad>,
 }
 impl ReplacedSshSession {
     /// Active channels still using the replaced session.
     pub fn active_channels(&self) -> usize {
-        channels_in(self.load.load(std::sync::atomic::Ordering::Relaxed))
+        channels_in(self.load.weight.load(Relaxed))
     }
-    /// [`Self::disconnect_when_idle`] with the standard
-    /// [`SUSPECT_REPLACEMENT_GRACE`] bound.
-    pub async fn disconnect_after_grace(&self) {
-        self.disconnect_when_idle(SUSPECT_REPLACEMENT_GRACE).await;
-    }
-    /// Wait until no channel uses the old session (polling,
-    /// bounded by `grace`), then disconnect it. A session that
-    /// closed on its own needs no disconnect.
+    /// Disconnects once no channel is left, or once `grace` has passed and the
+    /// remaining channels move no data.
     pub async fn disconnect_when_idle(&self, grace: Duration) {
-        let deadline = std::time::Instant::now() + grace;
-        while self.active_channels() > 0
-            && !self.session.is_closed()
-            && std::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(250)).await;
+        self.drain(grace, DRAIN_WINDOW).await;
+    }
+    pub(crate) async fn drain(&self, grace: Duration, window: Duration) {
+        let started = std::time::Instant::now();
+        let moved = || self.load.moved.load(Relaxed);
+        let mut checked = (started, moved());
+        let mut in_use = !grace.is_zero();
+        while self.active_channels() > 0 && !self.session.is_closed() {
+            if checked.0.elapsed() >= window {
+                in_use = moved() - checked.1 >= DRAIN_MIN_BYTES;
+                checked = (std::time::Instant::now(), moved());
+            }
+            if !in_use && started.elapsed() >= grace {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250).min(window)).await;
         }
         if !self.session.is_closed() {
             let _ = self
@@ -988,7 +1026,7 @@ impl ReplacedSshSession {
 /// channel's lifetime; dropping it marks the session one channel
 /// emptier for least-loaded assignment.
 pub struct ChannelLoadGuard {
-    load: Arc<std::sync::atomic::AtomicUsize>,
+    load: Arc<SessionLoad>,
     bulk: bool,
 }
 /// Added to a session's load for each channel that is moving bulk data. It
@@ -1000,19 +1038,23 @@ fn channels_in(load: usize) -> usize {
     load % BULK_WEIGHT
 }
 impl ChannelLoadGuard {
-    fn new(load: Arc<std::sync::atomic::AtomicUsize>) -> Self {
-        load.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn new(load: Arc<SessionLoad>) -> Self {
+        load.weight.fetch_add(1, Relaxed);
         Self { load, bulk: false }
+    }
+    /// Records about one second of traffic on this channel.
+    pub fn record(&mut self, bytes: u64, bulk: bool) {
+        self.load.moved.fetch_add(bytes, Relaxed);
+        self.set_bulk(bulk);
     }
     /// Mark or unmark this channel as moving bulk data.
     pub fn set_bulk(&mut self, bulk: bool) {
-        use std::sync::atomic::Ordering::Relaxed;
         if bulk != self.bulk {
             self.bulk = bulk;
             if bulk {
-                self.load.fetch_add(BULK_WEIGHT, Relaxed);
+                self.load.weight.fetch_add(BULK_WEIGHT, Relaxed);
             } else {
-                self.load.fetch_sub(BULK_WEIGHT, Relaxed);
+                self.load.weight.fetch_sub(BULK_WEIGHT, Relaxed);
             }
         }
     }
@@ -1020,11 +1062,17 @@ impl ChannelLoadGuard {
 impl Drop for ChannelLoadGuard {
     fn drop(&mut self) {
         self.set_bulk(false);
-        self.load.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.load.weight.fetch_sub(1, Relaxed);
     }
 }
+/// How long ending the sessions of a pool may take.
+const GOODBYE_LIMIT: Duration = Duration::from_millis(500);
+
 impl SshPool {
-    pub fn from_sessions(sessions: Vec<Arc<client::Handle<HostVerifier>>>) -> Self {
+    /// The most sessions one pool may hold.
+    pub const MAX_SESSIONS: usize = 4;
+
+    pub fn from_sessions(sessions: Vec<SshSession>) -> Self {
         let target = sessions.len();
         Self::with_target(sessions, target)
     }
@@ -1033,97 +1081,117 @@ impl SshPool {
     /// failure): background replenishment then keeps trying to reach
     /// the configured size instead of silently accepting a degraded
     /// pool for the whole session.
-    pub fn with_target(sessions: Vec<Arc<client::Handle<HostVerifier>>>, target: usize) -> Self {
-        let loads = sessions
-            .iter()
-            .map(|_| Arc::new(std::sync::atomic::AtomicUsize::new(0)))
-            .collect();
-        let suspect_until = sessions.iter().map(|_| None).collect();
+    pub fn with_target(sessions: Vec<SshSession>, target: usize) -> Self {
         Self {
-            inner: std::sync::RwLock::new(PoolInner {
-                sessions,
-                loads,
-                suspect_until,
-            }),
-            target: target.max(1),
-            next: std::sync::atomic::AtomicUsize::new(0),
+            slots: std::sync::RwLock::new(sessions.into_iter().map(Slot::new).collect()),
+            target: AtomicUsize::new(target.max(1)),
+            configured: target.max(1),
+            next: AtomicUsize::new(0),
+            installed: tokio::sync::Notify::new(),
         }
     }
-    /// Configured pool size this pool should maintain.
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Vec<Slot>> {
+        crate::runtime::read_poison_tolerant(&self.slots)
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<Slot>> {
+        crate::runtime::write_poison_tolerant(&self.slots)
+    }
+    /// Pool size this pool should maintain.
     pub fn target(&self) -> usize {
-        self.target
+        self.target.load(Relaxed)
     }
     /// True when a session died and the pool is below its target size.
     pub fn needs_replenishment(&self) -> bool {
-        self.live_count() < self.target
+        self.live_count() < self.target()
     }
-    /// Replace one closed slot with a freshly authenticated session.
-    /// Returns false when no closed slot exists (session is dropped).
-    pub fn replace_closed(&self, session: Arc<client::Handle<HostVerifier>>) -> bool {
-        let mut inner = crate::runtime::write_poison_tolerant(&self.inner);
-        match inner.sessions.iter().position(|s| s.is_closed()) {
-            Some(index) => {
-                inner.sessions[index] = session;
-                // Fresh load counter: guards still held by channels of
-                // the dead session decrement the old counter, not this.
-                inner.loads[index] = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                inner.suspect_until[index] = None;
-                true
+    /// Put a freshly authenticated session into a closed or missing slot.
+    /// Returns false when the pool is full (the session is dropped).
+    pub fn replace_closed(&self, session: SshSession) -> bool {
+        {
+            let mut slots = self.write();
+            // A new slot has a new load record: channels of the dead session
+            // still count against the old one.
+            if let Some(slot) = slots.iter_mut().find(|slot| slot.session.is_closed()) {
+                *slot = Slot::new(session);
+            } else if slots.len() < self.target() {
+                slots.push(Slot::new(session));
+            } else {
+                return false;
             }
-            None if inner.sessions.len() < self.target => {
-                inner.sessions.push(session);
-                inner
-                    .loads
-                    .push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-                inner.suspect_until.push(None);
-                true
-            }
-            None => false,
         }
+        self.installed.notify_waiters();
+        true
+    }
+    /// Adds a session beyond the configured size.
+    pub fn add_extra(&self, session: SshSession) {
+        self.write().push(Slot::new(session));
+        self.target.fetch_add(1, Relaxed);
+        self.installed.notify_waiters();
+    }
+    /// Goes back to the configured size after all sessions ended.
+    /// False when there was no extra session.
+    pub fn drop_extra(&self) -> bool {
+        let had_extra = self.target.swap(self.configured, Relaxed) > self.configured;
+        self.write().truncate(self.configured);
+        had_extra
+    }
+    /// True when every session carries a large transfer, so small requests
+    /// have no free session. A pool configured with one session stays at one.
+    pub fn all_busy(&self) -> bool {
+        let slots = self.read();
+        (2..Self::MAX_SESSIONS).contains(&slots.len())
+            && slots.iter().all(|slot| {
+                !slot.session.is_closed() && slot.load.weight.load(Relaxed) >= BULK_WEIGHT
+            })
     }
     pub fn len(&self) -> usize {
-        crate::runtime::read_poison_tolerant(&self.inner)
-            .sessions
-            .len()
+        self.read().len()
     }
     pub fn is_empty(&self) -> bool {
-        crate::runtime::read_poison_tolerant(&self.inner)
-            .sessions
-            .is_empty()
+        self.read().is_empty()
     }
     /// True only when every pooled session is closed. One dead session
     /// in a multi-session pool is degradation, not disconnection: new
     /// channels use the survivors and replenishment replaces the dead
     /// session in the background.
     pub fn is_closed(&self) -> bool {
-        crate::runtime::read_poison_tolerant(&self.inner)
-            .sessions
-            .iter()
-            .all(|s| s.is_closed())
+        self.read().iter().all(|slot| slot.session.is_closed())
+    }
+    /// Waits until a session is usable. False when `limit` passes first.
+    pub async fn wait_live(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, async {
+            loop {
+                let installed = self.installed.notified();
+                tokio::pin!(installed);
+                // Registered before the check, so no signal can be missed.
+                installed.as_mut().enable();
+                if !self.is_closed() {
+                    return;
+                }
+                installed.await;
+            }
+        })
+        .await
+        .is_ok()
     }
     pub fn live_count(&self) -> usize {
-        crate::runtime::read_poison_tolerant(&self.inner)
-            .sessions
+        self.read()
             .iter()
-            .filter(|s| !s.is_closed())
+            .filter(|slot| !slot.session.is_closed())
             .count()
     }
     /// Active channels per session slot, for diagnostics.
     pub fn load_snapshot(&self) -> Vec<usize> {
-        crate::runtime::read_poison_tolerant(&self.inner)
-            .loads
+        self.read()
             .iter()
-            .map(|load| channels_in(load.load(std::sync::atomic::Ordering::Relaxed)))
+            .map(|slot| channels_in(slot.load.weight.load(Relaxed)))
             .collect()
     }
     /// Least-loaded live session (fewest active channels; ties broken
     /// round-robin), skipping closed and suspect sessions where a
     /// non-suspect alternative exists. The returned guard counts the
-    /// channel until dropped; the index identifies the slot for
-    /// [`Self::mark_suspect`].
-    pub fn acquire_session(
-        &self,
-    ) -> Option<(Arc<client::Handle<HostVerifier>>, ChannelLoadGuard, usize)> {
+    /// channel until dropped; the index identifies the slot.
+    pub fn acquire_session(&self) -> Option<(SshSession, ChannelLoadGuard, usize)> {
         self.acquire_session_excluding(&[])
     }
     /// As [`Self::acquire_session`], additionally skipping `excluded`
@@ -1132,82 +1200,107 @@ impl SshPool {
     pub fn acquire_session_excluding(
         &self,
         excluded: &[usize],
-    ) -> Option<(Arc<client::Handle<HostVerifier>>, ChannelLoadGuard, usize)> {
-        let inner = crate::runtime::read_poison_tolerant(&self.inner);
-        let closed: Vec<bool> = inner.sessions.iter().map(|s| s.is_closed()).collect();
-        let loads: Vec<usize> = inner
-            .loads
-            .iter()
-            .map(|load| load.load(std::sync::atomic::Ordering::Relaxed))
-            .collect();
+    ) -> Option<(SshSession, ChannelLoadGuard, usize)> {
+        let slots = self.read();
         let now = std::time::Instant::now();
-        let suspect: Vec<bool> = inner
-            .suspect_until
+        let closed: Vec<bool> = slots.iter().map(|s| s.session.is_closed()).collect();
+        let loads: Vec<usize> = slots.iter().map(|s| s.load.weight.load(Relaxed)).collect();
+        let suspect: Vec<bool> = slots
             .iter()
-            .map(|until| until.is_some_and(|at| at > now))
+            .map(|s| s.suspect_until.is_some_and(|at| at > now))
             .collect();
-        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let start = self.next.fetch_add(1, Relaxed);
         pick_least_loaded_suspect(start, &closed, &loads, &suspect, excluded).map(|index| {
             (
-                inner.sessions[index].clone(),
-                ChannelLoadGuard::new(inner.loads[index].clone()),
+                slots[index].session.clone(),
+                ChannelLoadGuard::new(slots[index].load.clone()),
                 index,
             )
         })
     }
-    /// Marks a slot suspect for [`SUSPECT_COOLDOWN`] after a slow
+    /// The slot that holds exactly this session. A late result of a replaced
+    /// session must never be held against the one that took its slot.
+    fn with_slot(&self, session: &SshSession, change: impl FnOnce(&mut Slot)) {
+        if let Some(slot) = self
+            .write()
+            .iter_mut()
+            .find(|slot| Arc::ptr_eq(&slot.session, session))
+        {
+            change(slot);
+        }
+    }
+    /// Marks a session suspect for [`SUSPECT_COOLDOWN`] after a slow
     /// (timed-out) channel open. Deprioritised, never removed: if it
     /// is the only live session it still serves new channels.
-    pub fn mark_suspect(&self, index: usize) {
-        let mut inner = crate::runtime::write_poison_tolerant(&self.inner);
-        if let Some(slot) = inner.suspect_until.get_mut(index) {
-            *slot = Some(std::time::Instant::now() + SUSPECT_COOLDOWN);
+    pub fn mark_suspect(&self, session: &SshSession) {
+        self.with_slot(session, |slot| {
+            slot.suspect_until = Some(std::time::Instant::now() + SUSPECT_COOLDOWN);
+        });
+    }
+    /// The session answered: it was the destination that was slow.
+    pub fn clear_suspect(&self, session: &SshSession) {
+        self.with_slot(session, |slot| {
+            if !slot.retire {
+                slot.suspect_until = None;
+            }
+        });
+    }
+    /// Queues every session except `keep` for replacement, because they belong
+    /// to a network the device left.
+    pub fn retire_others(&self, keep: usize) {
+        let until = std::time::Instant::now() + SUSPECT_COOLDOWN;
+        for (index, slot) in self.write().iter_mut().enumerate() {
+            if index != keep {
+                slot.suspect_until = Some(until);
+                slot.retire = true;
+            }
         }
     }
-    /// Slots that are live but currently suspect (a channel-open
-    /// timed out within [`SUSPECT_COOLDOWN`]). Closed suspect
-    /// slots are excluded: replenishment already replaces those.
+    /// Slots that are live but currently suspect. Closed slots are
+    /// excluded: replenishment already replaces those.
     pub fn suspect_slots(&self) -> Vec<usize> {
-        let inner = crate::runtime::read_poison_tolerant(&self.inner);
-        let closed: Vec<bool> = inner.sessions.iter().map(|s| s.is_closed()).collect();
-        suspect_indices(&closed, &inner.suspect_until, std::time::Instant::now())
+        let slots = self.read();
+        let closed: Vec<bool> = slots.iter().map(|s| s.session.is_closed()).collect();
+        let suspect: Vec<_> = slots.iter().map(|s| s.suspect_until).collect();
+        suspect_indices(&closed, &suspect, std::time::Instant::now())
     }
-    /// True when a live suspect session should be proactively
-    /// replaced with a fresh one instead of merely deprioritised
-    /// for the rest of the cooldown.
-    pub fn needs_replacement(&self) -> bool {
-        !self.suspect_slots().is_empty()
-    }
-    /// Swap a freshly authenticated session into `index`
-    /// (typically a suspect slot), clearing its suspect mark and
-    /// installing a fresh load counter. Returns the old session
-    /// for graceful disconnect by the caller: channels already
-    /// open on it keep working until they finish, and new
-    /// channels use the fresh session immediately — including
-    /// pool size 1, where the replacement is opened before the
-    /// swap so new channels never wait for it. Returns None only
-    /// when `index` is out of range (the fresh session is then
-    /// dropped); in practice the index comes from
-    /// [`Self::suspect_slots`] and slots are never removed, so
-    /// this cannot race.
-    pub fn replace_slot(
-        &self,
-        index: usize,
-        session: Arc<client::Handle<HostVerifier>>,
-    ) -> Option<ReplacedSshSession> {
-        let mut inner = crate::runtime::write_poison_tolerant(&self.inner);
-        if index >= inner.sessions.len() {
-            return None;
+    /// The first suspect slot that really needs a new session. A suspect that
+    /// answers a ping is trusted again, because a slow destination looks the
+    /// same as a slow session.
+    pub async fn slot_to_replace(&self, timeout: Duration) -> Option<usize> {
+        for index in self.suspect_slots() {
+            let (session, retire) = {
+                let slots = self.read();
+                let slot = slots.get(index)?;
+                (slot.session.clone(), slot.retire)
+            };
+            if !retire
+                && matches!(
+                    tokio::time::timeout(timeout, session.send_ping()).await,
+                    Ok(Ok(()))
+                )
+            {
+                self.clear_suspect(&session);
+            } else {
+                return Some(index);
+            }
         }
-        let old_session = std::mem::replace(&mut inner.sessions[index], session);
-        let old_load = std::mem::replace(
-            &mut inner.loads[index],
-            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        );
-        inner.suspect_until[index] = None;
+        None
+    }
+    /// Swap a freshly authenticated session into `index`. Returns the old
+    /// session for graceful disconnect by the caller: channels already open on
+    /// it keep working until they finish, and new channels use the fresh
+    /// session immediately. None only when `index` is out of range (the fresh
+    /// session is then dropped); slots are never removed, so this cannot race.
+    pub fn replace_slot(&self, index: usize, session: SshSession) -> Option<ReplacedSshSession> {
+        let old = {
+            let mut slots = self.write();
+            std::mem::replace(slots.get_mut(index)?, Slot::new(session))
+        };
+        self.installed.notify_waiters();
         Some(ReplacedSshSession {
-            session: old_session,
-            load: old_load,
+            session: old.session,
+            load: old.load,
         })
     }
     /// SSH-level liveness probe: send a keepalive global request
@@ -1230,28 +1323,17 @@ impl SshPool {
     /// under saturating upload: the reply is independent
     /// server->client proof that upload byte counters cannot give.
     pub async fn ping_first_reply(&self, timeout: Duration) -> Result<()> {
-        let sessions: Vec<_> = {
-            let inner = crate::runtime::read_poison_tolerant(&self.inner);
-            let mut indexed: Vec<(usize, _)> = inner
-                .sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.is_closed())
-                .map(|(index, s)| {
-                    (
-                        inner.loads[index].load(std::sync::atomic::Ordering::Relaxed),
-                        s.clone(),
-                    )
-                })
-                .collect();
-            // Least-loaded first: its ping queues behind the least
-            // bulk channel data.
-            indexed.sort_by_key(|(load, _)| *load);
-            indexed.into_iter().map(|(_, s)| s).collect()
-        };
+        let mut sessions: Vec<(usize, SshSession)> = self
+            .read()
+            .iter()
+            .filter(|slot| !slot.session.is_closed())
+            .map(|slot| (slot.load.weight.load(Relaxed), slot.session.clone()))
+            .collect();
+        // Least-loaded first: its ping queues behind the least bulk data.
+        sessions.sort_by_key(|(load, _)| *load);
         ensure!(!sessions.is_empty(), "SSH pool has no live sessions");
         let mut jobs = tokio::task::JoinSet::new();
-        for session in sessions {
+        for (_, session) in sessions {
             jobs.spawn(async move { tokio::time::timeout(timeout, session.send_ping()).await });
         }
         let mut failures: Vec<String> = Vec::new();
@@ -1277,39 +1359,42 @@ impl SshPool {
     /// Pings every live session and marks those that stay silent as suspect,
     /// so new channels avoid them. True when at least one session answered.
     pub async fn check_sessions(&self, timeout: Duration) -> bool {
-        let sessions: Vec<_> = crate::runtime::read_poison_tolerant(&self.inner)
-            .sessions
+        let sessions: Vec<SshSession> = self
+            .read()
             .iter()
-            .cloned()
-            .enumerate()
-            .filter(|(_, session)| !session.is_closed())
+            .filter(|slot| !slot.session.is_closed())
+            .map(|slot| slot.session.clone())
             .collect();
         let mut jobs = tokio::task::JoinSet::new();
-        for (index, session) in sessions {
+        for session in sessions {
             jobs.spawn(async move {
                 let reply = tokio::time::timeout(timeout, session.send_ping()).await;
-                (index, matches!(reply, Ok(Ok(()))))
+                (session, matches!(reply, Ok(Ok(()))))
             });
         }
         let mut alive = false;
         while let Some(joined) = jobs.join_next().await {
             match joined {
                 Ok((_, true)) => alive = true,
-                Ok((index, false)) => self.mark_suspect(index),
+                Ok((session, false)) => self.mark_suspect(&session),
                 Err(_) => {}
             }
         }
         alive
     }
+    /// Says goodbye to every session, but only for a moment: on a dead line
+    /// full of unsent data the message cannot leave, and a reconnect waits.
     pub async fn disconnect_all(&self) {
-        let sessions = crate::runtime::read_poison_tolerant(&self.inner)
-            .sessions
-            .clone();
-        for session in &sessions {
-            let _ = session
-                .disconnect(russh::Disconnect::ByApplication, "disconnect", "")
-                .await;
+        let sessions: Vec<SshSession> = self.read().iter().map(|s| s.session.clone()).collect();
+        let mut goodbyes = tokio::task::JoinSet::new();
+        for session in sessions {
+            goodbyes.spawn(async move {
+                let goodbye =
+                    session.disconnect(russh::Disconnect::ByApplication, "disconnect", "");
+                let _ = tokio::time::timeout(GOODBYE_LIMIT, goodbye).await;
+            });
         }
+        while goodbyes.join_next().await.is_some() {}
     }
 }
 
@@ -1417,22 +1502,19 @@ mod pool_tests {
     }
     #[test]
     fn bulk_channels_outweigh_quiet_ones_and_never_leak_load() {
-        use super::{ChannelLoadGuard, channels_in};
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        let (busy, quiet) = (
-            std::sync::Arc::new(AtomicUsize::new(0)),
-            std::sync::Arc::new(AtomicUsize::new(0)),
-        );
+        use super::{ChannelLoadGuard, SessionLoad, channels_in};
+        use std::sync::{Arc, atomic::Ordering::Relaxed};
+        let (busy, quiet): (Arc<SessionLoad>, Arc<SessionLoad>) = Default::default();
         let mut download = ChannelLoadGuard::new(busy.clone());
         let idle: Vec<_> = (0..30)
             .map(|_| ChannelLoadGuard::new(quiet.clone()))
             .collect();
-        let loads = || [busy.load(Relaxed), quiet.load(Relaxed)];
+        let loads = || [busy.weight.load(Relaxed), quiet.weight.load(Relaxed)];
         assert_eq!(pick_least_loaded(0, &[false, false], &loads()), Some(0));
         download.set_bulk(true);
         download.set_bulk(true);
         assert_eq!(pick_least_loaded(0, &[false, false], &loads()), Some(1));
-        assert_eq!(channels_in(busy.load(Relaxed)), 1);
+        assert_eq!(channels_in(busy.weight.load(Relaxed)), 1);
         drop((download, idle));
         assert_eq!(loads(), [0, 0]);
     }
@@ -1585,7 +1667,7 @@ mod pool_tests {
         );
         let pool = SshPool::with_target(Vec::new(), 1);
         assert!(pool.suspect_slots().is_empty());
-        assert!(!pool.needs_replacement());
+        assert!(pool.suspect_slots().is_empty());
     }
     #[cfg(unix)]
     #[tokio::test]

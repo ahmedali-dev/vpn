@@ -242,30 +242,32 @@ fn connection_lost(error: &openssl::ssl::Error) -> bool {
         })
 }
 
+/// Sends the SNI host `name`. The certificate must be trusted and valid for
+/// `identity`, which may be another name; `None` accepts any certificate.
 async fn handshake(
     stream: BoxStream,
     name: &str,
-    verify: bool,
-    ca: &str,
-    version: &str,
-) -> Result<SslStream<BoxStream>> {
-    handshake_with_options(stream, name, verify, ca, version, &TlsOptions::default()).await
-}
-async fn handshake_with_options(
-    stream: BoxStream,
-    name: &str,
-    verify: bool,
+    identity: Option<&str>,
     ca: &str,
     version: &str,
     options: &TlsOptions,
 ) -> Result<SslStream<BoxStream>> {
-    let connector = connector(verify, ca, version)?;
+    let connector = connector(identity.is_some(), ca, version)?;
     let mut conf = connector.configure()?;
-    conf.set_verify_hostname(verify);
+    // openssl would compare the certificate with `name`; see below.
+    conf.set_verify_hostname(false);
     if !options.alpn.is_empty() {
         conf.set_alpn_protos(&options.alpn_wire())?;
     }
-    let ssl = conf.into_ssl(name)?;
+    let mut ssl = conf.into_ssl(name)?;
+    if let Some(identity) = identity {
+        let check = ssl.param_mut();
+        check.set_hostflags(openssl::x509::verify::X509CheckFlags::NO_PARTIAL_WILDCARDS);
+        match identity.parse() {
+            Ok(ip) => check.set_ip(ip)?,
+            Err(_) => check.set_host(identity)?,
+        }
+    }
     let stream: BoxStream = if options.fragment_first_write {
         Box::new(FragmentingStream::new(stream))
     } else {
@@ -364,8 +366,8 @@ pub(super) async fn tls_logged_with_options(
             ),
         );
     }
-    let verify = pin.is_none();
-    let stream = handshake_with_options(stream, name, verify, ca, version, options).await?;
+    let identity = pin.is_none().then_some(name);
+    let stream = handshake(stream, name, identity, ca, version, options).await?;
     if let Some(pin) = pin {
         let der = stream
             .ssl()
@@ -402,7 +404,8 @@ pub async fn certificate_pin(
     ca: &str,
     version: &str,
 ) -> Result<String> {
-    certificate_pin_candidates(host, port, "", name, verify, ca, version).await
+    let identity = verify.then_some(name);
+    certificate_pin_candidates(host, port, "", name, identity, ca, version).await
 }
 
 /// Pin discovery racing the prepared candidate addresses for `host`
@@ -413,7 +416,7 @@ pub async fn certificate_pin_candidates(
     port: u16,
     candidates_csv: &str,
     name: &str,
-    verify: bool,
+    identity: Option<&str>,
     ca: &str,
     version: &str,
 ) -> Result<String> {
@@ -422,7 +425,8 @@ pub async fn certificate_pin_candidates(
         .await
         .context(crate::recovery::FailureCategory::Connectivity)?;
     let stream: BoxStream = Box::new(socket);
-    let stream = handshake(stream, name, verify, ca, version).await?;
+    let options = TlsOptions::default();
+    let stream = handshake(stream, name, identity, ca, version, &options).await?;
     Ok(hex::encode(Sha256::digest(
         stream
             .ssl()
@@ -454,11 +458,14 @@ pub async fn resolve_pin_candidates(
     match setting {
         "none" => Ok(None),
         "auto" if host.eq_ignore_ascii_case(sni) => Ok(None),
+        // Only the SNI host is sent: the network may block the real name.
         "auto" => Ok(Some(
-            certificate_pin_candidates(host, port, candidates_csv, host, true, ca, version).await?,
+            certificate_pin_candidates(host, port, candidates_csv, sni, Some(host), ca, version)
+                .await
+                .with_context(|| format!("Automatic could not check that this server is {host}"))?,
         )),
         "insecure" => Ok(Some(
-            certificate_pin_candidates(host, port, candidates_csv, sni, false, ca, version).await?,
+            certificate_pin_candidates(host, port, candidates_csv, sni, None, ca, version).await?,
         )),
         pin => {
             let decoded = hex::decode(pin).context(PermanentFailure::Configuration)?;

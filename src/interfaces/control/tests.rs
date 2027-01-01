@@ -185,7 +185,7 @@ mod helper_recovery_tests {
 
 #[cfg(test)]
 mod reconnect_settings_tests {
-    use super::super::http::Reconnect;
+    use super::super::http::{Reconnect, Start};
     use super::*;
     use crate::store::InMemoryKeyProvider;
     use crate::store::Store;
@@ -215,10 +215,11 @@ mod reconnect_settings_tests {
             max_delay_ms: 0,
         }
     }
-    /// Nothing listens on the port, so every attempt fails at once.
-    fn unreachable(port: u16, extra: &[&str]) -> Vec<String> {
+    /// Nothing listens on the port, so every attempt fails at once. Fixed local
+    /// ports stay below 32768: the system gives the others to parallel tests.
+    fn unreachable(port: u16, extra: &[&str]) -> Start {
         let port = port.to_string();
-        [
+        let args = [
             "-mode",
             "ssh",
             "-H",
@@ -233,7 +234,11 @@ mod reconnect_settings_tests {
         .iter()
         .chain(extra)
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+        Start {
+            args,
+            ..Start::default()
+        }
     }
     async fn until(c: &Control, what: &str, done: impl Fn(&Value) -> bool) -> Value {
         for _ in 0..200 {
@@ -253,7 +258,7 @@ mod reconnect_settings_tests {
         let dir = tempfile::tempdir().unwrap();
         let c = control(dir.path());
         c.save_reconnect(settings(0, 600_000)).await.unwrap();
-        c.start(unreachable(9, &["-socks-port", "41873"]))
+        c.start(unreachable(9, &["-socks-port", "21873"]))
             .await
             .unwrap();
         let waiting = until(&c, "the long wait", |s| {
@@ -279,7 +284,7 @@ mod reconnect_settings_tests {
             9,
             &[
                 "-socks-port",
-                "41874",
+                "21874",
                 "-reconnect-max-attempts",
                 "1",
                 "-reconnect-interval-ms",

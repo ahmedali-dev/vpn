@@ -5,6 +5,7 @@
 use super::Control;
 use super::api::api;
 use super::assets::asset;
+use crate::runtime::server::ServerArgs;
 use anyhow::Result;
 use axum::Json;
 use axum::Router;
@@ -34,6 +35,19 @@ pub(super) async fn read<T: DeserializeOwned>(req: Request) -> Result<T> {
 #[serde(deny_unknown_fields)]
 pub(super) struct Args {
     pub(super) args: Vec<String>,
+}
+/// `id` is the saved profile of `args`. Only the window's own process sends
+/// `backups`, and only to its administrator helper.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Start {
+    pub(super) args: Vec<String>,
+    #[serde(default)]
+    pub(super) id: i64,
+    #[serde(default)]
+    pub(super) name: String,
+    #[serde(default)]
+    pub(super) backups: Vec<ServerArgs>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +92,14 @@ pub(super) struct Import {
 pub(super) struct Favorite {
     pub(super) id: i64,
     pub(super) favorite: bool,
+}
+/// Changes the SNI host and nothing else, so a login that is kept only in
+/// memory stays there.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Sni {
+    pub(super) id: i64,
+    pub(super) sni: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +217,7 @@ pub(super) async fn dispatch(c: Arc<Control>, req: Request) -> Response {
         "/api/profiles",
         "/api/profiles/legacy",
         "/api/profiles/last",
+        "/api/profiles/checks",
         "/api/diagnostics",
         "/api/logs",
         "/api/support-bundle/file",

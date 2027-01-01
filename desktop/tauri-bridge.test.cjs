@@ -36,12 +36,12 @@ test('Tauri privileged connection and export commands preserve request data and 
   } } } };
   window.top = window;
   vm.runInNewContext(bridge, { window });
-  await assert.rejects(window.tunnelDesktop.connectPrivileged(['-mode', 'ssh', '-tun']), /authorization declined/);
+  await assert.rejects(window.tunnelDesktop.connectPrivileged(['-mode', 'ssh', '-tun'], 4), /authorization declined/);
   const request = { format: 'profile', name: 'My profile', code: 'TN2.ABC_xyz' };
   const saved = await window.tunnelDesktop.saveShareFile(request);
   assert.equal(saved.filename, 'profile.tnprofile');
   assert.deepEqual(calls, [
-    { command: 'connect_full_device', args: { args: ['-mode', 'ssh', '-tun'] } },
+    { command: 'connect_full_device', args: { args: ['-mode', 'ssh', '-tun'], id: 4 } },
     { command: 'save_shared_profile', args: { request } },
   ]);
 });

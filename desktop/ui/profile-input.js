@@ -11,11 +11,13 @@
     const value = text.trim();
     if (value.length > 24576)
       throw new Error("Profile code or link is too large.");
+    if (/^(?:wireguard|wg):\/\/\S+$/i.test(value) || /^\s*\[Interface\]/im.test(value))
+      return { kind: "wireguard", value };
     if (/^TN(?:1|2|2P)\./.test(value)) return { kind: "shared", value };
     if (/^(?:vmess|vless|trojan|ss|hysteria2|hy2|tuic):\/\/\S+$/i.test(value))
       return { kind: "link", value };
     throw new Error(
-      "Use a TunnelNest share code or a VMess, VLESS, Trojan, or Shadowsocks link.",
+      "Use a TunnelNest share code, a WireGuard file, or a VMess, VLESS, Trojan or Shadowsocks link.",
     );
   }
   async function readFile(file, tools = {}) {

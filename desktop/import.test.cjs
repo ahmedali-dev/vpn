@@ -7,7 +7,7 @@ const vm = require('node:vm');
 test('switching VMess links and profiles clears old SNI overrides', async () => {
   const elements = new Map();
   const element = id => {
-    if (!elements.has(id)) elements.set(id, {value:'', textContent:'', hidden:false,
+    if (!elements.has(id)) elements.set(id, {dataset:{},value:'', textContent:'', hidden:false,
       addEventListener(name, callback) { this[name] = callback; },
       reset() {}, append(){}, dispatchEvent() {}, classList:{add(){}, remove(){}, toggle(){}}});
     return elements.get(id);

@@ -71,11 +71,14 @@ test('scrolling up pauses auto-scroll; new lines, resizing and the end do not', 
   assert.equal(followAfterScroll(at(800), at(800, 1300), true), true);
   assert.equal(followAfterScroll(at(800), at(500, 1000, 400), true), true);
 });
-test('the expanded view opens in every live state and Esc collapses it first', () => {
+test('the connection log is a card under the graph, and can be hidden and expanded', () => {
   const fs = require('node:fs'), path = require('node:path');
-  const read = (file) => fs.readFileSync(path.join(__dirname, 'ui', 'features', file), 'utf8');
-  assert.match(read('dashboard.js'), /const logExpanded = showConnectionLog && !connectionLogCompact;/);
-  assert.match(read('navigation.js'), /if \(!connectionLogCompact\) \{ event\.preventDefault\(\); setLogExpanded\(false\); return; \}/);
+  const read = (file) => fs.readFileSync(path.join(__dirname, 'ui', file), 'utf8');
+  assert.match(read('index.html'), /class="card trafficCard"[^]*?<\/section>\s*<section id="connectionLog" class="card logCard"/);
+  assert.match(read('features/live-log.js'), /setPref\("connectionLog", shown \? "shown" : "hidden"\)/);
+  assert.match(read('features/navigation.js'), /"Escape" \|\| !connectionLogExpanded\) return;/);
+  const engine = fs.readFileSync(path.join(__dirname, '..', 'src/infrastructure/persistence.rs'), 'utf8');
+  assert.match(engine, /"connectionLog" => &\["shown", "hidden"\]/);
 });
 test('Xray start notices are routine, but its other warnings still show', () => {
   const line = (text) => `2026-12-31T01:44:12Z [WARN] [CORE/STDOUT] [session=a attempt=1] 2026/12/31 04:44:12.153211 [Warning] ${text}`;
@@ -97,4 +100,29 @@ test('connections cut together become one plain line; other core warnings stay',
   assert.match(describeLogFailure(rows[2]).reason, /closed it, not/);
   assert.equal(describeLogFailure(rows[3]), null);
   assert.equal(logRows(text, { details: true }).rows.length, 6);
+});
+test('timeouts while the server is unreachable become one line; other failures stay', () => {
+  const line = (time, reason) => `2026-12-31T10:${time}Z [WARN] [CORE/STDOUT] [session=a attempt=1] 2026/12/31 13:27:54.363985 [Info] [33974] app/proxyman/outbound: app/proxyman/outbound: failed to process outbound traffic > proxy/vmess/outbound: failed to find an available destination > common/retry: [transport/internet/websocket: failed to dial WebSocket > ${reason}] > common/retry: all retry attempts failed`;
+  const text = [line('24:32.558', 'dial tcp 192.0.2.1:80: i/o timeout'),
+    '2026-12-31T10:24:40.569Z [WARN] [HEALTH] [session=a attempt=1] Probe cycle failed 1/3',
+    line('25:10.340', 'read tcp 10.0.0.2:1->192.0.2.1:80: i/o timeout'), line('26:00.320', 'dial tcp 192.0.2.1:80: operation was canceled'),
+    line('26:05.000', 'websocket: bad handshake'), line('28:30.000', 'dial tcp 192.0.2.1:80: i/o timeout')].join('\n');
+  const { rows } = logRows(text);
+  assert.deepEqual(rows.map((row) => row.count), [3, 1, 1, 1]);
+  const first = describeLogFailure(rows[0]);
+  assert.equal(first.title, '3 app connections got no answer');
+  assert.match(first.reason, /\(\d\d:24:32 to \d\d:26:00\)/);
+  assert.equal(describeLogFailure(rows[2]), null); // a wrong path is not an outage
+  assert.equal(logRows(text, { details: true }).rows.length, 6);
+});
+test('SSH connections that failed during an interruption become one line', () => {
+  const line = (time, text, component = 'SOCKS') => `2026-12-31T20:${time}Z [WARN] [${component}] [session=a attempt=1] ${text}`;
+  const text = [line('40:19.361', 'SSH forwarding to 1.1.1.1:53 failed (SOCKS reply 3): Disconnected'),
+    line('40:19.400', 'SSH forwarding to 9.9.9.9:53 failed (SOCKS reply 3): all SSH pool sessions are closed'),
+    line('40:49.361', 'SSH forwarding to example.com:443 failed (SOCKS reply 4): timed out after 30s'),
+    line('40:50.000', 'SSH forwarding to example.com:25 failed (SOCKS reply 2): administratively prohibited')].join('\n');
+  const { rows } = logRows(text);
+  assert.deepEqual(rows.map((row) => row.count), [3, 1]);
+  assert.equal(describeLogFailure(rows[0]).title, '3 app connections could not be opened');
+  assert.equal(describeLogFailure(rows[1]), null); // a refusal is not an interruption
 });

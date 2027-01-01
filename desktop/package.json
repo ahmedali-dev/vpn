@@ -1,6 +1,6 @@
 {
   "name": "tunnel-desktop",
-  "version": "11.0.3",
+  "version": "12.1.11",
   "private": true,
   "description": "Desktop client for SSH TLS and Xray tunnels",
   "main": "main.cjs",

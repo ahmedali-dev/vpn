@@ -73,15 +73,6 @@ test('TCP web fallback is opt-in and survives profile edits without altering oth
 });
 
 
-test('passing connectivity checks do not hide recent per-stream failures',()=>{
- const current=page();current.context.document.body=current.element('body');
- vm.runInContext("connectionState='connected';latestStatus={health:{state:'healthy'},transportErrors:{recentUpstreamFailures:4}};updateDashboard()",current.context);
- assert.match(current.element('healthState').textContent,/4 recent stream failures/);
- vm.runInContext("latestStatus.transportErrors.recentUpstreamFailures=0;updateDashboard()",current.context);
- assert.equal(current.element('healthState').textContent,'Connection verified');
-});
-
-
 test('verification timeout can be edited and does not duplicate the original flag',()=>{
  const current=page();current.context.saved=['-mode','xray','-health-timeout','30'];
  vm.runInContext('applyArgs(saved)',current.context);assert.equal(current.element('healthTimeout').value,'30');

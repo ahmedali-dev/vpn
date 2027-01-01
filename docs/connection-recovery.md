@@ -194,3 +194,39 @@ Everything new is opt-in or behaviour-preserving unless noted.
   fallback for endpoint resolution; in-tunnel DNS policy is
   unchanged and TLS/host-key verification still gates whatever
   answers.
+
+## Finding the cause
+
+After a failed health check or connection attempt, `outage.rs` tries the
+internet (`1.1.1.1`, `8.8.8.8`, `9.9.9.9` and two IPv6 addresses, port 443) and
+the server separately, with TCP connections that carry no data. The result is
+`outage: {cause, at}` in the status, where `cause` is `internet`, `server` or
+`tunnel`, or `outage: null` when the tests prove nothing.
+
+In full-device mode the internet test carries sing-box's bypass mark, because
+the TUN itself accepts every other connection, even without internet. If the
+mark cannot be set, as on systems other than Linux, the internet counts as not
+tested. UDP servers (Hysteria2, TUIC, mKCP) are not tested, and the check is
+skipped with an upstream proxy.
+
+## Keeping the SSH pool usable
+
+`upkeep.rs` runs beside each SSH connection:
+
+- **All sessions ended:** it opens a new session while the proxy, TUN and routes
+  stay up, and new app connections wait. After 12 seconds or two failed logins
+  the normal reconnect starts.
+- **A session does not answer:** the replacement is opened first. The old session
+  ends when its channels have closed, or after 120 seconds once they move less
+  than 64 KiB in 30 seconds.
+- **Every session carries a large transfer:** one more is opened, up to four, if
+  `-ssh-pool-size` is at least 2.
+- **The internet or the server is down:** no logins. Others are limited to six a
+  minute for the whole session, including reconnects.
+
+With this device's internet down, three failed checks do not restart the
+connection for up to 90 seconds. TCP keepalive can still end an idle connection
+after about 30 seconds without an answer.
+
+Two slow tests cover this; run them with
+`cargo test --release --lib -- --ignored large_download long_run`.

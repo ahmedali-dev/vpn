@@ -4,96 +4,145 @@ Start with this guide when you want to change a feature. Each source file begins
 
 ```text
 src/
-  main.rs                         CLI and native-app entry point
-  lib.rs                          Public exports and compatibility aliases
-  features/                       Application behavior and business rules
+  lib.rs                          TunnelNest application library
+  main.rs
+  domain/
+    health.rs                     When to test a connection, and what a result means
+    history.rs                    What happened during a session, in the order it happened
+    mod.rs                        Rules without input or output
+    recovery.rs                   Connection recovery policy
+    server_switch.rs              When to leave a server that stays down, and where to go
+    state.rs                      The states of a connection, and the moves between them
+  features/
+    diagnostics.rs                Profile diagnostics feature
+    mod.rs                        Business features
+    notifications.rs              Notification feature
+    routing.rs                    Split-routing feature
+    support_bundle.rs             Support bundle (Phase 3)
+    traffic.rs                    Traffic failure tracking feature
+    tun.rs                        Full-device VPN settings
+    updates.rs                    Manual release checks
     configuration/
-      mod.rs                      CLI/profile option validation
-      protocols.rs                VMess/VLESS/Trojan/SS link parsing and SNI rules
+      mod.rs                      Connection configuration feature
+      protocols.rs                Protocol import service
+      wireguard.rs                WireGuard settings
     connections/
-      mod.rs                      Feature exports
-      session.rs                  Start, stop, cancellation and task ownership
-      preparation.rs              Resolve upstreams and prepare exclusions
-      orchestrator.rs             Retry loop and network-change handling
-      attempt.rs                  One SSH/Xray/TUN attempt and cleanup
-      handover.rs                 Move a live SSH pool to a new network
-      health.rs                   HTTPS/DNS readiness and ongoing health checks
-      forwarding.rs               SSH SOCKS TCP forwarding
-      core_logs.rs                Capture and classify external-core output
-      status.rs                   Session state, reporting and redaction
-      pac.rs                      Proxy auto-configuration feature
-      tests.rs                    Recovery/startup/forwarding regression tests
+      core_logs.rs                External-core log adapter
+      dns_forwarder.rs            In-tunnel racing DNS forwarder
+      endpoint_latency.rs         Remembered connection times of backup addresses, used to try fast ones first
+      forwarding.rs               SSH SOCKS forwarding service
+      handover.rs                 Make-before-break after a physical network change (SSH mode)
+      health.rs                   Connectivity and readiness service
+      held_lookup.rs              Server name lookup while the TUN is held
+      mod.rs                      Connection business orchestration
+      orchestrator.rs             One connection session
+      outage.rs                   Where a connection problem is
+      pac.rs                      PAC feature adapter
+      preparation.rs              Connection preparation service
+      server.rs                   A server a session may use
+      server_check.rs             Tests one server with a short real connection
+      session.rs                  Connection session lifecycle
+      status.rs                   Session state and reporting
+      target.rs                   The server a session currently connects to
+      tests.rs                    Regression tests for connection orchestration and recovery
+      tun_hold.rs                 Fail-closed TUN hold across reconnects
+      tun_ownership.rs            TUN ownership state and orphan recovery (roadmap L-2)
+      upkeep.rs                   SSH pool upkeep
+      attempt/
+        backend.rs                The part of a connection that differs between protocols
+        mod.rs                    One connection attempt
+        probe.rs                  The routine check of a running connection
+        readiness.rs              Full-device mode
+        stats.rs                  Byte counters of a proxy core, polled into the Reporter
+        tun_start.rs              Starting the sing-box TUN, and discarding a held one that has died
+        verification.rs           Strict startup tests (`-require-exit-ip`)
     profiles/
-      model.rs                    Saved profile fields and serialization contract
-      service.rs                  Pure save validation and credential omission rules
-      sharing.rs                  Portable code/file sharing and password protection
-      mod.rs                      Profile feature exports
-    routing.rs                    Ordered direct/proxy/block policy
-    recovery.rs                   Retry, backoff and permanent-failure policy
-    tun.rs                        Validated virtual addresses and stack settings
-    traffic.rs                    Independent upstream-failure tracking
-    diagnostics.rs                Read-only profile checks and sanitized reports
-    notifications.rs              Preferences and deduplicated notification policy
-  infrastructure/                 Storage, crypto, OS and external-core services
-    persistence.rs                Local plaintext SQLite profile repository
-    cryptography.rs               Randomness, key derivation and AES-GCM
-    logging.rs                    Private bounded log files and credential redaction
-    network.rs                    Read-only physical/TUN/route observations
+      mod.rs                      Profile feature
+      model.rs                    Saved profile model
+      service.rs                  Profile business rules
+      sharing.rs                  Portable profile sharing feature
+  infrastructure/
+    cryptography.rs               Encryption primitives
+    hostname.rs                   Initial-packet hostname decoder
+    logging.rs                    Private log storage service
+    mod.rs                        Technical services and external adapters
+    network.rs                    Read-only OS network service
+    persistence.rs                Local SQLite profile repository
     privileges.rs                 OS privilege query
-    hostname.rs                   TLS/HTTP initial-packet hostname recovery
     cores/
-      xray.rs                     Generate proxy-core configuration
-      tun.rs                      Generate sing-box capture/DNS/routing configuration
-      quic.rs                     Hysteria2/TUIC client configuration (sing-box)
-      stats.rs                    Live traffic counters from Xray and sing-box
-      process.rs                  Core validation, launch, stop and lifecycle
-      mod.rs                      Binary discovery and core-service exports
+      mod.rs                      External networking core adapters
+      process.rs                  Networking core process service
+      sing_box.rs                 Client configuration for WireGuard, Hysteria2 and TUIC
+      stats.rs                    Live traffic counters from the networking cores
+      tun.rs                      Networking core tun service
+      xray.rs                     Networking core xray service
     transport/
-      tls.rs                      Certificate policy, handshakes and pins
-      http_proxy.rs               Custom payloads and HTTP CONNECT responses
-      ssh.rs                      Upstream transport, host-key checks and authentication
-      mod.rs                      Shared stream type and transport exports
-  interfaces/                     Entry adapters, not profile business rules
+      http_proxy.rs               HTTP CONNECT and payload service
+      mod.rs                      Verified SSH/TLS transport service
+      ssh.rs                      SSH transport and identity service
+      tls.rs                      TLS verification service
+  interfaces/
+    desktop.rs                    Native desktop interface
+    lifecycle.rs                  Desktop lifecycle helpers
+    macos_notifications.rs        macOS notification adapter
+    mod.rs                        Application entry interfaces
     control/
-      mod.rs                      Shared control state and public interface
-      service.rs                  Session and elevated-helper coordination
-      http.rs                     Request DTOs, authentication and origin/host guards
-      api.rs                      Map API requests to application operations
-      helper.rs                   Authenticated helper client and log mirroring
-      assets.rs                   Explicit bundled-file allowlist
-      server.rs                   Listener, helper leases and ready-file lifecycle
-      diagnostics.rs              Safe status projection
-      tests.rs                    Authentication and helper regression tests
-    desktop.rs                    Tauri window, validated IPC and OS dialogs
-    macos_notifications.rs        Native macOS notification adapter
+      assets.rs                   Embedded desktop assets
+      diagnostics.rs              Control diagnostics projection
+      helper.rs                   Elevated helper client
+      http.rs                     Authenticated HTTP interface
+      mod.rs                      Local control interface
+      server.rs                   Control server lifecycle
+      service.rs                  Local control service
+      tests.rs                    Authentication, helper lifecycle and log cursor regression tests
+      api/
+        checks.rs                 Tests of saved servers
+        mod.rs                    What the window and the command line can ask for
+        profiles.rs               Saved servers
+        settings.rs               Saved settings and log files
+        support.rs                The support file
 
 desktop/ui/
-  app.js                          Startup only; loads after feature controllers
-  script-manifest.json            Ordered application script list used by tests
-  shared/state.js                 Shared page state and control API adapter
+  app.js                          Application startup
+  dropdowns.js
+  profile-input.js
+  profile-options.js
+  qr-reader.js
+  qrcode.js                       qrcode @param typeNumber 1 to 40 @param errorCorrectionLevel 'L','M','Q','H'
+  share-qr.js
+  themes.js
   features/
-    profile-editor.js             Import/display/reset profile form values
-    profile-library.js            Saved rows, selection and profile actions
-    profile-arguments.js          Map form values to canonical CLI arguments
-    tunnel-panel.js               Status panel: states, next step, live figures, tray actions
-    editor-sections.js            Editor sections, usage presets, Test connection
-    connection.js                 Start, stop and native elevation requests
-    activity.js                   Poll/render live connection activity
-    saved-logs.js                 Persisted log viewer
-    diagnostics.js                Diagnostic dialogs and exports
-    notifications.js              Native notification settings
-    sharing.js                    Code/file/QR sharing and import
-    trust.js                      Trust labels and verified-fingerprint workflow
-    dashboard.js                  Connection summary presenter
-    navigation.js                 Sidebar, menus and drop targets
-  profile-options.js              Pure argument/routing/link editing utilities
-  profile-input.js                Bounded imported-content classification
-  dropdowns.js                    Shared custom-select widget
+    activity.js                   Live connection activity controller
+    command-palette.js
+    connection.js                 Connection actions controller
+    dashboard.js                  Main screen
+    editor-sections.js            Editor sections, usage presets and the pre-save test
+    events.js                     Events card
+    live-log.js                   Live log window
+    log-view.js                   Readable log rows
+    navigation.js                 Pages, settings, shortcuts and everything that opens the "Add a server" form
+    notifications.js              Notification preferences controller
+    profile-arguments.js          Profile argument mapping service
+    profile-editor.js             Profile editor controller
+    profile-library.js            Operation feedback banner (#operationFeedback in index.html)
+    reconnect-settings.js         Reconnect settings form
+    saved-logs.js                 Saved-log viewer controller
+    server-check.js               Test servers
+    server-list.js                The servers beside the main screen, and the same choice as a menu when the window is nar
+    sharing.js                    Profile sharing and import controller
+    sni-box.js                    The SNI box
+    support-bundle.js             Support bundle + log retention (Phase 3), in Settings
+    trust.js                      SSH trust controller
+    tunnel-panel.js               Status panel
+    updates.js
+  shared/
+    sni.js                        SNI host names
+    state.js                      Shared UI state and control API
 ```
 
 ## Where a change belongs
 
-Change application decisions in `features/`: validation, SNI interpretation, retry policy, routing order, health criteria and notification transitions. Use `infrastructure/` for database queries, cryptography, network inspection, TLS/SSH IO and external process operations. Use `interfaces/` for HTTP/IPC authorization, request/response mapping and OS integration. UI controllers render state and request operations through `api()`; backend validation remains authoritative.
+Put rules that need no network, files or clock in `domain/`; `tests/architecture.rs` checks that it imports nothing else. Use `features/` for what the application does with them: validation, connecting, profiles and notifications. Use `infrastructure/` for database queries, cryptography, network inspection, TLS/SSH IO and external process operations. Use `interfaces/` for HTTP/IPC authorization, request/response mapping and OS integration. UI controllers render state and request operations through `api()`; backend validation remains authoritative.
 
 For example, adding a new profile option usually touches configuration validation, its UI form/argument controller, and portable sharing if the flag should be exported. A connection recovery change belongs in the connection feature and recovery policy, rather than in the window controller. A database column change belongs in persistence and the profile serialization contract.
 

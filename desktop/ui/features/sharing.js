@@ -224,7 +224,6 @@ function syncSharePassword() {
   if (row) row.hidden = !protectedShare($("sharedInput").value.trim());
 }
 function openImportDialog() {
-  closeProfileActions();
   syncSharePassword();
   if (!$("importDialog").open) openDialog($("importDialog"), "sharedInput");
   else $("sharedInput").focus?.({ preventScroll: true });
@@ -234,11 +233,10 @@ function showImportError(error) {
   $("importSharedStatus").className = "notice error";
   $("importSharedStatus").textContent = error.message;
 }
-function stageProfileInput(input, name = "Dropped content") {
+async function stageProfileInput(input, name = "Dropped content") {
   if (input.kind === "link") {
-    if ($("connectionView").open && !confirmDiscardEditor()) return;
+    if (editorHasChanges() && !(await confirmDiscardEditor())) return;
     if ($("importDialog").open) closeDialog($("importDialog"));
-    closeProfileActions();
     newProfile();
     $("mode").value = "xray";
     setMode();
@@ -247,6 +245,14 @@ function stageProfileInput(input, name = "Dropped content") {
     refreshDropdowns();
     $("error").textContent =
       "Protocol link loaded. Review the details and save the profile to import it.";
+    return;
+  }
+  if (input.kind === "wireguard") {
+    if (editorHasChanges() && !(await confirmDiscardEditor())) return;
+    if ($("importDialog").open) closeDialog($("importDialog"));
+    newProfile("wireguard");
+    $("wgConfig").value = input.value;
+    readWireguard();
     return;
   }
   openImportDialog();
@@ -283,7 +289,6 @@ $("sharedFile").onchange = async () => {
 async function handleProfileDrop(event) {
   event.preventDefault();
   event.stopPropagation();
-  closeProfileActions();
   $("sharedInput").value = "";
   $("sharedPassword").value = "";
   document
@@ -356,7 +361,7 @@ function renderBulkReport(result) {
 function looksLikeBulkImport(text) {
   const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length > 1) return true;
-  return /^(vmess|vless|trojan|ss|hysteria2|hy2|tuic):\/\//i.test(lines[0] || "");
+  return /^(vmess|vless|trojan|ss|hysteria2|hy2|tuic|wireguard|wg):\/\//i.test(lines[0] || "");
 }
 $("importShared").onclick = async () => {
   const code = $("sharedInput").value.trim(),

@@ -13,6 +13,8 @@
 
 use crate::config::Config;
 use crate::core::CoreProcess;
+use crate::domain::history::{Happened, History};
+use crate::domain::state::ConnectionState;
 use crate::infrastructure::privileges::is_admin;
 use crate::logging;
 use crate::logging::LogFormat;
@@ -57,6 +59,8 @@ pub struct Quality {
     /// exit was verified while this is set.
     pub exit_ip_unverified: bool,
     pub refused_connections: u64,
+    /// When a WireGuard server last proved that it knows our key.
+    pub handshake: Option<std::time::Instant>,
     /// The core reported a burst of upstream failures since the last check.
     pub upstream_suspect: bool,
     /// Reported worst-case copy-buffer memory: max_conns x 2 x 64 KiB.
@@ -100,7 +104,15 @@ pub struct Status {
     pub checks: Value,
     pub recovery: Value,
     pub traffic: crate::traffic::TrafficErrors,
+    /// What the user is told about this session.
+    pub history: History,
     pub probe_requested: Arc<tokio::sync::Notify>,
+    /// Where the current problem is: null or {cause, at}. See `outage`.
+    pub outage: Value,
+    pub outage_target: Option<super::outage::Target>,
+    pub outage_check: Option<tokio::task::AbortHandle>,
+    /// Shared by all attempts of this session.
+    pub login_pacer: crate::recovery::LoginPacer,
     /// Ends a reconnect wait early ("Retry now").
     pub retry_requested: Arc<tokio::sync::Notify>,
     /// Reconnect settings changed while the session runs; None until then.
@@ -159,6 +171,8 @@ enum LogMsg {
         redactor: Redactor,
         format: LogFormat,
     },
+    /// More logins to keep out of the log.
+    Hide(Redactor),
 }
 
 /// Shared log pipeline state (one per Reporter, cloned with it).
@@ -269,6 +283,7 @@ fn spawn_log_writer(
                         redactor = new_redactor;
                         format = new_format;
                     }
+                    LogMsg::Hide(more) => redactor = more,
                     LogMsg::Flush(reply) => {
                         emit_drop_note(&mut file, format, &mut reported_drops);
                         let _ = reply.send(());
@@ -471,6 +486,14 @@ impl Reporter {
     pub fn log(&self, s: impl AsRef<str>) {
         self.event("INFO", "ENGINE", s);
     }
+    /// Changes the recovery details shown in the window.
+    pub(super) fn update_recovery(&self, change: impl FnOnce(&mut Value)) {
+        let mut status = self.lock();
+        if !status.recovery.is_object() {
+            status.recovery = json!({});
+        }
+        change(&mut status.recovery);
+    }
     /// Sets the current connection attempt number stamped on
     /// subsequent log lines (correlation id, item 3.2).
     pub fn set_attempt(&self, attempt: u64) {
@@ -591,9 +614,43 @@ impl Reporter {
         }
         wait.recv_timeout(timeout).is_ok()
     }
+    /// Adds to the short list of events in the window.
+    pub(super) fn happened(&self, what: Happened) {
+        let mut status = self.lock();
+        let server = status.connection["profileName"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let at = chrono::Utc::now().to_rfc3339();
+        status.history.add(what, &server, at);
+    }
     pub fn state(&self, state: &str) {
         self.event("INFO", "STATE", format!("Connection state: {state}"));
-        self.lock().state = state.into();
+        let before = std::mem::replace(&mut self.lock().state, state.into());
+        let (from, to) = (
+            ConnectionState::from_name(&before),
+            ConnectionState::from_name(state),
+        );
+        let told = match (from, to) {
+            (_, Some(ConnectionState::Connected)) => Some(Happened::Connected),
+            (from, Some(ConnectionState::Disconnected))
+                if from != Some(ConnectionState::Disconnected) =>
+            {
+                Some(Happened::Disconnected)
+            }
+            _ => None,
+        };
+        if let Some(what) = told {
+            self.happened(what);
+        }
+        // Shown, not refused: a wrong move must never stop a connection.
+        if !from.zip(to).is_some_and(|(from, to)| from.may_become(to)) {
+            self.event(
+                "WARN",
+                "STATE",
+                format!("Unexpected change of state from {before} to {state}"),
+            );
+        }
     }
     pub fn health(&self, state: &str, error: &str) {
         let error = self.clean(error);
@@ -713,6 +770,7 @@ impl Reporter {
                     .unwrap_or_default()
             ),
         );
+        self.clear_outage();
         self.state("connected");
         if self.exit_ip_unverified() {
             self.health(
@@ -851,6 +909,35 @@ impl Reporter {
     pub fn set_retry_settings(&self, settings: crate::recovery::RetrySettings) {
         self.lock().retry_settings.send_replace(Some(settings));
     }
+    /// Keeps the logins of these settings out of everything this report says.
+    pub fn hide_secrets(&self, config: &Config) {
+        let redactor = {
+            let mut status = self.lock();
+            status.redactor.add(config);
+            status.redactor.clone()
+        };
+        let _ = self.pipeline.sender.send(LogMsg::Hide(redactor));
+    }
+    /// The WireGuard server answered with the right keys.
+    pub(super) fn record_handshake(&self) {
+        let mut status = self.lock();
+        status.quality.handshake = Some(std::time::Instant::now());
+        status.connection["lastHandshake"] = json!(chrono::Utc::now().to_rfc3339());
+    }
+    pub(super) fn clear_handshake(&self) {
+        self.lock().quality.handshake = None;
+    }
+    pub(super) fn handshake_after(&self, since: std::time::Instant) -> bool {
+        self.lock().quality.handshake.is_some_and(|at| at >= since)
+    }
+    /// A handshake stayed without an answer; the next check looks closer.
+    pub(super) fn suspect_upstream(&self) {
+        let mut status = self.lock();
+        status.quality.upstream_suspect = true;
+        if status.state == "connected" {
+            status.probe_requested.notify_one();
+        }
+    }
     /// True once after a burst of upstream failures.
     pub(super) fn take_upstream_suspect(&self) -> bool {
         std::mem::take(&mut self.lock().quality.upstream_suspect)
@@ -904,6 +991,12 @@ impl Reporter {
     /// Per-target forwarding failure (item 3.3): sampled WARN, not
     /// ERROR — a refused destination is not a tunnel fault.
     /// `destination` is host:port only.
+    pub(super) fn login_pacer<T>(
+        &self,
+        act: impl FnOnce(&mut crate::recovery::LoginPacer) -> T,
+    ) -> T {
+        act(&mut self.lock().login_pacer)
+    }
     pub(super) fn forwarding_failure(&self, conn_id: u64, destination: &str, reason: &str) {
         let log = {
             let mut s = self.lock();
@@ -1150,7 +1243,20 @@ impl Reporter {
                 };
                 crate::recovery::troubleshooting(parsed)
             });
-        json!({"state":s.state,"error":s.error,"logs":s.logs,"logSession":s.log_session,"logStart":s.log_end.saturating_sub(s.logs.len() as u64),"logEnd":s.log_end,"connection":s.connection,"health":s.health,"cores":s.cores,"checks":s.checks,"recovery":s.recovery,"quality":quality,"troubleshooting":troubleshooting,"errorCode":s.recovery["lastFailure"]["errorCode"],"transportErrors":s.traffic.snapshot(std::time::Instant::now()),"administrator":administrator,"logFile":s.log_file_name,"logError":s.log_error,"dnsCache":dns_cache,"socksPort":s.quality.socks_port,"tunActive":s.quality.tun})
+        let events: Vec<Value> = s
+            .history
+            .entries()
+            .map(|entry| {
+                json!({
+                    "at": entry.at,
+                    "kind": entry.what.kind(),
+                    "detail": entry.what.detail(),
+                    "server": entry.server,
+                    "times": entry.times,
+                })
+            })
+            .collect();
+        json!({"events":events,"interruptions":s.history.interruptions(),"state":s.state,"error":s.error,"logs":s.logs,"logSession":s.log_session,"logStart":s.log_end.saturating_sub(s.logs.len() as u64),"logEnd":s.log_end,"connection":s.connection,"health":s.health,"cores":s.cores,"checks":s.checks,"recovery":s.recovery,"outage":s.outage,"quality":quality,"troubleshooting":troubleshooting,"errorCode":s.recovery["lastFailure"]["errorCode"],"transportErrors":s.traffic.snapshot(std::time::Instant::now()),"administrator":administrator,"logFile":s.log_file_name,"logError":s.log_error,"dnsCache":dns_cache,"socksPort":s.quality.socks_port,"tunActive":s.quality.tun})
     }
 }
 

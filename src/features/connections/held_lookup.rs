@@ -119,8 +119,7 @@ async fn query(resolver: SocketAddr, host: &str, kind: u16) -> Result<Vec<IpAddr
 }
 
 #[cfg(target_os = "linux")]
-fn bypass_tun(socket: &UdpSocket) -> Result<()> {
-    use std::os::fd::AsRawFd;
+pub(super) fn bypass_tun(socket: &impl std::os::fd::AsRawFd) -> Result<()> {
     let mark = BYPASS_MARK;
     let status = unsafe {
         libc::setsockopt(
@@ -133,14 +132,14 @@ fn bypass_tun(socket: &UdpSocket) -> Result<()> {
     };
     ensure!(
         status == 0,
-        "marking the lookup failed: {}",
+        "marking the connection failed: {}",
         std::io::Error::last_os_error()
     );
     Ok(())
 }
 #[cfg(not(target_os = "linux"))]
-fn bypass_tun(_: &UdpSocket) -> Result<()> {
-    anyhow::bail!("lookups outside the tunnel are not supported on this system")
+pub(super) fn bypass_tun<T>(_: &T) -> Result<()> {
+    anyhow::bail!("connections outside the tunnel are not supported on this system")
 }
 
 fn encode(id: u16, host: &str, kind: u16) -> Result<Vec<u8>> {

@@ -9,13 +9,10 @@
   --surface: #ffffff;
   --soft: #f5f7fa;
   --line: #dce1ea;
+  --page: var(--bg); /* behind everything */
+  --card: var(--surface); /* cards on the page */
   --ink: #141c2b;
   --muted: #566176;
-
-  /* the status panel is dark in both themes */
-  --panel: #16233a;
-  --panel-ink: #f3f6fb;
-  --panel-muted: #a9b6cd;
 
   /* meaning */
   --accent: #006c4b;
@@ -23,6 +20,11 @@
   --mint: #34d399;
   --amber: #b4690e;
   --danger: #c0283c;
+  --upload: #7a4cc2;
+
+  /* the SNI box has its own colour, used nowhere else */
+  --sni: #0b5fc4;
+  --sni-soft: #e8f1fd;
 
   /* type */
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -35,28 +37,55 @@
   --tn-radius-control: 12px;
   --tn-density: 1;
   --gap: calc(16px * var(--tn-density));
-  --rail: 76px;
-  --rail-open: 216px;
-  --bar: 32px;
+  --rail: 272px;
   --shadow: 0 12px 32px #141c2b1f;
 }
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0e1522;
-  --surface: #172133;
-  --soft: #1f2b40;
-  --line: #2e3c55;
+  --bg: #131926;
+  --surface: #1c2435;
+  --soft: #252e42;
+  --line: #344057;
+  --page: linear-gradient(100deg, #131926 35%, #181a27);
+  --card: linear-gradient(165deg, #1f283a, #1b2334 45%, #202535);
   --ink: #edf1f8;
   --muted: #a3afc4;
-  --panel: #1b2942;
   --amber: #f2b453;
   --danger: #ff8593;
+  --upload: #c3a6ff;
+  --sni: #86b9ff;
+  --sni-soft: #1a2a42;
   --shadow: 0 12px 32px #0008;
+}
+
+/* Ocean: deep water, with aqua for the SNI box and the cards that share it */
+html[data-ui-theme="ocean"] {
+  --bg: #e9f2f8;
+  --soft: #f1f7fb;
+  --line: #cfdfeb;
+  --ink: #0c2233;
+  --muted: #4a6478;
+  --amber: #93530a;
+  --sni: #0b6a7d;
+  --sni-soft: #e0f2f7;
+}
+html[data-ui-theme="ocean"][data-theme="dark"] {
+  --bg: #0a1521;
+  --surface: #102235;
+  --soft: #183049;
+  --line: #2a4763;
+  --page: linear-gradient(100deg, #0a1521 35%, #0b1b2b);
+  --card: linear-gradient(165deg, #12273c, #102235 45%, #132a41);
+  --ink: #e8f3fb;
+  --muted: #9cb5ca;
+  --amber: #f2b453;
+  --sni: #5cdfe6;
+  --sni-soft: #0e2c40;
 }
 
 /* the system asked for more contrast */
 @media (prefers-contrast: more) {
-  :root { --line: #5b6678; --muted: #3a4457; }
-  html[data-theme="dark"] { --line: #8b98b0; --muted: #d5dceb; }
+  :root, html[data-ui-theme="ocean"] { --line: #5b6678; --muted: #3a4457; }
+  html[data-theme="dark"], html[data-ui-theme="ocean"][data-theme="dark"] { --line: #8b98b0; --muted: #d5dceb; }
 }

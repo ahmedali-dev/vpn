@@ -45,6 +45,133 @@ mod forwarding_tests {
         }
     }
 
+    /// Automatic shows the network only the SNI host, and still accepts only a
+    /// trusted certificate for the real server name.
+    #[tokio::test]
+    async fn automatic_sends_only_the_sni_host_and_checks_the_real_name() {
+        let server = test_server::server().await;
+        let ca = server.ca.path().to_str().unwrap();
+        // Reads the name in the first packet, then carries the bytes on.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (real, names) = (server.port, Arc::new(Mutex::new(Vec::new())));
+        let seen = names.clone();
+        let network = tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let (name, first) = crate::hostname::recover(&mut client).await.unwrap();
+                seen.lock().unwrap().push(name);
+                let mut server = TcpStream::connect(("127.0.0.1", real)).await.unwrap();
+                server.write_all(&first).await.unwrap();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        let check = |host: &'static str, ca: String| async move {
+            let sni = "front.example";
+            transport::resolve_pin_candidates(host, port, "127.0.0.1", sni, "auto", &ca, "auto")
+                .await
+        };
+        let pin = check("localhost", ca.into()).await.unwrap();
+        assert_eq!(pin.as_deref(), Some(server.certificate_pin.as_str()));
+        let wrong_name = check("other.example", ca.into()).await;
+        assert!(format!("{:#}", wrong_name.unwrap_err()).contains("this server is other.example"));
+        assert!(
+            check("localhost", String::new()).await.is_err(),
+            "untrusted"
+        );
+        assert_eq!(*names.lock().unwrap(), ["front.example"; 3]);
+        network.abort();
+    }
+
+    /// The test server refuses IPv6 addresses, like a server without IPv6.
+    #[tokio::test]
+    async fn a_server_without_ipv6_is_noticed_and_websites_use_their_names() {
+        let server = test_server::server().await;
+        let args = [
+            "-H",
+            "127.0.0.1",
+            "-P",
+            &server.port.to_string(),
+            "-S",
+            "localhost",
+            "-u",
+            "alice",
+            "-p",
+            "secret",
+            "-tls-ca",
+            server.ca.path().to_str().unwrap(),
+            "-ssh-host-key",
+            &server.ssh_fingerprint,
+        ];
+        let c = Config::parse(&args.map(String::from)).unwrap();
+        let report = Reporter::default();
+        let pin = Some(server.certificate_pin.as_str());
+        let key = Arc::new(Mutex::new(None));
+        let ssh = transport::connect_ssh_logged(&c, pin, key, report.clone());
+        let pool = transport::SshPool::from_sessions(vec![Arc::new(ssh.await.unwrap())]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let access = |server: String| super::super::forwarding::Ipv6Access::new(false, server);
+        let name = format!("127.0.0.1:{}", server.port);
+        let task = tokio::spawn(super::super::forwarding::socks_server(
+            listener,
+            Arc::new(pool),
+            10,
+            access(name.clone()),
+            cancel.clone(),
+            report.clone(),
+            Duration::from_secs(5),
+            Default::default(),
+            Arc::default(),
+            false,
+        ));
+        let open = |ip: &'static str, to: u16| async move {
+            let mut client = TcpStream::connect(port).await.unwrap();
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            client.read_exact(&mut [0; 2]).await.unwrap();
+            let mut request = vec![5, 1, 0, 4];
+            request.extend(ip.parse::<std::net::Ipv6Addr>().unwrap().octets());
+            request.extend(to.to_be_bytes());
+            client.write_all(&request).await.unwrap();
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            (reply[1], client)
+        };
+        // The same address twice proves nothing; a second address does.
+        for ip in ["2001:db8::1", "2001:db8::1", "2001:db8::2"] {
+            assert_eq!(open(ip, 443).await.0, 4);
+        }
+        let (reply, mut client) = open("2001:db8::1", 443).await;
+        assert_eq!(reply, 0);
+        let hello = crate::hostname::tests::client_hello(true);
+        client.write_all(&hello).await.unwrap();
+        let mut echo = vec![0; hello.len()];
+        let back = tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut echo));
+        back.await.unwrap().unwrap();
+        assert_eq!(echo, hello);
+        // Other services send no name, so they still get the plain answer.
+        for _ in 0..30 {
+            assert_eq!(open("2001:db8::1", 22).await.0, 4);
+        }
+        let snapshot = report.snapshot();
+        let text = snapshot["logs"].as_str().unwrap();
+        // A destination that keeps failing must not fill the log.
+        let lines = text
+            .lines()
+            .filter(|line| line.contains("]:22") || line.contains("::1:22"));
+        assert!((1..6).contains(&lines.count()), "{text}");
+        assert!(text.contains("via hostname example.com"), "{text}");
+        assert_eq!(text.matches("This server has no IPv6").count(), 1);
+        // A reconnect knows it at once; another server starts from scratch.
+        assert!(access(name).use_name("2001:db8::1", 443));
+        assert!(!access("other.example:443".into()).use_name("2001:db8::1", 443));
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
     async fn recovered_request(data: &[u8]) {
         let server = test_server::server().await;
         let c = Config::parse(&[
@@ -184,7 +311,7 @@ mod benchmark_tests {
             listener,
             pool.clone(),
             64,
-            false,
+            Default::default(),
             cancel.clone(),
             report.clone(),
             Duration::from_secs(10),
@@ -475,6 +602,77 @@ mod recovery_monitor_tests {
         assert!(logs.contains("upload flowing"), "{logs}");
         assert!(logs.contains("SSH liveness failed"), "{logs}");
         assert!(logs.contains("counting toward restart"), "{logs}");
+    }
+    /// The upload window used to reach back to the last failed check, so an
+    /// upload that ended long ago was reported as current load.
+    #[tokio::test]
+    async fn an_upload_that_ended_before_the_last_check_is_not_load() {
+        let report = reporter_with_counters();
+        let uploading = report.clone();
+        let (mut ticks, mut cycle) = (0, 0);
+        let result = monitor_connection_with_liveness(
+            CancellationToken::new(),
+            report.clone(),
+            || {
+                ticks += 1;
+                if ticks >= 60 {
+                    bail!("stop")
+                }
+                Ok(())
+            },
+            move || {
+                cycle += 1;
+                let failed = cycle > 2;
+                if cycle == 1 {
+                    let (up, _) = uploading.byte_counters();
+                    up.fetch_add(64 * 1024 * 1024, Ordering::Relaxed);
+                }
+                async move {
+                    if failed {
+                        bail!("https leg failed")
+                    }
+                    Ok(ProbeOutcome::Healthy(None))
+                }
+            },
+            Duration::from_millis(1),
+            Duration::from_millis(2),
+            Some(|| async { Ok(()) }),
+        )
+        .await;
+        assert!(result.unwrap_err().to_string().contains("stop"));
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert!(logs.contains("SSH liveness confirmed"), "{logs}");
+        assert!(!logs.contains("under upload load"), "{logs}");
+    }
+    #[tokio::test]
+    async fn a_connection_is_kept_while_this_device_has_no_internet() {
+        let report = reporter_with_counters();
+        report.lock().outage = json!({"cause": "internet"});
+        let returned = report.clone();
+        let mut cycle = 0;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            monitor_connection(
+                CancellationToken::new(),
+                report.clone(),
+                || Ok(()),
+                move || {
+                    cycle += 1;
+                    if cycle == 8 {
+                        // The internet is back, but the server is gone.
+                        returned.lock().outage = json!({"cause": "server"});
+                    }
+                    async move { bail!("no reply in cycle {cycle}") }
+                },
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+            ),
+        )
+        .await
+        .expect("a dead server must still be detected");
+        assert!(format!("{:#}", result.unwrap_err()).contains("cycle 8"));
+        let logs = report.snapshot()["logs"].as_str().unwrap().to_string();
+        assert_eq!(logs.matches("for the internet to return").count(), 1);
     }
     #[tokio::test]
     async fn https_leg_failure_with_ssh_liveness_is_degraded_not_restart() {
@@ -1036,8 +1234,10 @@ mod recovered_failure_tests {
 mod fault_tests {
     use super::super::forwarding::{ForwardTimeouts, socks_server};
     use super::super::handover::{Handover, HandoverSlot, hand_over, respond};
+    use super::super::upkeep::{RESTORE_LIMIT, Restore, Task, Upkeep};
     use super::*;
     use crate::network::NetworkEvent;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
     use test_server::{DOWNLOAD_HOST, FaultyLink, TestServer};
 
@@ -1104,7 +1304,7 @@ mod fault_tests {
             listener,
             pool.clone(),
             64,
-            false,
+            Default::default(),
             cancel.clone(),
             report.clone(),
             Duration::from_secs(5),
@@ -1278,5 +1478,332 @@ mod fault_tests {
         assert!(respond(NetworkEvent::Ipv6Only, &slot(&t), &t.cancel, &t.report).await);
         let mut client = open(t.proxy, "echo.test").await.unwrap();
         echo(&mut client).await.unwrap();
+    }
+
+    fn upkeep(t: &Tunnel) -> (Upkeep, Arc<Restore>) {
+        let restore = Arc::new(Restore::default());
+        let upkeep = Upkeep {
+            pool: t.pool.clone(),
+            config: t.config.clone(),
+            pin: Some(t.pin.clone()),
+            first_key: Default::default(),
+            report: t.report.clone(),
+            restore: restore.clone(),
+            cancel: t.cancel.clone(),
+        };
+        (upkeep, restore)
+    }
+    async fn login(t: &Tunnel) -> transport::SshSession {
+        let key = Default::default();
+        transport::connect_ssh_logged(&t.config, Some(&t.pin), key, Reporter::default())
+            .await
+            .map(Arc::new)
+            .unwrap()
+    }
+    /// Downloads until the connection ends; counts the bytes.
+    fn download(mut client: TcpStream) -> (Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        let bytes = Arc::new(AtomicU64::new(0));
+        let count = bytes.clone();
+        let task = tokio::spawn(async move {
+            let mut buffer = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = client.read(&mut buffer).await {
+                count.fetch_add(n as u64, Ordering::Relaxed);
+            }
+        });
+        (bytes, task)
+    }
+    fn logs(t: &Tunnel) -> String {
+        t.report.flush_logs(Duration::from_secs(2));
+        t.report.snapshot()["logs"].as_str().unwrap().to_owned()
+    }
+
+    /// 11.0.4 closed a replaced session after 120 s, download or not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_session_is_kept_while_a_download_runs_on_it() {
+        let t = tunnel(1).await;
+        let (bytes, reader) = download(open(t.proxy, DOWNLOAD_HOST).await.unwrap());
+        let old = t.pool.replace_slot(0, login(&t).await).unwrap();
+        let session = old.session.clone();
+        let drained = tokio::spawn(async move { old.drain(SHORT, SHORT * 15).await });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let before = bytes.load(Ordering::Relaxed);
+        tokio::time::sleep(SHORT * 5).await;
+        assert!(bytes.load(Ordering::Relaxed) > before, "download was cut");
+        assert!(!session.is_closed());
+        reader.abort();
+        tokio::time::timeout(Duration::from_secs(5), drained)
+            .await
+            .expect("session must end with its download")
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replaced_session_with_only_idle_connections_still_ends() {
+        let t = tunnel(1).await;
+        let _idle = open(t.proxy, "echo.test").await.unwrap();
+        let old = t.pool.replace_slot(0, login(&t).await).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), old.drain(SHORT, SHORT))
+            .await
+            .expect("idle connections must not keep a session forever");
+        assert_eq!(old.active_channels(), 1);
+    }
+
+    /// Live log 2026-12-31 23:40: a new session was 300 ms away when the whole
+    /// connection was torn down.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pool_whose_sessions_all_ended_is_restored_in_place() {
+        let t = tunnel(2).await;
+        let (upkeep, restore) = upkeep(&t);
+        tokio::spawn(upkeep.run());
+        t.link.close_existing();
+        while !t.pool.is_closed() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(restore.allows(true));
+        // An application that connects in the gap waits instead of failing.
+        let mut client = open(t.proxy, "echo.test").await.unwrap();
+        echo(&mut client).await.unwrap();
+        assert!(restore.allows(t.pool.is_closed()));
+        assert!(logs(&t).contains("without a full reconnect"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pool_that_cannot_be_restored_is_given_up_soon() {
+        let t = tunnel(1).await;
+        let (upkeep, restore) = upkeep(&t);
+        t.link.refuse_new();
+        t.link.close_existing();
+        let started = Instant::now();
+        tokio::time::timeout(RESTORE_LIMIT, upkeep.run())
+            .await
+            .expect("upkeep must stop");
+        assert!(!restore.allows(true));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Live log 2027-01-01 00:00: timeouts of a replaced session marked each
+    /// new session in its slot, which was then replaced as well.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn late_timeouts_never_blame_the_replacement() {
+        let t = tunnel(1).await;
+        let old = t.pool.replace_slot(0, login(&t).await).unwrap();
+        t.pool.mark_suspect(&old.session);
+        assert!(t.pool.suspect_slots().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_session_that_does_not_answer_is_replaced() {
+        let t = tunnel(1).await;
+        let (session, guard, _) = t.pool.acquire_session().unwrap();
+        drop(guard);
+        t.pool.mark_suspect(&session);
+        // It answers: the destination was slow, not the session.
+        assert_eq!(t.pool.slot_to_replace(SHORT * 20).await, None);
+        assert!(t.pool.suspect_slots().is_empty());
+        t.link.blackhole_existing();
+        t.pool.mark_suspect(&session);
+        assert_eq!(t.pool.slot_to_replace(SHORT * 5).await, Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_session_is_opened_while_the_server_is_unreachable() {
+        let t = tunnel(1).await;
+        let (session, guard, _) = t.pool.acquire_session().unwrap();
+        drop(guard);
+        t.link.blackhole_existing();
+        t.pool.mark_suspect(&session);
+        let (upkeep, _) = upkeep(&t);
+        for cause in ["internet", "server"] {
+            t.report.lock().outage = json!({ "cause": cause });
+            assert_eq!(upkeep.next_task(&mut 0).await, Task::Wait);
+        }
+        t.report.clear_outage();
+        let replace = upkeep.next_task(&mut 0).await;
+        assert_eq!(replace, Task::Replace(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_more_session_is_opened_when_all_carry_downloads() {
+        let t = tunnel(2).await;
+        let first = download(open(t.proxy, DOWNLOAD_HOST).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(!t.pool.all_busy());
+        let second = download(open(t.proxy, DOWNLOAD_HOST).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(t.pool.all_busy());
+        let (upkeep, _) = upkeep(&t);
+        assert_eq!(upkeep.next_task(&mut 1).await, Task::Wait);
+        assert_eq!(upkeep.next_task(&mut 2).await, Task::Extra);
+        t.pool.add_extra(login(&t).await);
+        assert_eq!((t.pool.live_count(), t.pool.target()), (3, 3));
+        // New connections get the free session.
+        let _quiet = open(t.proxy, "echo.test").await.unwrap();
+        assert_eq!(t.pool.load_snapshot()[2], 1);
+        // A server that refused once is not asked again.
+        t.report
+            .login_pacer(crate::recovery::LoginPacer::refuse_extra);
+        assert_eq!(upkeep.next_task(&mut 2).await, Task::Wait);
+        first.1.abort();
+        second.1.abort();
+    }
+
+    /// Live log 2027-01-01 12:45: a server that allows two logins ended all of
+    /// them every minute, because the extra one was opened again each time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_ends_all_logins_gets_no_extra_one_again() {
+        let t = tunnel(2).await;
+        t.pool.add_extra(login(&t).await);
+        assert_eq!((t.pool.live_count(), t.pool.target()), (3, 3));
+        let (running, _) = upkeep(&t);
+        let cancel = running.cancel.clone();
+        let task = tokio::spawn(running.run());
+        t.link.close_existing();
+        let restored = async {
+            while t.pool.target() != 2 || t.pool.live_count() != 2 {
+                tokio::time::sleep(SHORT).await;
+            }
+        };
+        let limit = Duration::from_secs(10);
+        tokio::time::timeout(limit, restored)
+            .await
+            .expect("two logins");
+        cancel.cancel();
+        task.await.unwrap();
+        // The next connection has a new report, and still knows.
+        let (mut next, _) = upkeep(&t);
+        next.report = Reporter::default();
+        assert_eq!(next.next_task(&mut 2).await, Task::Wait);
+        // Another login on the same server is not affected.
+        next.config.flags.insert("u".into(), "bob".into());
+        assert_eq!(next.next_task(&mut 2).await, Task::Extra);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_log_says_why_a_server_refused() {
+        let t = tunnel(1).await;
+        *t._server.refuse_with.lock().unwrap() = Some("HTTP/1.1 503 Too many users\r\n\r\n");
+        let first = Arc::new(Mutex::new(None));
+        let refused =
+            transport::connect_ssh_logged(&t.config, Some(&t.pin), first, t.report.clone());
+        let error = refused.await.err().expect("refused");
+        assert!(crate::recovery::server_closed_during_kex(&error));
+        let snapshot = t.report.snapshot();
+        let text = snapshot["logs"].as_str().unwrap();
+        assert!(
+            text.contains("after saying: HTTP/1.1 503 Too many users"),
+            "{text}"
+        );
+    }
+
+    /// Live log 2027-01-01 14:26: with unsent data on a dead line, the goodbye
+    /// to the old sessions held up the reconnect for 21 seconds.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dead_line_full_of_data_does_not_delay_the_reconnect() {
+        let t = tunnel(1).await;
+        let mut uploads = Vec::new();
+        for _ in 0..24 {
+            uploads.push(open(t.proxy, "echo.test").await.unwrap());
+        }
+        t.link.blackhole_existing();
+        for mut upload in uploads {
+            tokio::spawn(async move {
+                let block = vec![7; 1 << 16];
+                while upload.write_all(&block).await.is_ok() {}
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Apps keep asking for new connections, and nothing can be sent.
+        for _ in 0..16 {
+            tokio::spawn(open(t.proxy, "echo.test"));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let started = Instant::now();
+        let goodbye = tokio::time::timeout(Duration::from_secs(8), t.pool.disconnect_all());
+        assert!(goodbye.await.is_ok(), "the goodbye never finished");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// Plan, stage 1: 1 GB through a replaced session and a 10 s outage.
+    /// Slow: cargo test --release -- --ignored large_download
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "takes about a minute"]
+    async fn large_download_survives_a_replacement_and_an_outage() {
+        let t = tunnel(2).await;
+        let (upkeep, restore) = upkeep(&t);
+        tokio::spawn(upkeep.run());
+        t.link.delay(Duration::from_millis(1));
+        let (bytes, reader) = download(open(t.proxy, DOWNLOAD_HOST).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let slot = t.pool.load_snapshot().iter().position(|n| *n == 1).unwrap();
+        let old = t.pool.replace_slot(slot, login(&t).await).unwrap();
+        tokio::spawn(async move { old.drain(SHORT, Duration::from_secs(12)).await });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        t.link.blackhole_existing();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let held = bytes.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert_eq!(bytes.load(Ordering::Relaxed), held, "outage was not real");
+        t.link.end_outage();
+        let started = Instant::now();
+        while bytes.load(Ordering::Relaxed) < 1 << 30 {
+            assert!(!reader.is_finished(), "download was cut");
+            assert!(started.elapsed() < Duration::from_secs(240), "too slow");
+            tokio::time::sleep(SHORT).await;
+        }
+        assert!(restore.allows(t.pool.is_closed()));
+        println!("1 GB after the outage in {:?}", started.elapsed());
+        reader.abort();
+    }
+
+    /// Plan, stage 1: no growth in memory or open files over a long run with
+    /// drops and replacements. SOAK_SECS sets the length (default 60).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "takes a minute or more"]
+    async fn long_run_does_not_leak() {
+        fn usage() -> (usize, usize) {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let rss = status.lines().find(|l| l.starts_with("VmRSS")).unwrap();
+            let rss = rss.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (rss, std::fs::read_dir("/proc/self/fd").unwrap().count())
+        }
+        let length = std::env::var("SOAK_SECS").map_or(60, |s| s.parse().unwrap());
+        let (length, started) = (Duration::from_secs(length), Instant::now());
+        let t = tunnel(2).await;
+        let (upkeep, restore) = upkeep(&t);
+        tokio::spawn(upkeep.run());
+        let (mut round, mut failed, mut warm) = (0u32, 0u32, None);
+        while started.elapsed() < length {
+            round += 1;
+            for _ in 0..5 {
+                match open(t.proxy, "echo.test").await {
+                    Ok(mut client) => drop(echo(&mut client).await),
+                    Err(_) => failed += 1,
+                }
+            }
+            if round.is_multiple_of(4) {
+                t.link.close_existing();
+            } else if let Ok(session) = transport::connect_ssh_logged(
+                &t.config,
+                Some(&t.pin),
+                Default::default(),
+                Reporter::default(),
+            )
+            .await
+                && let Some(old) = t.pool.replace_slot(0, Arc::new(session))
+            {
+                tokio::spawn(async move { old.drain(SHORT, SHORT).await });
+            }
+            tokio::time::sleep(SHORT * 5).await;
+            assert!(restore.allows(t.pool.is_closed()), "gave up, round {round}");
+            if warm.is_none() && started.elapsed() > length / 3 {
+                warm = Some(usage());
+            }
+        }
+        let (before, after) = (warm.unwrap(), usage());
+        println!("{round} rounds, {failed} refused; KiB and files {before:?} -> {after:?}");
+        assert_eq!(failed, 0);
+        assert!(after.0 < before.0 + 16 * 1024, "memory grew");
+        assert!(after.1 < before.1 + 20, "open files grew");
     }
 }

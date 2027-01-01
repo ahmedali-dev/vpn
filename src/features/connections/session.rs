@@ -3,8 +3,10 @@
 //! Starts, cancels and joins one connection session and its cleanup task.
 
 use super::orchestrator::run;
+use super::server::Server;
 use super::status::Reporter;
 use crate::config::Config;
+use crate::domain::history::Happened;
 use crate::recovery::permanent;
 use serde_json::Value;
 use serde_json::json;
@@ -25,12 +27,19 @@ impl Session {
         Self::start_with_report(config, report)
     }
     pub fn start_with_report(config: Config, report: Reporter) -> Self {
+        Self::start_with_backups(vec![Server::unnamed(config)], report)
+    }
+    /// The first server is used; the others take over when it stays down.
+    pub fn start_with_backups(servers: Vec<Server>, report: Reporter) -> Self {
+        for server in servers.iter().skip(1) {
+            report.hide_secrets(&server.config);
+        }
         let cancel = CancellationToken::new();
         let c = cancel.clone();
         report.state("connecting");
         let r = report.clone();
         let task = tokio::spawn(async move {
-            let result = run(config, c.clone(), r.clone()).await;
+            let result = run(servers, c.clone(), r.clone()).await;
             {
                 let mut status = r.lock();
                 if status.recovery.is_object() {
@@ -46,6 +55,7 @@ impl Session {
                 r.health("disconnected", "");
             } else if let Err(e) = result {
                 let message = r.clean(&format!("{e:#}"));
+                r.happened(Happened::Stopped(crate::recovery::category(&e)));
                 r.event_failure("SESSION", crate::recovery::category(&e), &message);
                 r.health("failed", &message);
                 let mut s = r.lock();

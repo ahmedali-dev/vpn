@@ -76,14 +76,14 @@ function fixture() {
   return { el, created, run: (code) => vm.runInContext(code, context) };
 }
 
-test('empty library offers Add SSH / Add V2Ray / Import actions', () => {
+test('empty library offers Add and Import', () => {
   const { el, run } = fixture();
   run('savedProfiles = []; selectedProfileId = 0; renderProfiles();');
   const empty = el('profileCards').children[0];
   assert.equal(empty.className, 'emptyProfiles');
   const actions = empty.children.find((c) => c.className === 'emptyActions');
   assert.deepEqual(actions.children.map((b) => b.textContent),
-    ['Add SSH profile', 'Add V2Ray profile', 'Import profile']);
+    ['Add a server', 'Import']);
 });
 
 test('no-results state offers Clear search & filters and it resets', () => {
@@ -115,14 +115,12 @@ test('badges are chips and show no latency test results', () => {
   assert.match(actions.children[0].innerHTML, /<span>Connect<\/span>/);
 });
 
-test('dashboard sets state hook, Retry label and TUN chip', () => {
+test('a failed connection can be started again and keeps the routing choice', () => {
   const { el, run } = fixture();
   run(`savedProfiles = [{ id: 1, name: 'A', mode: 'ssh', args: ['-H', 'a.example.com', '-tun'] }];
        selectedProfileId = 1; connectionState = 'error'; latestStatus = { state: 'error' };
        updateDashboard();`);
   assert.equal(run('document.body.dataset.connectionState'), 'error');
-  assert.equal(el('summaryState').dataset.state, 'error');
-  assert.equal(el('quickConnectText').textContent, 'Retry connection');
-  assert.equal(el('quickTunState').textContent, 'ON');
-  assert.equal(el('quickTunState').dataset.on, 'true');
+  assert.equal(el('quickConnectText').textContent, 'Connect');
+  assert.equal(el('quickTun').checked, true);
 });

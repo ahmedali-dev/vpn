@@ -95,6 +95,7 @@ pub const VALUE_FLAGS: &[&str] = &[
     // Reconnect policy. Attempts: 0 (default) = keep trying. Interval in ms:
     // 0 (default) = automatic, growing delays.
     "reconnect-max-attempts",
+    "after-retry-limit",
     "reconnect-interval-ms",
     "reconnect-max-delay-ms",
     // Light check through the tunnel for cores that give no other proof of
@@ -136,6 +137,11 @@ pub const VALUE_FLAGS: &[&str] = &[
     "payload-file",
     "payload-stage",
     "v2ray-link",
+    // The text of a WireGuard file. Holds the private key, so it is treated
+    // like a password everywhere.
+    "wg-config",
+    // A website name that is sent just before each WireGuard handshake.
+    "wg-sni",
     "v2ray-sni",
     "v2ray-cert-sha256",
     "v2ray-protocol",
@@ -208,48 +214,88 @@ pub const VALUE_FLAGS: &[&str] = &[
     "dns-bootstrap-url",
 ];
 
+fn read_flags(args: &[String]) -> Result<HashMap<String, String>> {
+    ensure!(args.len() <= 256, "too many arguments");
+    let mut flags = HashMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        ensure!(args[i].starts_with('-'), "unexpected positional argument");
+        let raw = args[i].trim_start_matches('-');
+        let (key, inline) = raw
+            .split_once('=')
+            .map_or((raw, None), |(k, v)| (k, Some(v)));
+        let value = if BOOL_FLAGS.contains(&key) {
+            let v = inline.unwrap_or("true");
+            ensure!(["true", "false"].contains(&v), "invalid boolean for {key}");
+            v.to_owned()
+        } else {
+            ensure!(VALUE_FLAGS.contains(&key), "unknown option: -{key}");
+            match inline {
+                Some(v) => v.to_owned(),
+                None => {
+                    i += 1;
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("missing value for -{key}"))?
+                        .clone()
+                }
+            }
+        };
+        ensure!(
+            value.len() <= 65536 && !value.contains('\0'),
+            "invalid option value"
+        );
+        flags.insert(key.to_owned(), value);
+        i += 1;
+    }
+    Ok(flags)
+}
+
 #[derive(Clone, Default)]
 pub struct Config {
     pub flags: HashMap<String, String>,
 }
 impl Config {
     pub fn parse(args: &[String]) -> Result<Self> {
-        ensure!(args.len() <= 256, "too many arguments");
-        let mut flags = HashMap::new();
-        let mut i = 0;
-        while i < args.len() {
-            ensure!(args[i].starts_with('-'), "unexpected positional argument");
-            let raw = args[i].trim_start_matches('-');
-            let (key, inline) = raw
-                .split_once('=')
-                .map_or((raw, None), |(k, v)| (k, Some(v)));
-            let value = if BOOL_FLAGS.contains(&key) {
-                let v = inline.unwrap_or("true");
-                ensure!(["true", "false"].contains(&v), "invalid boolean for {key}");
-                v.to_owned()
-            } else {
-                ensure!(VALUE_FLAGS.contains(&key), "unknown option: -{key}");
-                match inline {
-                    Some(v) => v.to_owned(),
-                    None => {
-                        i += 1;
-                        args.get(i)
-                            .ok_or_else(|| anyhow::anyhow!("missing value for -{key}"))?
-                            .clone()
-                    }
-                }
-            };
-            ensure!(
-                value.len() <= 65536 && !value.contains('\0'),
-                "invalid option value"
-            );
-            flags.insert(key.to_owned(), value);
-            i += 1;
+        let mut c = Self {
+            flags: read_flags(args)?,
+        };
+        c.drop_unused_compatibility();
+        c.check_general()?;
+        c.check_limits()?;
+        c.check_dns()?;
+        c.check_core_options()?;
+        crate::tun::Settings::from_config(&c)?;
+        if c.boolean("ui") {
+            return Ok(c);
         }
-        let c = Self { flags };
+        match c.mode() {
+            "ssh" => c.check_ssh_login()?,
+            "wireguard" => c.check_wireguard()?,
+            _ => c.check_core_profile()?,
+        }
+        Ok(c)
+    }
+    /// Compatibility is the choice for new servers, whatever their protocol.
+    /// Where no certificate is read first (no TLS, REALITY, Hysteria2, TUIC,
+    /// custom core files) it means nothing, so the normal checks stay.
+    fn drop_unused_compatibility(&mut self) {
+        const KEY: &str = "v2ray-cert-sha256";
+        if self.get(KEY, "auto") != "insecure" || !["xray", "v2ray"].contains(&self.mode()) {
+            return;
+        }
+        let used = self.get("v2ray-config", "").is_empty()
+            && self
+                .protocol()
+                .map_or(true, |p| p.security == "tls" && !p.uses_sing_box());
+        if !used {
+            self.flags.insert(KEY.into(), "auto".into());
+        }
+    }
+    fn check_general(&self) -> Result<()> {
+        let c = self;
         ensure!(
-            ["ssh", "xray", "v2ray"].contains(&c.mode()),
-            "mode must be ssh, xray, or v2ray"
+            ["ssh", "xray", "v2ray", "wireguard"].contains(&c.mode()),
+            "mode must be ssh, xray, v2ray or wireguard"
         );
         for (key, default, zero) in [
             ("socks-port", 1080, false),
@@ -284,6 +330,11 @@ impl Config {
                 "invalid certificate SHA256 pin"
             );
         }
+        Ok(())
+    }
+
+    fn check_limits(&self) -> Result<()> {
+        let c = self;
         for (key, default, minimum, maximum) in [
             ("ssh-connect-timeout", 45, 5, 300),
             ("tls-handshake-timeout", 15, 5, 60),
@@ -315,6 +366,10 @@ impl Config {
             "invalid ssh-window-kib: expected 0 (automatic) or 256..=32768"
         );
         ensure!(
+            ["release", "block"].contains(&c.get("after-retry-limit", "release")),
+            "after-retry-limit must be release or block"
+        );
+        ensure!(
             ["on", "off"].contains(&c.get("idle-check", "on")),
             "invalid idle-check: expected on or off"
         );
@@ -337,6 +392,11 @@ impl Config {
                 .contains(&c.get("xray-log-level", "info")),
             "invalid xray-log-level: expected none, error, warning, info or debug"
         );
+        Ok(())
+    }
+
+    fn check_dns(&self) -> Result<()> {
+        let c = self;
         for (key, default) in [
             ("tun-dns-server", "1.1.1.1"),
             ("tun-dns-server-2", "9.9.9.9"),
@@ -377,6 +437,11 @@ impl Config {
             ["text", "ndjson"].contains(&c.get("log-format", "text")),
             "invalid log-format: expected text or ndjson"
         );
+        Ok(())
+    }
+
+    fn check_core_options(&self) -> Result<()> {
+        let c = self;
         // Xray option ranges (generated config values; see xray.rs).
         let mux_concurrency = c.number("xray-mux-concurrency", 8)?;
         ensure!(
@@ -438,71 +503,94 @@ impl Config {
         c.routing_rules()?;
         c.backup_endpoints()?;
         c.probe_endpoints()?;
-        crate::tun::Settings::from_config(&c)?;
-        if c.boolean("ui") {
-            return Ok(c);
-        }
-        if c.mode() == "ssh" {
+        Ok(())
+    }
+
+    fn check_ssh_login(&self) -> Result<()> {
+        let c = self;
+        ensure!(
+            !c.get("H", "").is_empty()
+                && !c.get("u", "").is_empty()
+                && (!c.get("p", "").is_empty() || !c.get("ssh-key-file", "").is_empty()),
+            "SSH requires -H, -P, -u and a password (-p) or key file (-ssh-key-file)"
+        );
+        let p = c.number("P", 0)?;
+        ensure!(p > 0 && p <= 65535, "invalid SSH port");
+        ensure!(
+            !c.get("H", "").contains(['\r', '\n', ' ']),
+            "invalid SSH host"
+        );
+        Ok(())
+    }
+
+    fn check_wireguard(&self) -> Result<()> {
+        self.wireguard()?;
+        let sni = self.get("wg-sni", "");
+        ensure!(
+            sni.is_empty() || valid_host_name(sni),
+            "The SNI host must be a name such as web.example.com"
+        );
+        for flag in ["proxy", "payload-file", "backup-endpoints", "v2ray-config"] {
             ensure!(
-                !c.get("H", "").is_empty()
-                    && !c.get("u", "").is_empty()
-                    && (!c.get("p", "").is_empty() || !c.get("ssh-key-file", "").is_empty()),
-                "SSH requires -H, -P, -u and a password (-p) or key file (-ssh-key-file)"
+                self.get(flag, "").is_empty(),
+                "-{flag} does not apply to WireGuard"
             );
-            let p = c.number("P", 0)?;
-            ensure!(p > 0 && p <= 65535, "invalid SSH port");
+        }
+        ensure!(
+            !self.xray_options().any(),
+            "Xray options do not apply to WireGuard"
+        );
+        Ok(())
+    }
+
+    fn check_core_profile(&self) -> Result<()> {
+        let c = self;
+        ensure!(
+            c.get("proxy", "").is_empty() && c.get("payload-file", "").is_empty(),
+            "proxy/payload options apply only to SSH"
+        );
+        ensure!(
+            c.get("backup-endpoints", "").is_empty()
+                || (c.get("v2ray-config", "").is_empty() && c.get("v2ray-link", "").is_empty()),
+            "backup-endpoints require SSH or field-based Xray settings (the endpoint inside a share link or custom config cannot be rotated)"
+        );
+        if c.get("v2ray-config", "").is_empty() {
+            let p = c.protocol()?;
             ensure!(
-                !c.get("H", "").contains(['\r', '\n', ' ']),
-                "invalid SSH host"
+                !p.is_quic()
+                    || (["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto"))
+                        && !c.xray_options().any()
+                        && c.mode() == "xray"),
+                "Hysteria2 and TUIC always verify the certificate and do not support pins or Xray options"
+            );
+            ensure!(
+                p.security == "tls"
+                    || ["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto")),
+                "certificate pins require TLS"
             );
         } else {
             ensure!(
-                c.get("proxy", "").is_empty() && c.get("payload-file", "").is_empty(),
-                "proxy/payload options apply only to SSH"
+                !c.boolean("block-quic"),
+                "set UDP/QUIC policy inside a custom core configuration"
             );
             ensure!(
-                c.get("backup-endpoints", "").is_empty()
-                    || (c.get("v2ray-config", "").is_empty() && c.get("v2ray-link", "").is_empty()),
-                "backup-endpoints require SSH or field-based Xray settings (the endpoint inside a share link or custom config cannot be rotated)"
+                !c.xray_options().any(),
+                "set mux/sockopt/fragment/noise options inside a custom core configuration"
             );
-            if c.get("v2ray-config", "").is_empty() {
-                let p = c.protocol()?;
-                ensure!(
-                    !p.is_quic()
-                        || (["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto"))
-                            && !c.xray_options().any()
-                            && c.mode() == "xray"),
-                    "Hysteria2 and TUIC always verify the certificate and do not support pins or Xray options"
-                );
-                ensure!(
-                    p.security == "tls"
-                        || ["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto")),
-                    "certificate pins require TLS"
-                );
-            } else {
-                ensure!(
-                    !c.boolean("block-quic"),
-                    "set UDP/QUIC policy inside a custom core configuration"
-                );
-                ensure!(
-                    !c.xray_options().any(),
-                    "set mux/sockopt/fragment/noise options inside a custom core configuration"
-                );
-                ensure!(
-                    !c.tun(),
-                    "TUN requires a generated config and server address"
-                );
-                ensure!(
-                    ["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto")),
-                    "custom configs retain their own TLS settings"
-                );
-                ensure!(
-                    !c.flags.contains_key("v2ray-sni"),
-                    "set SNI inside custom config"
-                );
-            }
+            ensure!(
+                !c.tun(),
+                "TUN requires a generated config and server address"
+            );
+            ensure!(
+                ["auto", "none"].contains(&c.get("v2ray-cert-sha256", "auto")),
+                "custom configs retain their own TLS settings"
+            );
+            ensure!(
+                !c.flags.contains_key("v2ray-sni"),
+                "set SNI inside custom config"
+            );
         }
-        Ok(c)
+        Ok(())
     }
     pub fn canonical_args(&self) -> Vec<String> {
         let mut keys: Vec<_> = self.flags.keys().collect();
@@ -564,6 +652,14 @@ impl Config {
     /// DNS failed en masse (10s exchange timeouts) on a degraded
     /// server while the tunnel itself was up.
     pub fn tun_dns_servers(&self) -> Vec<String> {
+        // A WireGuard file names the servers that work inside its network.
+        if self.mode() == "wireguard"
+            && !self.flags.contains_key("tun-dns-server")
+            && let Ok(config) = self.wireguard()
+            && !config.dns.is_empty()
+        {
+            return config.dns.iter().map(ToString::to_string).collect();
+        }
         let mut servers = vec![self.tun_dns_server().to_string()];
         let secondary = match self.flags.get("tun-dns-server-2") {
             None => {
@@ -744,7 +840,58 @@ impl Config {
     pub fn socks_port(&self) -> u16 {
         self.number("socks-port", 1080).unwrap_or(1080) as u16
     }
+    /// These device settings with the server, login and protocol of another
+    /// profile. Used to change servers while the device setup stays in place.
+    pub fn with_server_of(&self, other: &Self) -> Self {
+        let server = |flag: &str| {
+            const OWN: [&str; 12] = [
+                "mode",
+                "H",
+                "P",
+                "u",
+                "p",
+                "S",
+                "proxy",
+                "payload-file",
+                "payload-stage",
+                "backup-endpoints",
+                "wg-config",
+                "wg-sni",
+            ];
+            const GROUPS: [&str; 5] = ["ssh-", "tls-", "v2ray-", "xray-", "quic-"];
+            OWN.contains(&flag) || GROUPS.iter().any(|group| flag.starts_with(group))
+        };
+        let mut flags = self.flags.clone();
+        flags.retain(|flag, _| !server(flag));
+        flags.extend(
+            other
+                .flags
+                .iter()
+                .filter(|(flag, _)| server(flag))
+                .map(|(flag, value)| (flag.clone(), value.clone())),
+        );
+        Self { flags }
+    }
+
+    /// The WireGuard settings of a WireGuard profile.
+    pub fn wireguard(&self) -> Result<WireGuard> {
+        WireGuard::parse(self.get("wg-config", ""))
+    }
+
+    /// True when the server can reach IPv4 addresses only. Apps must then not
+    /// be offered IPv6 addresses, because those connections would fail.
+    pub fn ipv4_only(&self) -> bool {
+        match self.mode() {
+            "ssh" => self.boolean("ssh-ipv4-only"),
+            "wireguard" => self.wireguard().is_ok_and(|server| !server.has_ipv6()),
+            _ => false,
+        }
+    }
+
     pub fn protocol(&self) -> Result<Protocol> {
+        if self.mode() == "wireguard" {
+            return Ok(Protocol::for_wireguard(&self.wireguard()?));
+        }
         let mut p = if !self.get("v2ray-link", "").is_empty() {
             Protocol::parse(self.get("v2ray-link", ""))?
         } else {
@@ -769,6 +916,21 @@ impl Config {
         Ok(p)
     }
 }
+/// A website name, not an address: "web.example.com".
+pub fn valid_host_name(name: &str) -> bool {
+    let part = |part: &str| {
+        (1..=63).contains(&part.len())
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    // An address is not a host name: servers ignore or refuse it here.
+    let named = name.bytes().any(|b| b.is_ascii_alphabetic());
+    name.len() <= 253 && named && name.contains('.') && name.split('.').all(part)
+}
+
 /// Default HTTPS probe endpoints (raced, first success wins).
 pub const DEFAULT_PROBE_ENDPOINTS: &[&str] = &[
     "https://api.ipify.org",
@@ -981,7 +1143,9 @@ pub fn parse_proxy(s: &str) -> Result<Url> {
 }
 
 mod protocols;
+pub mod wireguard;
 pub use protocols::{Protocol, decode64, unescape};
+pub use wireguard::WireGuard;
 
 #[cfg(test)]
 mod settings_tests {

@@ -9,7 +9,7 @@ const EDITOR_SECTIONS = ["basic", "security", "advanced"];
 const SECURITY_FIELDS = [
   "sshTrustDetails", "observedKeyPanel", "sshPinMode", "sshInsecureNotice", "sshManualPin",
   "sshKeyFile", "sshKeyPassphrase", "sshLegacyAlgorithms", "tlsCA", "tlsVersion",
-  "sni", "pinMode", "insecureNotice", "manualPin", "blockDoh", "preTunKillSwitch", "requireExitIp",
+  "pinMode", "insecureNotice", "manualPin", "blockDoh", "preTunKillSwitch", "requireExitIp",
 ];
 const ADVANCED_FIELDS = [
   "sshAdvanced", "editorMore", "tunSettings", "routingDetails", "coreSettings",

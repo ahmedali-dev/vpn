@@ -13,6 +13,7 @@ const actionIconPaths = {
   swap: '<path d="M4 8h14m-4-4 4 4-4 4M20 16H6m4 4-4-4 4-4"/>',
   play: '<path d="m8 5 11 7-11 7Z"/>',
   stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+  warning: '<path d="M12 4 2.800 20h18.400Z"/><path d="M12 10v4M12 17h.01"/>',
   edit: '<path d="m16 3 5 5-12 12-6 1 1-6Z"/><path d="m13 6 5 5"/>',
   share:
     '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4"/>',
@@ -128,13 +129,14 @@ async function apiText(path) {
  * backend supports it, with localStorage as fallback and a one-way
  * migration of pre-existing local values into the backend. Every
  * helper degrades gracefully when fields/endpoints are absent. */
-const PREF_KEYS = ["theme", "sidebar", "closePolicy", "shortcutsEnabled", "failoverEnabled", "autostartEnabled", "reconnectMaxAttempts", "reconnectIntervalMs", "reconnectMaxDelayMs"];
+const PREF_KEYS = ["theme", "sidebar", "connectionLog", "closePolicy", "shortcutsEnabled", "failoverEnabled", "afterRetryLimit", "autostartEnabled", "reconnectMaxAttempts", "reconnectIntervalMs", "reconnectMaxDelayMs"];
 const PREF_LOCAL_KEYS = {
   theme: "tunnelnest.theme",
-  sidebar: "tunnelnest-sidebar",
+  sidebar: "tunnelnest.sidebar",
   closePolicy: "tunnelnest.closePolicy",
   shortcutsEnabled: "tunnelnest.shortcutsEnabled",
   failoverEnabled: "tunnelnest.failoverEnabled",
+  afterRetryLimit: "tunnelnest.afterRetryLimit",
   autostartEnabled: "tunnelnest.autostartEnabled",
   reconnectMaxAttempts: "tunnelnest.reconnectMaxAttempts",
   reconnectIntervalMs: "tunnelnest.reconnectIntervalMs",
@@ -155,11 +157,12 @@ function normalizePref(key, value) {
   }
   if (key === "theme")
     return ["light", "dark", "system"].includes(value) ? value : undefined;
-  if (key === "sidebar") {
-    if (value === true || value === "expanded" || value === "open") return "expanded";
-    if (value === false || value === "collapsed" || value === "closed") return "collapsed";
-    return undefined;
-  }
+  if (key === "sidebar")
+    return ["expanded", "collapsed"].includes(value) ? value : undefined;
+  if (key === "connectionLog")
+    return ["shown", "hidden"].includes(value) ? value : undefined;
+  if (key === "afterRetryLimit")
+    return ["release", "block"].includes(value) ? value : undefined;
   if (key === "closePolicy") {
     if (["minimize", "hide", "tray", "background"].includes(value)) return "minimize";
     if (["disconnect", "quit", "exit", "close"].includes(value)) return "disconnect";
@@ -190,10 +193,12 @@ function localPref(key) {
 }
 let uiPrefs = {
   theme: localPref("theme") || "system",
-  sidebar: localPref("sidebar") || "collapsed",
+  sidebar: localPref("sidebar") || "expanded",
+  connectionLog: localPref("connectionLog") || "shown",
   closePolicy: localPref("closePolicy") || "disconnect",
   shortcutsEnabled: localPref("shortcutsEnabled") !== false,
   failoverEnabled: localPref("failoverEnabled") === true,
+  afterRetryLimit: localPref("afterRetryLimit") || "release",
   autostartEnabled: localPref("autostartEnabled") === true,
   reconnectMaxAttempts: localPref("reconnectMaxAttempts") ?? 0,
   reconnectIntervalMs: localPref("reconnectIntervalMs") ?? 0,
@@ -201,7 +206,6 @@ let uiPrefs = {
   uiTheme: localPref("uiTheme"),
 };
 let prefsBackendAvailable = null;
-let applySidebarPref = null; // null unknown, true/false after probe
 function effectiveTheme(pref = uiPrefs.theme) {
   if (pref === "light" || pref === "dark") return pref;
   try {
@@ -231,13 +235,29 @@ function applyThemePref() {
   try { globalThis.TunnelNestThemes?.reapply?.(); } catch {}
   return effective;
 }
+/* Minimized, the sidebar shows only icons, so the names become tooltips. */
+function applySidebarPref() {
+  const small = uiPrefs.sidebar === "collapsed", button = document.getElementById?.("sidebarToggle");
+  if (!button || !document.body?.dataset) return;
+  document.body.dataset.sidebar = uiPrefs.sidebar;
+  button.setAttribute("aria-expanded", String(!small));
+  button.title = (small ? "Open the sidebar" : "Minimize the sidebar") + " (Ctrl+B)";
+  button.setAttribute("aria-label", button.title);
+  for (const named of document.querySelectorAll(".mainNav button, .serverRail > [data-add-server]"))
+    named.title = small ? named.textContent.trim() : "";
+}
+function toggleSidebar() {
+  return setPref("sidebar", uiPrefs.sidebar === "collapsed" ? "expanded" : "collapsed");
+}
 function syncPrefControls() {
+  applySidebarPref();
   const set = (id, value) => {
     const el = document.getElementById?.(id);
     if (el && el.value !== value) el.value = value;
   };
   set("themePref", uiPrefs.theme);
   set("closePolicyPref", uiPrefs.closePolicy);
+  set("afterRetryLimitPref", uiPrefs.afterRetryLimit);
   const shortcuts = document.getElementById?.("shortcutsEnabledPref");
   if (shortcuts) shortcuts.checked = uiPrefs.shortcutsEnabled !== false;
   const failover = document.getElementById?.("failoverEnabledPref");
@@ -245,8 +265,6 @@ function syncPrefControls() {
   const autostart = document.getElementById?.("autostartEnabledPref");
   if (autostart) autostart.checked = uiPrefs.autostartEnabled === true;
   if (typeof syncReconnectForm === "function") syncReconnectForm();
-  const hint = document.getElementById?.("sbHint");
-  if (hint) hint.hidden = uiPrefs.shortcutsEnabled === false;
   try { globalThis.TunnelNestDropdowns?.refresh(); } catch {}
 }
 async function setPref(key, value) {
@@ -308,7 +326,6 @@ async function loadPrefs() {
   }
   applyThemePref();
   syncPrefControls();
-  if (typeof applySidebarPref === "function") applySidebarPref();
   return { ...uiPrefs };
 }
 try {
@@ -356,33 +373,20 @@ function restoreProfileFocus(descriptor) {
 }
 /* Dialog open/close with explicit autofocus target + focus return. */
 const dialogReturnFocus = new WeakMap();
-/* Dialog layering: every dialog except the connection log is modal
- * (top layer). The connection log is non-modal and can be fullscreen,
- * so it must always yield to a modal dialog and only return after the
- * modal closes — otherwise it covers/competes with editor, delete,
- * share etc. dialogs (user report: "dialog is not front"). */
+/* Every dialog is modal; the connection log is a part of the page. */
 function modalDialogOpen() {
   try {
-    return [...document.querySelectorAll("dialog[open]")].some(
-      (d) => d.id !== "connectionLogDialog",
-    );
+    return document.querySelectorAll("dialog[open]").length > 0;
   } catch { return false; }
-}
-function yieldConnectionLogToModal() {
-  try {
-    const log = $("connectionLogDialog");
-    if (log?.open) log.close();
-  } catch {}
 }
 function openDialog(dialog, focusTarget) {
   if (!dialog) return;
-  if (dialog.id !== "connectionLogDialog") yieldConnectionLogToModal();
   try {
     // Only on real dialog elements: test fixtures stub addEventListener
     // by assignment, which would clobber their close() method.
     if (typeof HTMLDialogElement !== "undefined" && dialog instanceof HTMLDialogElement)
     dialog.addEventListener("close", () => {
-      // Modal closed: let the connection log return if state wants it.
+      // Modal closed: show what changed behind it.
       if (!modalDialogOpen() && typeof updateDashboard === "function")
         updateDashboard();
     }, { once: true });
@@ -412,6 +416,28 @@ function closeDialog(dialog) {
     if (back?.isConnected !== false && typeof back?.focus === "function")
       back.focus({ preventScroll: true });
   } catch {}
+}
+
+/* Asks in a window of the app, not of the system. Resolves to true or false;
+ * Escape and a click beside the window mean no. */
+function askUser({ title, text, yes, no = "Cancel", danger = false }) {
+  const dialog = $("askDialog");
+  $("askTitle").textContent = title;
+  $("askText").textContent = text;
+  $("askYes").textContent = yes;
+  $("askNo").textContent = no;
+  $("askYes").className = danger ? "danger" : "";
+  $("askMark").innerHTML = actionIcon(danger ? "warning" : "swap");
+  $("askMark").dataset.tone = danger ? "danger" : "";
+  return new Promise((resolve) => {
+    const answer = (value) => { closeDialog(dialog); resolve(value); };
+    // The close event can come late, when the next question is already open.
+    dialog.onclose = () => { if (!dialog.open) resolve(false); };
+    dialog.onclick = (event) => { if (event.target === dialog) answer(false); };
+    $("askYes").onclick = () => answer(true);
+    $("askNo").onclick = () => answer(false);
+    openDialog(dialog, danger ? "askNo" : "askYes");
+  });
 }
 
 /* Show/hide toggles for password fields (SSH + share passwords). */

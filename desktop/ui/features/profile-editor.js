@@ -4,18 +4,22 @@
  * Profile editor controller.
  * Reads imported transport details, resets editor state and applies stored arguments to form controls.
  */
+const MODE_NAMES = { ssh: "SSH", xray: "Xray", wireguard: "WireGuard" };
+function editorTitle() {
+  return currentProfileId ? "Edit server" : "Add a server";
+}
 function setMode() {
-  const ssh = $("mode").value === "ssh";
-  $("ray").hidden = ssh;
-  $("ssh").hidden = !ssh;
+  const mode = $("mode").value;
+  for (const [id, shown] of [["ssh", "ssh"], ["ray", "xray"], ["wireguard", "wireguard"]])
+    $(id).hidden = mode !== shown;
   for (const tab of document.querySelectorAll("[data-editor-mode]")) {
-    const selected = tab.dataset.editorMode === (ssh ? "ssh" : "xray");
+    const selected = tab.dataset.editorMode === mode;
     tab.classList.toggle("selected", selected);
     tab.setAttribute("aria-selected", String(selected));
     tab.tabIndex = selected ? 0 : -1;
   }
-  $("editorModeBadge").textContent = ssh ? "SSH / TLS" : "V2Ray";
-  $("editorTitle").textContent = `${currentProfileId ? "Edit" : "Add"} ${ssh ? "SSH / TLS" : "V2Ray"} profile`;
+  $("editorModeBadge").textContent = MODE_NAMES[mode] || mode;
+  $("editorTitle").textContent = editorTitle();
   refreshTrust();
 }
 $("mode").onchange = setMode;
@@ -47,7 +51,14 @@ $("sshPinMode").onchange = () => {
   $("sshInsecureNotice").hidden = $("sshPinMode").value !== "insecure";
 };
 function refreshTransportFields(network, security) {
-  $("wsDetails").hidden = !["ws", "httpupgrade", "xhttp"].includes(network);
+  const web = ["ws", "httpupgrade", "xhttp"].includes(network);
+  const tls = security !== "none";
+  $("wsDetails").hidden = !web;
+  // Without TLS there is no SNI; the WebSocket host does its job.
+  $("sniLinkBox").hidden = !tls;
+  $("wsHostBox").hidden = !web;
+  $("wsHostBox").dataset.sections = tls ? "advanced" : "basic";
+  $("wsHostNote").hidden = tls;
   $("transportExtras").hidden =
     !["grpc", "xhttp"].includes(network) && security !== "reality";
   $("grpcOptions").hidden = network !== "grpc";
@@ -72,7 +83,9 @@ async function readProfile() {
       p.Port +
       " · " +
       p.Network +
-      (imported
+      (p.Security === "none"
+        ? " · No TLS"
+        : imported
         ? " · SNI " + imported
         : " · No SNI in link · Automatic TLS name: " +
           (p.EffectiveSNI || p.Address) +
@@ -90,7 +103,6 @@ async function readProfile() {
     $("sni").placeholder = imported
       ? "Use the SNI in the link"
       : "Automatic: " + (p.EffectiveSNI || p.Address);
-    $("wsDetails").hidden = !["ws", "httpupgrade", "xhttp"].includes(p.Network);
     $("vmessFields").hidden = p.Protocol !== "vmess";
     vmessDirty = false;
     if (p.Protocol === "vmess") {
@@ -120,13 +132,55 @@ async function readProfile() {
     if ($("realityFlow")) $("realityFlow").value = p.Flow || "";
     refreshTransportFields(p.Network, p.Security);
     refreshDropdowns();
+    refreshSniBoxes();
     $("error").textContent = "";
   } catch (e) {
     if (generation === importGeneration && $("link").value.trim() === link)
       $("error").textContent = e.message;
   }
 }
-$("inspect").onclick = readProfile;
+/* Shows what a WireGuard file says, before it is saved. */
+async function readWireguard() {
+  const text = $("wgConfig").value.trim(), generation = ++importGeneration;
+  const summary = $("wgSummary");
+  summary.className = "notice";
+  summary.textContent = "";
+  if (!text) return;
+  try {
+    const p = await api("import", { link: text });
+    if (generation !== importGeneration) return;
+    // A link becomes the file it stands for.
+    if (/^(wireguard|wg):/i.test(text)) $("wgConfig").value = p.WireGuardConfig;
+    if (p.Name && !$("profileName").value.trim()) $("profileName").value = p.Name;
+    summary.className = "notice success";
+    summary.textContent = `✓ Server ${p.Address}:${p.Port}. ${(p.Warnings || []).join(" ")}`.trim();
+  } catch (error) {
+    if (generation !== importGeneration) return;
+    summary.className = "notice error";
+    summary.textContent = error.message;
+  }
+}
+$("wgConfig").addEventListener("input", () => {
+  clearTimeout(importTimer);
+  importTimer = setTimeout(readWireguard, 300);
+});
+$("chooseWgFile").onclick = () => $("wgFile").click();
+$("wgFile").onchange = async () => {
+  const file = $("wgFile").files?.[0];
+  $("wgFile").value = "";
+  if (!file) return;
+  try {
+    const input = await TunnelNestProfileInput.readFile(file);
+    if (input.kind !== "wireguard") throw new Error("This file has no WireGuard settings.");
+    $("wgConfig").value = input.value;
+    if (!$("profileName").value.trim()) $("profileName").value = file.name.replace(/\.[a-z]+$/i, "");
+    editorUserEdited = true;
+    await readWireguard();
+  } catch (error) {
+    $("wgSummary").className = "notice error";
+    $("wgSummary").textContent = error.message;
+  }
+};
 $("sni").addEventListener("input", () => {
   sniOverride = true;
 });
@@ -139,8 +193,7 @@ $("link").addEventListener("input", () => {
   $("sni").value = "";
   importedSni = "";
   $("profile").textContent = "";
-  $("wsDetails").hidden = true;
-  $("transportExtras").hidden = true;
+  refreshTransportFields("", "");
   $("wsHost").value = "";
   $("wsPath").value = "";
   importTimer = setTimeout(readProfile, 300);
@@ -158,14 +211,16 @@ function applyArgs(values) {
   vmessDirty = false;
   $("vmessFields").hidden = true;
   $("profile").textContent = "";
-  $("wsDetails").hidden = true;
-  $("transportExtras").hidden = true;
+  refreshTransportFields("", "");
   const take = (flag) => {
     const i = values.indexOf(flag);
     return i >= 0 ? values[i + 1] || "" : "";
   };
   const mode = take("-mode");
   if (mode) $("mode").value = mode;
+  $("wgConfig").value = take("-wg-config");
+  $("wgSni").value = take("-wg-sni");
+  $("wgSummary").textContent = "";
   const link = take("-v2ray-link");
   if (link) $("link").value = link;
   const sni = take("-v2ray-sni");
@@ -225,26 +280,23 @@ function applyArgs(values) {
 }
 function showProfiles() {
   if ($("connectionView").open) $("connectionView").close();
-  $("profilesNav").classList.add("selected");
-  $("newProfileNav").classList.remove("selected");
 }
 function showEditor() {
   if (savedProfiles.find((p) => p.id === currentProfileId)?.locked) return;
-  const isSshProfile = $("mode").value === "ssh";
-  $("editorTitle").textContent = `${currentProfileId ? "Edit" : "Add"} ${isSshProfile ? "SSH / TLS" : "V2Ray"} profile`;
-  $("profilesNav").classList.remove("selected");
-  $("newProfileNav").classList.add("selected");
+  $("editorTitle").textContent = editorTitle();
+  $("importInstead").hidden = !!currentProfileId;
+  refreshSniBoxes();
   refreshDropdowns();
   updateCredentialWarning();
   const wasOpen = $("connectionView").open;
   if (!wasOpen) {
     openDialog($("connectionView"),
-      isSshProfile ? ($("host").value ? "profileName" : "host") : ($("link").value ? "profileName" : "link"));
+      currentProfileId ? "profileName" : { ssh: "host", xray: "link", wireguard: "wgConfig" }[$("mode").value]);
   }
   captureEditorBaseline();
 }
-function newProfile(mode = "xray") {
-  if ($("connectionView").open && !confirmDiscardEditor()) return;
+async function newProfile(mode = "xray") {
+  if (editorHasChanges() && !(await confirmDiscardEditor())) return;
   $("tunAddress4").value = "172.30.111.1/30";
   $("tunAddress6").value = "fdfe:dcba:9876::1/126";
   $("tunStack").value = "auto";
@@ -267,25 +319,24 @@ function newProfile(mode = "xray") {
   $("routingRules").value = "";
   $("bypassLan").checked = false;
   $("routingDetails").open = false;
-  closeProfileActions();
   $("sshTrustDetails").open = false;
   editorOriginalArgs = [];
   clearTimeout(importTimer);
   currentProfileId = 0;
   $("connection").reset();
-  // Trust promise: a new profile always starts with verified TLS.
-  // form.reset() restores the HTML default; set it explicitly so a
-  // previous profile's Compatibility choice can never leak across.
-  $("pinMode").value = "auto";
-  $("sshPinMode").value = "auto";
+  // New servers start with Compatibility: it sends only the SNI host, so it
+  // also connects where the network blocks the server's real name. Saved
+  // servers keep their own choice (applyArgs).
+  $("pinMode").value = "insecure";
+  $("sshPinMode").value = "insecure";
   $("mode").value = mode;
   $("blockQuic").checked = false;
   $("healthTimeout").value = "20";
   $("sshTOFU").checked = true;
   $("profileName").value = "";
   $("profile").textContent = "";
-  $("wsDetails").hidden = true;
-  $("transportExtras").hidden = true;
+  $("wgSummary").textContent = "";
+  refreshTransportFields("", "");
   $("wsHost").value = "";
   $("wsPath").value = "";
   importedSni = "";
@@ -317,7 +368,7 @@ function validateEditorValues(values) {
     return Number.isInteger(n) && n >= 1 && n <= 65535;
   };
   if (String(values.profileName || "").trim().length > 80)
-    errors.profileName = "Profile name must be 80 characters or fewer.";
+    errors.profileName = "The name must be 80 characters or fewer.";
   if (values.mode === "ssh") {
     if (!String(values.host || "").trim())
       errors.host = "Server host is required.";
@@ -339,6 +390,9 @@ function validateEditorValues(values) {
       });
       if (keepaliveError) errors.sshInactivityTimeout = keepaliveError;
     }
+  } else if (values.mode === "wireguard") {
+    if (!String(values.wgConfig || "").trim())
+      errors.wgConfig = "Paste the WireGuard settings or choose the .conf file.";
   } else {
     const link = String(values.link || "").trim();
     if (!link) errors.link = "Paste a vmess, vless, trojan, ss, hysteria2 or tuic link.";
@@ -374,7 +428,7 @@ function fieldErrorElement(id) {
   return el;
 }
 function clearEditorValidation() {
-  for (const id of ["profileName", "host", "sshPort", "username", "password", "link", "vmessAddress",
+  for (const id of ["profileName", "host", "sshPort", "username", "password", "link", "wgConfig", "vmessAddress",
                     "vmessPort", "vmessUUID", "socks", "pac", "sshInactivityTimeout"]) {
     const input = document.getElementById?.(id);
     input?.removeAttribute?.("aria-invalid");
@@ -393,6 +447,7 @@ function validateEditor({ focus = true } = {}) {
     sshKeepaliveMax: $("sshKeepaliveMax")?.value,
     sshInactivityTimeout: $("sshInactivityTimeout")?.value,
     link: $("link").value,
+    wgConfig: $("wgConfig").value,
     vmessVisible: !$("vmessFields").hidden,
     vmessAddress: $("vmessAddress").value, vmessPort: $("vmessPort").value,
     vmessUUID: $("vmessUUID").value,
@@ -446,13 +501,21 @@ function isEditorDirty() {
   return editorUserEdited && editorBaseline !== null &&
     editorSnapshot() !== editorBaseline;
 }
-function confirmDiscardEditor() {
-  if (!isEditorDirty()) return true;
-  const ask = typeof confirm === "function" ? confirm : () => true;
-  return !!ask("Discard unsaved changes to this profile?");
+function editorHasChanges() {
+  return !!$("connectionView").open && isEditorDirty();
 }
-function requestCloseEditor() {
-  if (!confirmDiscardEditor()) return false;
+async function confirmDiscardEditor() {
+  if (!isEditorDirty()) return true;
+  const discard = await askUser({
+    title: "Discard your changes?",
+    text: "The changes to this server are not saved yet.",
+    yes: "Discard changes", no: "Keep editing", danger: true,
+  });
+  if (discard) editorBaseline = null; // so it is asked only once
+  return discard;
+}
+async function requestCloseEditor() {
+  if (!(await confirmDiscardEditor())) return false;
   editorBaseline = null;
   closeDialog($("connectionView"));
   showProfiles();
@@ -463,8 +526,8 @@ function updateCredentialWarning() {
   if (!box) return;
   const sessionOnly = !!document.getElementById?.("sessionOnly")?.checked;
   box.textContent = sessionOnly
-    ? "Session only: credentials stay in memory and are not written to disk. You will re-enter them after restarting TunnelNest."
-    : "⚠ Credentials will be saved on this device with the profile so it can reconnect after restart. Anyone with access to this device account could read them — tick “Session only” to avoid saving them.";
+    ? "Session only: the login stays in memory and is not written to disk. You enter it again after a restart."
+    : "The login is saved on this device, readable for anyone who uses your account. To avoid that, choose “Session only” under Security.";
   box.dataset.kind = sessionOnly ? "info" : "warning";
 }
 try {
@@ -475,7 +538,8 @@ try {
     });
   document.getElementById?.("sessionOnly")?.addEventListener?.("change", updateCredentialWarning);
   document.getElementById?.("connectionView")?.addEventListener?.("cancel", (event) => {
-    if (!confirmDiscardEditor()) event.preventDefault();
-    else editorBaseline = null;
+    if (!isEditorDirty()) { editorBaseline = null; return; }
+    event.preventDefault();
+    requestCloseEditor();
   });
 } catch {}

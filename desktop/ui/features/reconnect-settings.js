@@ -59,6 +59,9 @@ function renderReconnectForm() {
   $("reconnectMaxPref").setAttribute("aria-invalid", String(field === "attempts"));
   $("reconnectDelayPref").setAttribute("aria-invalid", String(field === "seconds"));
   $("reconnectPreview").textContent = error || describeReconnect(values);
+  $("reconnectRefusedNote").textContent = fixed
+    ? "Your wait is always used exactly. If a server keeps refusing, a longer wait may help: some servers limit logins."
+    : "A server that refuses the login gets a pause of at least 5 seconds.";
   $("reconnectPreview").className = error ? "notice error" : "notice";
   $("saveReconnect").disabled = !!error || !reconnectDirty;
 }

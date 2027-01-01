@@ -70,21 +70,6 @@ button.profileDropZone {
 .manualAdd div { display: flex; gap: 8px; }
 .bulkReport { white-space: pre-line; font-size: 0.93em; }
 
-.actionEyebrow { padding: 6px 10px; font-size: 0.86em; color: var(--muted); }
-button.profileActionItem, .profileActionsMenu button.profileDropZone {
-  display: flex;
-  flex-direction: row;
-  justify-content: flex-start;
-  gap: 12px;
-  padding: 8px 10px;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  text-align: start;
-}
-button.profileActionItem:hover, .profileActionsMenu button.profileDropZone:hover { background: var(--soft); filter: none; }
-.actionSymbol { width: 20px; text-align: center; }
-
 /* profile editor */
 .clarityModeBadge { padding: 2px 10px; border-radius: 99px; background: var(--soft); font-size: 0.86em; font-weight: 600; }
 .clarityForm, .clarityBasics, .clarityProtocol, .clarityProtocol > div:not(.row), .clarityForm details, .sessionOnlyPanel, #shareSettings, .keepaliveFields {
@@ -96,7 +81,7 @@ button.profileActionItem:hover, .profileActionsMenu button.profileDropZone:hover
 .clarityForm > *, .clarityForm details > * { flex: none; }
 .clarityForm details:not([open]) { display: block; }
 .clarityType { display: grid; gap: 6px; font-weight: 600; }
-.clarityTypeSwitch { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.clarityTypeSwitch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .clarityTypeSwitch button {
   justify-content: flex-start;
   min-width: 0;
@@ -108,7 +93,7 @@ button.profileActionItem:hover, .profileActionsMenu button.profileDropZone:hover
 }
 .clarityTypeSwitch button.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .clarityTypeSwitch small { font-weight: 400; }
-.clarityModeIcon { display: none; }
+button.importInstead { justify-self: start; min-height: 32px; padding: 0; color: var(--accent); }
 .clarityNativeMode { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 details { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--tn-radius-control); }
 summary { cursor: pointer; font-weight: 600; }
@@ -168,20 +153,12 @@ pre {
 .logTimelineEvents { margin: 6px 0 0; padding-inline-start: 18px; font: 0.86em var(--mono); overflow-wrap: anywhere; }
 
 /* live connection log */
-#connectionLogDialog { z-index: 950; width: min(860px, calc(100vw - 32px)); height: min(640px, calc(100dvh - 32px)); }
-/* docked in the corner so the app stays usable while connecting */
-#connectionLogDialog:not(.isFullScreen) {
-  inset: auto 16px calc(var(--bar) + 12px) auto;
-  width: min(580px, calc(100vw - 32px));
-  height: min(400px, calc(100dvh - 120px));
-  margin: 0;
-}
-#connectionLogDialog.isFullScreen, #connectionLogDialog.expanded { width: calc(100vw - 16px); height: calc(100dvh - 16px); max-height: none; }
-.activityPanel { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; padding: 16px; }
+.logCard { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.logCard.isFullScreen { position: fixed; inset: 8px; z-index: 950; }
+.logCard:not(.isFullScreen) #logs { flex: none; height: clamp(180px, 34vh, 320px); max-height: none; }
 .activityHead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .activityTitleGroup { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #activityActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
-.liveTag { display: none; } /* the state beside the title says it */
 .connectionLogState { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 99px; color: var(--muted); font-size: 0.79em; font-weight: 600; }
 .connectionLogState::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .connectionLogState[data-state="connected"] { color: var(--accent); }
@@ -216,23 +193,22 @@ html[data-theme="dark"] .logBlock[data-success] .logMessage { color: var(--mint)
 .logOverview dt { color: var(--muted); font-size: 0.86em; }
 .logOverview dd { margin: 0; overflow: hidden; font-weight: 600; font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
 
-/* docked: only what helps while glancing; the rest is one click away */
-#connectionLogDialog:not(.isFullScreen) :is(#exportDiagnostics, #clear, #copyLog) { display: none; }
-#connectionLogDialog:is([data-state="connected"], [data-state="degraded"]) #admin { display: none; }
-#connectionLogDialog:not(.isFullScreen) .logFilters { align-items: center; }
-#connectionLogDialog:not(.isFullScreen) .logFilters input[type="search"] { flex-basis: 110px; min-width: 0; }
-#connectionLogDialog:not(.isFullScreen) [data-count]::after { content: none; }
+/* in the page: only what helps while glancing; the rest is one click away */
+.logCard:not(.isFullScreen) :is(#exportDiagnostics, #clear) { display: none; }
+.logCard:is([data-state="connected"], [data-state="degraded"]) #admin { display: none; }
+.logCard:not(.isFullScreen) .logFilters { align-items: center; }
+.logCard:not(.isFullScreen) .logFilters input[type="search"] { flex-basis: 110px; min-width: 0; }
+.logCard:not(.isFullScreen) [data-count]::after { content: none; }
 #activityActions { margin-inline-start: auto; }
-#activityActions :is(#reconnectConnection, #summaryDisconnect) { min-height: 36px; padding: 0 10px; font-size: 0.93em; }
+#activityActions .logAction { min-height: 36px; padding: 0 10px; font-size: 0.93em; }
 #activityActions .textbutton { padding-inline: 8px; }
 
 /* expanded: a page of its own, with real columns */
-#connectionLogDialog.isFullScreen .activityPanel { gap: 14px; padding: 20px 24px 16px; }
-#connectionLogDialog.isFullScreen #admin { display: none; }
-#connectionLogDialog.isFullScreen .logFilters input[type="search"] { max-width: 420px; }
-#connectionLogDialog.isFullScreen .logFilters .follow { margin-inline-start: auto; }
-#connectionLogDialog.isFullScreen #copyLog { order: 2; }
-#connectionLogDialog.isFullScreen #logs { padding: 0; }
+.logCard.isFullScreen { gap: 14px; padding: 20px 24px 16px; }
+.logCard.isFullScreen #admin { display: none; }
+.logCard.isFullScreen .logFilters input[type="search"] { max-width: 420px; }
+.logCard.isFullScreen .logFilters .follow { margin-inline-start: auto; }
+.logCard.isFullScreen #logs { padding: 0; }
 .isFullScreen .logAttempt { position: sticky; z-index: 1; top: 0; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--soft); }
 .isFullScreen .logBlock { gap: 0 16px; padding: 5px 16px; border-inline-start: 3px solid transparent; border-bottom-color: color-mix(in srgb, var(--line) 50%, transparent); }
 .isFullScreen .logBlock:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
@@ -248,6 +224,31 @@ html[data-theme="dark"] .logBlock[data-success] .logMessage { color: var(--mint)
 .logText { flex: 1; min-width: 0; font-family: var(--mono); overflow-wrap: anywhere; }
 button.logCopy { min-height: 24px; align-self: center; padding: 0 6px; background: transparent; color: var(--muted); }
 
+/* Ctrl+Shift+S: the servers, to choose, edit or delete */
+#serverPopup { width: min(520px, calc(100vw - 32px)); }
+.popupSearch { padding: 12px 14px 4px; }
+.popupList { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-height: 0; margin: 0; padding: 8px 14px; overflow: auto; list-style: none; }
+.popupList li { display: flex; align-items: center; gap: 6px; }
+.popupList button.popupPick { flex: 1; width: auto; min-width: 0; padding-inline: 12px; }
+.popupList button.iconOnly { flex: none; min-height: 44px; width: 44px; }
+.popupList button.iconOnly.danger { background: var(--surface); }
+.popupList button.iconOnly.danger:hover { border-color: var(--danger); }
+.popupList .popupEmpty { justify-content: center; padding: 20px; color: var(--muted); }
+.popupFoot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.86em; }
+.popupFoot button { margin-inline-start: auto; font-size: 1.1em; }
+
+/* a question, in the look of the app */
+#askDialog { width: min(440px, calc(100vw - 32px)); }
+.askBody { display: flex; gap: 14px; padding: 22px 22px 18px; }
+.askBody > div { min-width: 0; }
+.askBody h2 { overflow-wrap: anywhere; }
+.askBody p { margin-top: 6px; }
+.askMark { --tone: var(--accent); display: grid; flex: none; place-items: center; width: 42px; height: 42px; border-radius: 50%; background: color-mix(in srgb, var(--tone) 16%, var(--surface)); color: var(--tone); }
+.askMark[data-tone="danger"] { --tone: var(--danger); }
+.askMark .uiIcon { width: 22px; height: 22px; }
+.askActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding: 14px 22px; border-top: 1px solid var(--line); background: var(--soft); }
+.askActions button { min-height: 44px; }
+
 /* command palette */
 #commandPalette { width: min(560px, calc(100vw - 32px)); margin-top: 12vh; }
 .paletteHead { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
@@ -260,11 +261,12 @@ button.logCopy { min-height: 24px; align-self: center; padding: 0 6px; backgroun
 .paletteItem.active small { color: inherit; }
 .paletteFoot { display: flex; gap: 16px; padding: 8px 14px; border-top: 1px solid var(--line); font-size: 0.86em; color: var(--muted); }
 
-/* toasts */
+/* toasts; above the dock in narrow windows (shell.css) */
 .consoleToasts {
   position: fixed;
   z-index: 1100;
-  inset: auto 16px calc(var(--bar) + 12px) auto;
+  right: 16px;
+  bottom: var(--toast-bottom, 16px);
   display: grid;
   gap: 8px;
   width: min(360px, calc(100vw - 32px));
@@ -289,7 +291,8 @@ button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; c
 @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } }
 
 @media (max-width: 640px) {
-  dialog, #connectionView, #settingsDialog, #logsDialog, #importDialog, #shareDialog, #connectionLogDialog, #connectionLogDialog.isFullScreen {
+  dialog, #connectionView, #settingsDialog, #logsDialog, #importDialog, #shareDialog, .logCard.isFullScreen {
+    inset: 0;
     width: 100vw;
     max-width: 100vw;
     height: 100vh;
@@ -298,14 +301,13 @@ button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; c
     border: 0;
     border-radius: 0;
   }
-  #profileDeleteDialog, #legacyDeleteDialog, #commandPalette { width: calc(100vw - 24px); height: fit-content; max-height: calc(100dvh - 24px); border: 1px solid var(--line); border-radius: var(--tn-radius-card); }
+  #profileDeleteDialog, #legacyDeleteDialog, #commandPalette, #serverPopup, #askDialog { width: calc(100vw - 24px); height: fit-content; max-height: calc(100dvh - 24px); border: 1px solid var(--line); border-radius: var(--tn-radius-card); }
   .editorBar { padding: 10px 14px; }
   .editorBody, .importBody, .savedLogsBody { padding: 14px; }
   .editorStickyActions { bottom: -14px; margin: 0 -14px -14px; padding: 10px 14px; }
-  #connectionLogDialog.isFullScreen .activityPanel { padding: 14px; }
+  .logCard.isFullScreen { padding: 14px; }
   .isFullScreen .logText { display: block; }
   .isFullScreen .logComponent { margin-inline-end: 8px; }
-  #connectionLogDialog:not(.isFullScreen) { inset: auto 0 0; width: 100vw; height: 60dvh; border-top: 1px solid var(--line); }
 }
 
 .clarityForm details > * + :is(label, .row, details, div, p) { margin-top: 12px; }
@@ -342,3 +344,8 @@ button.toastClose { min-height: 24px; padding: 0 6px; background: transparent; c
 .logDetail { margin-top: 2px; color: var(--muted); font-size: 0.93em; }
 .logFooter { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; }
 .settingsPanel > h3:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+
+.sectionTabs { display: flex; gap: 2px; padding: 3px; border-radius: var(--tn-radius-control); background: var(--soft); }
+.sectionTabs button { flex: 1; background: transparent; color: var(--muted); }
+.sectionTabs button.selected { background: var(--surface); color: var(--ink); box-shadow: 0 1px 3px #141c2b26; }
+@media (max-width: 520px) { .clarityTypeSwitch small { display: none; } .clarityTypeSwitch button { justify-content: center; padding: 10px 4px; } }

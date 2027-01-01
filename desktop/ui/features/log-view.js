@@ -122,14 +122,40 @@ function foldFailures(rows) {
     !(row.entry.attempt && row.entry.component !== "SESSION" &&
       skippedAttempts.has(row.entry.session + "#" + row.entry.attempt)));
 }
-/* When a server or network drops its open connections, the core prints one
- * warning for each. Those of the same second become one row with a count. */
+/* When a server or network drops its open connections, or stops answering new
+ * ones, the core prints one warning for each. Closed connections of the same
+ * second, and timeouts without a minute's pause, become one row with a count. */
 const CLOSED_STREAM = /^\[\d+\] .*failed to (?:process outbound traffic|handle UDP input) > .*(?:unexpected EOF|connection reset by peer|broken pipe|closed pipe)$/;
+// Only time and network errors: a refused sign-in or path must stay visible.
+const UNREACHABLE = /^\[\d+\] .*failed to process outbound traffic > .*(?:i\/o timeout|operation was canceled|network is unreachable|no route to host)\] > common\/retry: all retry attempts failed$/;
+const clockSeconds = (time) => time.split(":").reduce((sum, part) => sum * 60 + Number(part), 0);
+// SSH mode: one line for each connection that waited during an interruption.
+const INTERRUPTED = /^SSH forwarding to .+ failed \(SOCKS reply \d+\): (?:Disconnected|timed out after \d+s|all SSH pool sessions are closed)$/;
+/* Adds the row to the group of the same kind and session, unless a minute
+ * passed since its last line. True when the group took it. */
+function joinGroup(groups, kind, row) {
+  const { entry } = row, group = groups[kind];
+  if (group && group.entry.session === entry.session &&
+      Math.abs(clockSeconds(entry.time) - clockSeconds(group.until)) <= 60) {
+    group.count++;
+    group.until = entry.time;
+    return true;
+  }
+  groups[kind] = row;
+  row[kind] = true;
+  row.until = entry.time;
+  return false;
+}
 function foldClosedStreams(rows) {
   let burst = null;
+  const groups = {};
   return rows.filter((row) => {
     const { entry } = row;
-    if (!/^CORE\//.test(entry.component) || !CLOSED_STREAM.test(entry.text)) return true;
+    if (entry.component === "SOCKS" && INTERRUPTED.test(entry.text))
+      return !joinGroup(groups, "interrupted", row);
+    if (!/^CORE\//.test(entry.component)) return true;
+    if (UNREACHABLE.test(entry.text)) return !joinGroup(groups, "unreachable", row);
+    if (!CLOSED_STREAM.test(entry.text)) return true;
     if (burst && burst.entry.time === entry.time && burst.entry.session === entry.session) {
       burst.count++;
       return false;
@@ -141,6 +167,19 @@ function foldClosedStreams(rows) {
 }
 /* {title, reason} for a failed attempt, in plain words. */
 function describeLogFailure(row) {
+  if (row.interrupted) return {
+    title: row.count > 1 ? `${row.count} app connections could not be opened` : "An app connection could not be opened",
+    reason: "the SSH connection was interrupted, or the destination did not answer" +
+      (row.until === row.entry.time ? "." : ` (${row.entry.time} to ${row.until}).`),
+    fix: "Apps usually try again by themselves.",
+  };
+  if (row.unreachable) return {
+    title: row.count > 1 ? `${row.count} app connections got no answer` : "An app connection got no answer",
+    reason: row.until === row.entry.time
+      ? "the server could not be reached in time."
+      : `the server could not be reached in time (${row.entry.time} to ${row.until}).`,
+    fix: "TunnelNest keeps checking, and reconnects if this continues.",
+  };
   if (row.closedStream) return {
     title: row.count > 1 ? `${row.count} app connections were cut` : "An app connection was cut",
     reason: "the server or the network closed them, not TunnelNest.".replace("them", row.count > 1 ? "them" : "it"),

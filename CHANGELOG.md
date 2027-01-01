@@ -3,6 +3,210 @@
 All notable changes to TunnelNest. Versions follow `docs/RELEASE.md`
 (stable `X.Y.Z`, beta `X.Y.Z-beta.N`).
 
+## 12.1.11 — New colors for the Ocean theme
+
+- Ocean is deep blue with aqua. The pink of the SNI box, the graph card and the
+  log card is gone, in light and dark mode.
+- The graph card and the log card have no glow any more, only the border.
+
+## 12.1.10 — Connection log under the graph
+
+- The connection log is a part of the main screen, under the graph, and no
+  longer a floating window. × or Ctrl+L hides it, and that is remembered.
+- The graph card and the log card look like the SNI host box, with a glow.
+- The server window (Ctrl+Shift+S) shows the names again when the sidebar is
+  minimized.
+
+## 12.1.9 — WireGuard downloads continue sooner after a cut
+
+- When a running WireGuard download goes silent, TunnelNest sends one small
+  question a second through the tunnel until data returns. The server learns a
+  changed address at once. After a 5 second cut the download went on after
+  6.4 seconds instead of 25.6.
+
+## 12.1.8 — Your wait is used, SNI host in the connect card
+
+- "Always the same" wait is used exactly. Before, a server that refused the
+  login got at least 5 seconds, whatever was set.
+- The SNI host is part of the connect card; the events use the full width.
+- Questions (change server, discard changes, forget a key) appear in the look of
+  the app instead of a system window.
+
+## 12.1.7 — Graph over the full width
+
+- In wide windows the speed graph fills the whole width; the SNI host and the
+  events are below it.
+- The sidebar can be minimized to a strip of icons (button beside the name, or
+  Ctrl+B) and stays that way after a restart.
+- Ctrl+S opens the settings; the server window is now Ctrl+Shift+S. Search,
+  theme and notifications are at the bottom of the sidebar.
+- Dark mode: softer cards with a light gradient and a clearer thin border on a
+  calmer page.
+
+## 12.1.6 — New logo, server window, clearer events
+
+- New logo: two tunnel arches around a point, in the app, its icons and
+  notifications.
+- Ctrl+S opens all servers in a small window to choose, edit or delete one.
+  Ctrl+L opens and closes the connection log. Both work in every keyboard layout.
+- Events: a cut, its reason, the failed tries and the return are one line
+  ("Back after 45 s"). The newest is large, and Problems shows only problems.
+- "Top of the graph" has a row of its own over the full width.
+
+## 12.1.5 — Faster reconnect, new events list
+
+- When a dead line was full of unsent data, saying goodbye to the old SSH logins
+  could hold up the reconnect (21 seconds in one log). It now takes at most half
+  a second.
+- The app remembers that a server has no IPv6 until it is closed, instead of
+  learning it again from failing connections after every reconnect.
+- When a server ends the login before it starts, the log shows what the server
+  said.
+- The top of the graph fills the whole width; events are a timeline with the
+  reason in a second line; the small connection log has a Copy button.
+
+## 12.1.4 — Shorter log
+
+- A website that the SSH server cannot reach is logged now and then instead of up
+  to three lines for every try.
+
+## 12.1.3 — Servers that limit logins
+
+- During large downloads the app opens one more SSH login. Some servers allow
+  only two and end all of them, which cut every connection once a minute. The app
+  now notices this the first time, goes back to the configured number and opens
+  no extra login there again until it is closed.
+
+## 12.1.2 — Automatic without the real name, servers without IPv6
+
+- **Automatic** certificate verification sends only the SNI host. Before, it also
+  connected once with the server's real name, which some networks block. The
+  certificate must still be trusted and valid for the real name.
+- SSH servers without IPv6 are noticed after two addresses fail. Websites that
+  apps open over IPv6 then go through their names, over IPv4, instead of failing
+  again and again. "IPv4 compatibility" still does this from the start.
+
+## 12.1.1 — Compatibility by default, WebSocket fix
+
+- New servers start with "Compatibility · accept unverified certificate". It
+  sends only the SNI host; Automatic also sends the server's real name, which some
+  networks block. The certificate is then not verified, so someone who controls
+  the network could pose as the server. Saved servers keep their choice.
+- Servers that have no such choice (no TLS, REALITY, Hysteria2, TUIC) keep their
+  own checks.
+- WebSocket and HTTP Upgrade servers whose link lists "h2" connect again. The app
+  offered HTTP/2, which cannot carry a WebSocket.
+
+## 12.1.0 — SNI host for WireGuard
+
+- WireGuard servers have the SNI box too. WireGuard sends no website name, so the
+  app sends a small greeting with your SNI host just before every handshake. The
+  server ignores it and needs no change. Empty means that nothing extra is sent.
+
+## 12.0.2 — Dock and sidebar
+
+- Small windows: Home, Servers, Logs and Settings are in a dock at the bottom
+  instead of a bar at the top.
+- The sidebar fits every window height. Only the server list scrolls; "Add a
+  server" and the buttons below it stay in view.
+
+## 12.0.1 — Messages, editing and servers without TLS
+
+- Messages appear in the corner instead of at the top of the page, and go away by
+  themselves. The request for the system password no longer stays after
+  connecting.
+- Edit a server directly from the main screen: in the list at the side, or next to
+  the server menu in narrow windows.
+- WireGuard servers without IPv6: apps are given IPv4 addresses only. Before, each
+  app first tried IPv6, failed, and filled the log with errors.
+- Servers without TLS: the coloured box now shows and changes the WebSocket host,
+  which is the name the network sees there. An SNI host has no effect on them.
+
+## 12.0.0 — New main screen, WireGuard and backup servers
+
+New main screen
+- The connection, servers, live graph, SNI host, figures and events are on one
+  screen. In a narrow window the server list becomes a menu.
+- **SNI host** has its own box with a border and colour used nowhere else, a
+  Paste button, a check while typing and the names used before. It can be changed
+  on the main screen; pasted addresses become plain names. Servers that use no SNI
+  say so instead.
+- The graph shows download and upload together over the last 90 seconds.
+- Events explain in plain words what happened and why, also after the window was
+  closed.
+- Adding a server shows only what is needed to connect. Everything else is under
+  Security and Advanced.
+- The connection log no longer opens by itself. Use "Open the log".
+
+New
+- **WireGuard**: import a `.conf` file, a QR image, a link or text. IPv4, IPv6,
+  several peers and pre-shared keys are supported. Commands in a file are refused.
+- **Backup servers**: when a server stays down, another saved server of the same
+  group continues. The screen shows which one is in use. A refused login or a
+  changed server key never leads to a change of server.
+- **Test servers** signs in to every saved server and shows its delay, refused
+  logins and, if wanted, the speed.
+- **When the limit is reached**: return to the normal connection, or keep traffic
+  blocked until you decide (full-device VPN).
+
+Fixes
+- A networking core could stay behind when TunnelNest closed at the very moment
+  the core was being released.
+- Changing the server while full-device VPN is on keeps it on, also if it was
+  switched on for that session only.
+
+Under the hood
+- The engine is divided into `domain`, `features`, `infrastructure` and
+  `interfaces`. Tests keep the rules free of network and storage code.
+- Every event, state and retry decision comes from the engine; the window no
+  longer changes servers itself.
+
+Upgrading from 11.x keeps servers, settings and trusted keys. The database format
+is unchanged, so 11.1.0 can still open it; it cannot connect WireGuard servers.
+
+## 11.1.0 — Downloads survive short problems (SSH)
+
+Stable connections
+- A replaced SSH session stays open for as long as a transfer runs on it. It
+  used to be closed after 120 seconds, which cut large downloads.
+- When every SSH session ends, a new one is opened while the local proxy, TUN and
+  routes stay up. Apps that connect meanwhile wait instead of being refused. A
+  full reconnect follows only if that fails, after at most 12 seconds.
+- A late timeout of a replaced session is no longer held against the session that
+  took its place. This made TunnelNest replace good sessions again and again.
+- A session suspected of being slow is pinged first. It is replaced only if it
+  does not answer, because often only the destination was slow.
+- No new sessions are opened while the internet or the server is down. While this
+  device has no internet, open connections are kept for up to 90 seconds (also
+  for Xray).
+- Background logins are limited to six a minute for each connection, because some
+  servers refuse quick repeated logins.
+- While every session carries a large transfer, one more is opened for other
+  connections, up to four. A server that refuses is not asked again.
+
+Fixes
+- The upload part of the health check measures the time since the last check, not
+  since the last failed one.
+
+Logs
+- App connections that fail during an SSH interruption become one line.
+
+## 11.0.4 — Says whether the internet or the server is down
+
+Connection problems
+- After a failed check or connection attempt, TunnelNest tests the internet and
+  the server separately and names the part that does not work: "No internet",
+  "Server not answering" or "No data through the VPN". Without a clear result
+  the general message stays.
+- The test runs outside the tunnel, only while there is a problem: bare TCP
+  connections without data to the server and to public DNS services
+  (Cloudflare, Google, Quad9). It is skipped with an upstream proxy, and never
+  decides whether to reconnect.
+
+Logs
+- App connections that time out while the server is unreachable become one line
+  with a count and the time span. Show details still lists each of them.
+
 ## 11.0.3 — Starts without a tray library
 
 Fixes

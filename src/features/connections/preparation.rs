@@ -117,6 +117,17 @@ impl EndpointCache {
                     .join(","),
             );
         }
+        if c.mode() == "wireguard" {
+            // Every peer is used at the same time, so each needs an address.
+            let peers: Vec<String> = self
+                .endpoints
+                .iter()
+                .map(|peer| {
+                    rotated(&peer.dial_addresses, &None).unwrap_or_else(|| peer.host.clone())
+                })
+                .collect();
+            c.flags.insert("peer-addresses".into(), peers.join(","));
+        }
         match &proxy {
             Some(value) => {
                 c.flags.insert("proxy-dial-address".into(), value.clone());
@@ -474,6 +485,78 @@ pub(super) async fn prepare(
     .await
 }
 
+/// Other ways to find a server when the normal lookup fails.
+async fn fallback_addresses(
+    c: &Config,
+    r: &Reporter,
+    persisted: Option<&PersistedEndpoints>,
+    host: &str,
+    port: u16,
+    error: &anyhow::Error,
+) -> Option<Vec<String>> {
+    // Fallback order: DoH bootstrap (fresh, only when
+    // the user enabled it — the query goes direct
+    // pre-tunnel and reveals the endpoint hostname to
+    // the resolver), then persisted last-known-good.
+    let mut fallback = None;
+    if let Some(doh_url) = c.dns_bootstrap_url() {
+        match doh_resolve(&doh_url, host).await {
+            Ok(ips) => {
+                r.event(
+                                "WARN",
+                                "DNS",
+                                format!(
+                                    "Resolving {host} failed ({error:#}); DNS-over-HTTPS bootstrap returned {} address(es) (query sent direct pre-tunnel, as enabled); TLS/host-key verification still applies",
+                                    ips.len()
+                                ),
+                            );
+                fallback = Some(ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>());
+            }
+            Err(doh_error) => {
+                r.event(
+                                "WARN",
+                                "DNS",
+                                format!(
+                                    "DNS-over-HTTPS bootstrap for {host} failed ({doh_error:#}); falling back to last-known-good addresses if any"
+                                ),
+                            );
+            }
+        }
+    }
+    if fallback.is_none() {
+        fallback = persisted.and_then(|p| p.lookup(host, port, now_unix()));
+        if let Some(ips) = &fallback {
+            r.event(
+                            "WARN",
+                            "DNS",
+                            format!(
+                                "Resolving {host} failed ({error:#}); using last-known-good endpoint addresses ({}); TLS/host-key verification still applies",
+                                ips.join(", ")
+                            ),
+                        );
+        }
+    }
+    fallback
+}
+
+/// The user's upstream proxy, which must be reachable past the tunnel.
+fn proxy_target(c: &Config) -> Result<Option<(String, u16)>> {
+    if c.get("proxy", "").is_empty() {
+        return Ok(None);
+    }
+    let parsed = parse_proxy(c.get("proxy", ""))?;
+    Ok(Some((
+        parsed
+            .host_str()
+            .context("proxy host missing")?
+            .trim_matches(['[', ']'])
+            .into(),
+        parsed
+            .port_or_known_default()
+            .context("proxy port missing")?,
+    )))
+}
+
 pub(super) async fn prepare_with_persistence(
     c: &mut Config,
     r: &Reporter,
@@ -495,28 +578,16 @@ pub(super) async fn prepare_with_persistence(
     // rotation, and re-deriving would duplicate it.
     let mut endpoint_targets: Vec<(String, u16)> = targets.to_vec();
     if endpoint_targets.is_empty() {
-        if c.mode() != "ssh" && c.get("v2ray-config", "").is_empty() {
+        if c.mode() == "wireguard" {
+            endpoint_targets = crate::network::targets(c)?;
+        } else if c.mode() != "ssh" && c.get("v2ray-config", "").is_empty() {
             let p = c.protocol()?;
             endpoint_targets.push((p.address, p.port as u16));
         } else {
             return Ok(EndpointCache::capture(c, Vec::new(), generation));
         }
     }
-    let proxy_target: Option<(String, u16)> = if c.get("proxy", "").is_empty() {
-        None
-    } else {
-        let parsed = parse_proxy(c.get("proxy", ""))?;
-        Some((
-            parsed
-                .host_str()
-                .context("proxy host missing")?
-                .trim_matches(['[', ']'])
-                .into(),
-            parsed
-                .port_or_known_default()
-                .context("proxy port missing")?,
-        ))
-    };
+    let proxy_target = proxy_target(c)?;
 
     let persisted = persist_path.map(load_persisted);
     // Resolve every target concurrently: primary, backups and proxy
@@ -564,51 +635,8 @@ pub(super) async fn prepare_with_persistence(
                         None => &endpoint_targets[0],
                     },
                 };
-                // Fallback order: DoH bootstrap (fresh, only when
-                // the user enabled it — the query goes direct
-                // pre-tunnel and reveals the endpoint hostname to
-                // the resolver), then persisted last-known-good.
-                let mut fallback = None;
-                if let Some(doh_url) = c.dns_bootstrap_url() {
-                    match doh_resolve(&doh_url, host).await {
-                        Ok(ips) => {
-                            r.event(
-                                "WARN",
-                                "DNS",
-                                format!(
-                                    "Resolving {host} failed ({error:#}); DNS-over-HTTPS bootstrap returned {} address(es) (query sent direct pre-tunnel, as enabled); TLS/host-key verification still applies",
-                                    ips.len()
-                                ),
-                            );
-                            fallback =
-                                Some(ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>());
-                        }
-                        Err(doh_error) => {
-                            r.event(
-                                "WARN",
-                                "DNS",
-                                format!(
-                                    "DNS-over-HTTPS bootstrap for {host} failed ({doh_error:#}); falling back to last-known-good addresses if any"
-                                ),
-                            );
-                        }
-                    }
-                }
-                if fallback.is_none() {
-                    fallback = persisted
-                        .as_ref()
-                        .and_then(|p| p.lookup(host, *port, now_unix()));
-                    if let Some(ips) = &fallback {
-                        r.event(
-                            "WARN",
-                            "DNS",
-                            format!(
-                                "Resolving {host} failed ({error:#}); using last-known-good endpoint addresses ({}); TLS/host-key verification still applies",
-                                ips.join(", ")
-                            ),
-                        );
-                    }
-                }
+                let fallback =
+                    fallback_addresses(c, r, persisted.as_ref(), host, *port, &error).await;
                 match fallback {
                     Some(ips) => {
                         let parsed: Vec<IpAddr> =
@@ -641,92 +669,115 @@ pub(super) async fn prepare_with_persistence(
             first_error.unwrap_or_else(|| anyhow::anyhow!("upstream DNS preparation failed"))
         );
     }
-    let mut excluded: Vec<String> = Vec::new();
-    let mut endpoints: Vec<ResolvedEndpoint> = Vec::new();
-    let mut fresh = PersistedEndpoints {
-        version: 1,
-        entries: persisted.map(|p| p.entries).unwrap_or_default(),
+    let resolved = Resolved {
+        targets: &endpoint_targets,
+        ips: &endpoint_ips,
+        proxy: proxy_target.zip(proxy_ips),
     };
-    for (index, (host, port)) in endpoint_targets.iter().enumerate() {
-        match &endpoint_ips[index] {
-            Some(ips) => {
-                let candidates = ordered_candidates(ips);
-                r.event(
-                    "INFO",
-                    "DNS",
-                    format!(
-                        "Resolved {host}: {} address(es); dial address {}",
-                        ips.len(),
-                        candidates.first().map(String::as_str).unwrap_or("")
-                    ),
-                );
-                fresh.record(host, *port, candidates.clone(), now_unix());
-                for ip in ips {
-                    let bits = if ip.is_ipv4() { 32 } else { 128 };
-                    excluded.push(format!("{ip}/{bits}"));
+    let known = persisted.map(|p| p.entries).unwrap_or_default();
+    let cache = resolved.into_cache(r, known, persist_path, generation);
+    cache.apply_for_endpoint(c, current_endpoint, 0);
+    Ok(cache)
+}
+
+/// What the lookups found. None: this address could not be resolved.
+struct Resolved<'a> {
+    targets: &'a [(String, u16)],
+    ips: &'a [Option<Vec<IpAddr>>],
+    proxy: Option<((String, u16), Vec<IpAddr>)>,
+}
+
+fn whole_address(ip: &IpAddr) -> String {
+    format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 })
+}
+
+impl Resolved<'_> {
+    /// Keeps the addresses for later attempts, and on disk for the next time
+    /// that a lookup fails.
+    fn into_cache(
+        self,
+        r: &Reporter,
+        known: Vec<PersistedEntry>,
+        persist_path: Option<&Path>,
+        generation: u64,
+    ) -> EndpointCache {
+        let mut excluded: Vec<String> = Vec::new();
+        let mut endpoints: Vec<ResolvedEndpoint> = Vec::new();
+        let mut fresh = PersistedEndpoints {
+            version: 1,
+            entries: known,
+        };
+        for (index, (host, port)) in self.targets.iter().enumerate() {
+            match &self.ips[index] {
+                Some(ips) => {
+                    let candidates = ordered_candidates(ips);
+                    r.event(
+                        "INFO",
+                        "DNS",
+                        format!(
+                            "Resolved {host}: {} address(es); dial address {}",
+                            ips.len(),
+                            candidates.first().map(String::as_str).unwrap_or("")
+                        ),
+                    );
+                    fresh.record(host, *port, candidates.clone(), now_unix());
+                    excluded.extend(ips.iter().map(whole_address));
+                    endpoints.push(ResolvedEndpoint {
+                        host: host.clone(),
+                        port: *port,
+                        dial_addresses: candidates,
+                    });
                 }
-                endpoints.push(ResolvedEndpoint {
-                    host: host.clone(),
-                    port: *port,
-                    dial_addresses: candidates,
-                });
-            }
-            None => {
-                r.event(
+                None => {
+                    r.event(
                     "WARN",
                     "DNS",
                     format!(
                         "Backup endpoint {host}:{port} could not be resolved; dialling it by hostname if rotation reaches it"
                     ),
                 );
-                endpoints.push(ResolvedEndpoint {
-                    host: host.clone(),
-                    port: *port,
-                    dial_addresses: Vec::new(),
-                });
+                    endpoints.push(ResolvedEndpoint {
+                        host: host.clone(),
+                        port: *port,
+                        dial_addresses: Vec::new(),
+                    });
+                }
             }
         }
-    }
-    let proxy_dial_addresses = match &proxy_ips {
-        Some(ips) => {
-            let candidates = ordered_candidates(ips);
-            if let Some((host, port)) = &proxy_target {
+        let proxy_dial_addresses = match &self.proxy {
+            Some(((host, port), ips)) => {
+                let candidates = ordered_candidates(ips);
                 fresh.record(host, *port, candidates.clone(), now_unix());
+                excluded.extend(ips.iter().map(whole_address));
+                candidates
             }
-            for ip in ips {
-                let bits = if ip.is_ipv4() { 32 } else { 128 };
-                excluded.push(format!("{ip}/{bits}"));
-            }
-            candidates
+            None => Vec::new(),
+        };
+        if let Some(path) = persist_path
+            && let Err(error) = save_persisted(path, &fresh)
+        {
+            r.event(
+                "WARN",
+                "DNS",
+                format!("Could not persist last-known-good endpoint addresses: {error:#}"),
+            );
         }
-        None => Vec::new(),
-    };
-    if let Some(path) = persist_path
-        && let Err(error) = save_persisted(path, &fresh)
-    {
-        r.event(
-            "WARN",
-            "DNS",
-            format!("Could not persist last-known-good endpoint addresses: {error:#}"),
-        );
+        excluded.sort();
+        excluded.dedup();
+        let dial_addresses = endpoints
+            .first()
+            .map(|e| e.dial_addresses.clone())
+            .unwrap_or_default();
+        EndpointCache {
+            excluded,
+            dial_address: dial_addresses.first().cloned(),
+            proxy_dial_address: proxy_dial_addresses.first().cloned(),
+            dial_addresses,
+            proxy_dial_addresses,
+            endpoints,
+            generation,
+        }
     }
-    excluded.sort();
-    excluded.dedup();
-    let dial_addresses = endpoints
-        .first()
-        .map(|e| e.dial_addresses.clone())
-        .unwrap_or_default();
-    let cache = EndpointCache {
-        excluded,
-        dial_address: dial_addresses.first().cloned(),
-        proxy_dial_address: proxy_dial_addresses.first().cloned(),
-        dial_addresses,
-        proxy_dial_addresses,
-        endpoints,
-        generation,
-    };
-    cache.apply_for_endpoint(c, current_endpoint, 0);
-    Ok(cache)
 }
 
 #[cfg(test)]

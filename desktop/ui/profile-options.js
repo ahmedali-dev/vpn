@@ -65,6 +65,8 @@
     "-block-quic",
     "-block-quic=false",
     "-mode",
+    "-wg-config",
+    "-wg-sni",
     "-H",
     "-P",
     "-u",

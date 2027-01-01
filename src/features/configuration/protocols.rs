@@ -52,6 +52,16 @@ pub fn unescape(s: &str) -> Result<String> {
         .into_owned())
 }
 
+/// A VMess field as text; panels write numbers and booleans both ways.
+fn text_field(v: &Value, key: &str) -> String {
+    match &v[key] {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
 /// Sanitise a link fragment / VMess `ps` display name for auto-naming.
 /// Control characters are stripped and the result is capped at 100 bytes on a
 /// char boundary, matching the profile-name limit.
@@ -186,213 +196,16 @@ impl Protocol {
         ensure!(link.len() <= 65536, "link too large");
         let mut p = Self::default();
         if let Some(rest) = link.strip_prefix("vmess://") {
-            // Some panels append `#name` after the base64 payload; base64
-            // alphabets never contain '#', so splitting is unambiguous.
-            let (encoded, fragment) = rest.split_once('#').unwrap_or((rest, ""));
-            let v: Value = serde_json::from_slice(&decode64(encoded)?)?;
-            let s = |key: &str| -> String {
-                match &v[key] {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    _ => String::new(),
-                }
-            };
-            p.protocol = "vmess".into();
-            p.address = s("add");
-            p.uuid = s("id");
-            p.port = s("port").parse().context("port: invalid VMess port")?;
-            p.name = clean_name(&s("ps"));
-            if p.name.is_empty() && !fragment.is_empty() {
-                p.name = clean_name(&unescape(fragment).unwrap_or_default());
-            }
-            if !s("net").is_empty() {
-                p.network = s("net");
-            }
-            p.security = match &v["tls"] {
-                Value::Null => "none",
-                Value::Bool(true) => "tls",
-                Value::Bool(false) => "none",
-                Value::String(x) if ["tls", "true", "1"].contains(&x.as_str()) => "tls",
-                Value::String(x) if ["", "none", "false", "0"].contains(&x.as_str()) => "none",
-                Value::Number(x) if x.as_u64() == Some(1) => "tls",
-                Value::Number(x) if x.as_u64() == Some(0) => "none",
-                _ => bail!("tls: unsupported VMess TLS value; refusing to silently disable TLS"),
-            }
-            .into();
-            p.sni = s("sni");
-            p.host = s("host");
-            if !s("path").is_empty() {
-                p.path = s("path");
-            }
-            p.service_name = s("serviceName");
-            if p.network == "grpc" && p.service_name.is_empty() {
-                p.service_name = s("path").trim_start_matches('/').into();
-            }
-            if p.network == "xhttp" && !s("mode").is_empty() {
-                p.xhttp_mode = s("mode");
-            }
-            if p.network == "xhttp" {
-                p.xhttp_extra = parse_xhttp_extra(&v["extra"])?;
-            }
-            p.fingerprint = s("fp");
-            if !s("scy").is_empty() {
-                p.cipher = s("scy");
-            }
-            if !s("alpn").is_empty() && s("alpn") != "none" {
-                p.alpn = s("alpn").split(',').map(str::to_owned).collect();
-            }
-            ensure!(
-                s("aid").is_empty() || s("aid") == "0",
-                "aid: legacy VMess alterId is unsupported"
-            );
-            // Fail-loud matrix for VMess JSON fields (see module docs).
-            for key in ["allowInsecure", "insecure", "allow_insecure"] {
-                if !v[key].is_null() {
-                    match truthy(&s(key)) {
-                        Some(true) => bail!(
-                            "{key}: disabling certificate verification is not supported; TunnelNest always verifies TLS"
-                        ),
-                        Some(false) => p.warn(format!(
-                            "{key} is present but disabled; certificate verification stays on"
-                        )),
-                        None => bail!("{key}: invalid boolean value"),
-                    }
-                }
-            }
-            if !s("encryption").is_empty() && s("encryption") != "none" {
-                bail!("encryption: non-'none' encryption is unsupported");
-            }
-            // VMess `type` is the TCP header-obfuscation type.
-            if !s("type").is_empty() && s("type") != "none" {
-                bail!("type: TCP header obfuscation is unsupported (only 'none' is generated)");
-            }
-            if !s("authority").is_empty() {
-                bail!("authority: gRPC authority is unsupported");
-            }
-            if p.network == "grpc" && s("mode") == "multi" {
-                bail!("mode: gRPC multiMode (mode=multi) is unsupported");
-            }
-            check_early_data(&p.path, None)?;
-            if let Some(object) = v.as_object() {
-                const KNOWN: &[&str] = &[
-                    "v",
-                    "ps",
-                    "add",
-                    "port",
-                    "id",
-                    "aid",
-                    "scy",
-                    "net",
-                    "type",
-                    "host",
-                    "path",
-                    "tls",
-                    "sni",
-                    "alpn",
-                    "fp",
-                    "serviceName",
-                    "mode",
-                    "extra",
-                    "allowInsecure",
-                    "insecure",
-                    "allow_insecure",
-                    "encryption",
-                    "authority",
-                ];
-                for key in object.keys() {
-                    if !KNOWN.contains(&key.as_str()) {
-                        p.warn(format!(
-                            "unrecognised VMess field '{key}' is preserved in the link but has no effect"
-                        ));
-                    }
-                }
-            }
+            p.parse_vmess(rest)?;
         } else if let Some(raw) = link.strip_prefix("ss://") {
-            let (content, fragment) = raw.split_once('#').unwrap_or((raw, ""));
-            p.name = clean_name(&unescape(fragment).unwrap_or_default());
-            let expanded = if content.contains('@') {
-                content.to_owned()
-            } else {
-                String::from_utf8(decode64(content)?)?
-            };
-            let u = Url::parse(&format!("ss://{expanded}"))?;
-            ensure!(
-                u.query_pairs().all(|(k, v)| k != "plugin" || v.is_empty()),
-                "plugin: Shadowsocks plugins are unsupported; use a plain SIP002 link"
-            );
-            for (key, _) in u.query_pairs() {
-                if key != "plugin" {
-                    p.warn(format!(
-                        "unrecognised Shadowsocks parameter '{key}' is preserved in the link but has no effect"
-                    ));
-                }
-            }
-            let auth = if let Some(password) = u.password() {
-                format!("{}:{}", unescape(u.username())?, unescape(password)?)
-            } else {
-                String::from_utf8(decode64(&unescape(u.username())?)?)?
-            };
-            let (method, password) = auth
-                .split_once(':')
-                .context("Shadowsocks link requires method and password")?;
-            p.protocol = "shadowsocks".into();
-            p.cipher = method.into();
-            p.uuid = password.into();
-            p.address = u.host_str().unwrap_or("").trim_matches(['[', ']']).into();
-            p.port = u.port().unwrap_or(0).into();
+            p.parse_shadowsocks(raw)?;
         } else if ["hysteria2://", "hy2://", "tuic://"]
             .iter()
             .any(|scheme| link.starts_with(scheme))
         {
             p.parse_quic(link)?;
         } else {
-            let u = Url::parse(link)?;
-            ensure!(
-                ["vless", "trojan"].contains(&u.scheme()),
-                "supported links: vmess, vless, trojan, ss, hysteria2, tuic"
-            );
-            p.protocol = u.scheme().into();
-            p.uuid = unescape(u.username())?;
-            p.address = u.host_str().unwrap_or("").trim_matches(['[', ']']).into();
-            p.port = u.port().unwrap_or(0).into();
-            if let Some(fragment) = u.fragment() {
-                p.name = clean_name(&unescape(fragment).unwrap_or_default());
-            }
-            let q: HashMap<_, _> = u.query_pairs().into_owned().collect();
-            let get = |k: &str, d: &str| q.get(k).cloned().unwrap_or_else(|| d.into());
-            p.network = get("type", "tcp");
-            p.security = get(
-                "security",
-                if p.protocol == "trojan" {
-                    "tls"
-                } else {
-                    "none"
-                },
-            );
-            p.sni = q
-                .get("sni")
-                .or_else(|| q.get("peer"))
-                .or_else(|| q.get("serverName"))
-                .cloned()
-                .unwrap_or_default();
-            p.host = get("host", "");
-            p.path = get("path", "/");
-            p.service_name = get("serviceName", "");
-            p.fingerprint = get("fp", "");
-            if p.network == "xhttp" || p.network == "splithttp" {
-                p.xhttp_mode = get("mode", "auto");
-                p.xhttp_extra = parse_xhttp_extra(&Value::String(get("extra", "")))?;
-            }
-            p.reality_spider_x = get("spx", "/");
-            p.flow = get("flow", "");
-            p.reality_public_key = get("pbk", "");
-            p.reality_short_id = get("sid", "");
-            let a = get("alpn", "");
-            if !a.is_empty() && a != "none" {
-                p.alpn = a.split(',').map(str::to_owned).collect();
-            }
-            p.check_query_params(&q)?;
+            p.parse_url(link)?;
         }
         if !p.sni.is_empty() {
             p.sni_source = "link".into();
@@ -401,9 +214,252 @@ impl Protocol {
         Ok(p)
     }
 
+    fn parse_vmess(&mut self, rest: &str) -> Result<()> {
+        let p = self;
+        // Some panels append `#name` after the base64 payload; base64
+        // alphabets never contain '#', so splitting is unambiguous.
+        let (encoded, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let v: Value = serde_json::from_slice(&decode64(encoded)?)?;
+        let s = |key: &str| text_field(&v, key);
+        p.protocol = "vmess".into();
+        p.address = s("add");
+        p.uuid = s("id");
+        p.port = s("port").parse().context("port: invalid VMess port")?;
+        p.name = clean_name(&s("ps"));
+        if p.name.is_empty() && !fragment.is_empty() {
+            p.name = clean_name(&unescape(fragment).unwrap_or_default());
+        }
+        if !s("net").is_empty() {
+            p.network = s("net");
+        }
+        p.security = match &v["tls"] {
+            Value::Null => "none",
+            Value::Bool(true) => "tls",
+            Value::Bool(false) => "none",
+            Value::String(x) if ["tls", "true", "1"].contains(&x.as_str()) => "tls",
+            Value::String(x) if ["", "none", "false", "0"].contains(&x.as_str()) => "none",
+            Value::Number(x) if x.as_u64() == Some(1) => "tls",
+            Value::Number(x) if x.as_u64() == Some(0) => "none",
+            _ => bail!("tls: unsupported VMess TLS value; refusing to silently disable TLS"),
+        }
+        .into();
+        p.sni = s("sni");
+        p.host = s("host");
+        if !s("path").is_empty() {
+            p.path = s("path");
+        }
+        p.service_name = s("serviceName");
+        if p.network == "grpc" && p.service_name.is_empty() {
+            p.service_name = s("path").trim_start_matches('/').into();
+        }
+        if p.network == "xhttp" && !s("mode").is_empty() {
+            p.xhttp_mode = s("mode");
+        }
+        if p.network == "xhttp" {
+            p.xhttp_extra = parse_xhttp_extra(&v["extra"])?;
+        }
+        p.fingerprint = s("fp");
+        if !s("scy").is_empty() {
+            p.cipher = s("scy");
+        }
+        if !s("alpn").is_empty() && s("alpn") != "none" {
+            p.alpn = s("alpn").split(',').map(str::to_owned).collect();
+        }
+        ensure!(
+            s("aid").is_empty() || s("aid") == "0",
+            "aid: legacy VMess alterId is unsupported"
+        );
+        p.check_vmess_fields(&v)
+    }
+
+    /// Unsupported VMess fields are refused by name (see module docs).
+    fn check_vmess_fields(&mut self, v: &Value) -> Result<()> {
+        let p = self;
+        let s = |key: &str| text_field(v, key);
+        // Fail-loud matrix for VMess JSON fields (see module docs).
+        for key in ["allowInsecure", "insecure", "allow_insecure"] {
+            if !v[key].is_null() {
+                match truthy(&s(key)) {
+                    Some(true) => bail!(
+                        "{key}: disabling certificate verification is not supported; TunnelNest always verifies TLS"
+                    ),
+                    Some(false) => p.warn(format!(
+                        "{key} is present but disabled; certificate verification stays on"
+                    )),
+                    None => bail!("{key}: invalid boolean value"),
+                }
+            }
+        }
+        if !s("encryption").is_empty() && s("encryption") != "none" {
+            bail!("encryption: non-'none' encryption is unsupported");
+        }
+        // VMess `type` is the TCP header-obfuscation type.
+        if !s("type").is_empty() && s("type") != "none" {
+            bail!("type: TCP header obfuscation is unsupported (only 'none' is generated)");
+        }
+        if !s("authority").is_empty() {
+            bail!("authority: gRPC authority is unsupported");
+        }
+        if p.network == "grpc" && s("mode") == "multi" {
+            bail!("mode: gRPC multiMode (mode=multi) is unsupported");
+        }
+        check_early_data(&p.path, None)?;
+        if let Some(object) = v.as_object() {
+            const KNOWN: &[&str] = &[
+                "v",
+                "ps",
+                "add",
+                "port",
+                "id",
+                "aid",
+                "scy",
+                "net",
+                "type",
+                "host",
+                "path",
+                "tls",
+                "sni",
+                "alpn",
+                "fp",
+                "serviceName",
+                "mode",
+                "extra",
+                "allowInsecure",
+                "insecure",
+                "allow_insecure",
+                "encryption",
+                "authority",
+            ];
+            for key in object.keys() {
+                if !KNOWN.contains(&key.as_str()) {
+                    p.warn(format!(
+                            "unrecognised VMess field '{key}' is preserved in the link but has no effect"
+                        ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_shadowsocks(&mut self, raw: &str) -> Result<()> {
+        let p = self;
+        let (content, fragment) = raw.split_once('#').unwrap_or((raw, ""));
+        p.name = clean_name(&unescape(fragment).unwrap_or_default());
+        let expanded = if content.contains('@') {
+            content.to_owned()
+        } else {
+            String::from_utf8(decode64(content)?)?
+        };
+        let u = Url::parse(&format!("ss://{expanded}"))?;
+        ensure!(
+            u.query_pairs().all(|(k, v)| k != "plugin" || v.is_empty()),
+            "plugin: Shadowsocks plugins are unsupported; use a plain SIP002 link"
+        );
+        for (key, _) in u.query_pairs() {
+            if key != "plugin" {
+                p.warn(format!(
+                        "unrecognised Shadowsocks parameter '{key}' is preserved in the link but has no effect"
+                    ));
+            }
+        }
+        let auth = if let Some(password) = u.password() {
+            format!("{}:{}", unescape(u.username())?, unescape(password)?)
+        } else {
+            String::from_utf8(decode64(&unescape(u.username())?)?)?
+        };
+        let (method, password) = auth
+            .split_once(':')
+            .context("Shadowsocks link requires method and password")?;
+        p.protocol = "shadowsocks".into();
+        p.cipher = method.into();
+        p.uuid = password.into();
+        p.address = u.host_str().unwrap_or("").trim_matches(['[', ']']).into();
+        p.port = u.port().unwrap_or(0).into();
+        Ok(())
+    }
+
+    fn parse_url(&mut self, link: &str) -> Result<()> {
+        let p = self;
+        let u = Url::parse(link)?;
+        ensure!(
+            ["vless", "trojan"].contains(&u.scheme()),
+            "supported links: vmess, vless, trojan, ss, hysteria2, tuic"
+        );
+        p.protocol = u.scheme().into();
+        p.uuid = unescape(u.username())?;
+        p.address = u.host_str().unwrap_or("").trim_matches(['[', ']']).into();
+        p.port = u.port().unwrap_or(0).into();
+        if let Some(fragment) = u.fragment() {
+            p.name = clean_name(&unescape(fragment).unwrap_or_default());
+        }
+        let q: HashMap<_, _> = u.query_pairs().into_owned().collect();
+        let get = |k: &str, d: &str| q.get(k).cloned().unwrap_or_else(|| d.into());
+        p.network = get("type", "tcp");
+        p.security = get(
+            "security",
+            if p.protocol == "trojan" {
+                "tls"
+            } else {
+                "none"
+            },
+        );
+        p.sni = q
+            .get("sni")
+            .or_else(|| q.get("peer"))
+            .or_else(|| q.get("serverName"))
+            .cloned()
+            .unwrap_or_default();
+        p.host = get("host", "");
+        p.path = get("path", "/");
+        p.service_name = get("serviceName", "");
+        p.fingerprint = get("fp", "");
+        if p.network == "xhttp" || p.network == "splithttp" {
+            p.xhttp_mode = get("mode", "auto");
+            p.xhttp_extra = parse_xhttp_extra(&Value::String(get("extra", "")))?;
+        }
+        p.reality_spider_x = get("spx", "/");
+        p.flow = get("flow", "");
+        p.reality_public_key = get("pbk", "");
+        p.reality_short_id = get("sid", "");
+        let a = get("alpn", "");
+        if !a.is_empty() && a != "none" {
+            p.alpn = a.split(',').map(str::to_owned).collect();
+        }
+        p.check_query_params(&q)?;
+        Ok(())
+    }
+
     /// True for protocols carried over QUIC by the bundled sing-box.
     pub fn is_quic(&self) -> bool {
         ["hysteria2", "tuic"].contains(&self.protocol.as_str())
+    }
+
+    pub fn is_wireguard(&self) -> bool {
+        self.protocol == "wireguard"
+    }
+
+    /// True when the server has no TCP port, so a TCP test proves nothing.
+    pub fn is_udp(&self) -> bool {
+        self.is_quic() || self.is_wireguard()
+    }
+
+    /// True when the bundled sing-box carries the protocol instead of Xray.
+    pub fn uses_sing_box(&self) -> bool {
+        self.is_udp()
+    }
+
+    /// The server of a WireGuard profile, for code that only needs to know
+    /// where it connects. The keys stay in the WireGuard settings.
+    pub fn for_wireguard(config: &super::WireGuard) -> Self {
+        let first = config.peers.first().cloned().unwrap_or_default();
+        Self {
+            protocol: "wireguard".into(),
+            network: "udp".into(),
+            address: first.host,
+            port: first.port.into(),
+            warnings: config.warnings.clone(),
+            ..Self::default()
+        }
     }
 
     fn parse_quic(&mut self, link: &str) -> Result<()> {
@@ -754,6 +810,13 @@ impl Protocol {
         if self.is_quic() {
             return self.finish_quic();
         }
+        self.check_transport()?;
+        self.check_credentials()?;
+        self.check_tls()?;
+        self.resolve_sni()
+    }
+
+    fn check_transport(&mut self) -> Result<()> {
         // Transport aliases / named rejections (also for manually built
         // protocols from profile fields, not only parsed links).
         match self.network.as_str() {
@@ -790,6 +853,10 @@ impl Protocol {
                 "mode: unsupported XHTTP mode"
             );
         }
+        Ok(())
+    }
+
+    fn check_credentials(&mut self) -> Result<()> {
         // Field-shape problems are warnings here (existing profiles and old
         // share codes must keep loading) and hard errors in
         // `validate_import()` for fresh links. Trojan/Shadowsocks
@@ -832,6 +899,10 @@ impl Protocol {
                 "flow: xtls-rprx-vision requires VLESS/Trojan over type=tcp with security=tls or reality",
             );
         }
+        Ok(())
+    }
+
+    fn check_tls(&mut self) -> Result<()> {
         if !self.fingerprint.is_empty()
             && ![
                 "chrome",
@@ -901,6 +972,11 @@ impl Protocol {
                 "security=none: this transport is not TLS-protected; traffic to the server is not encrypted by TLS",
             );
         }
+        Ok(())
+    }
+
+    /// The name sent in TLS when the link gives no SNI.
+    fn resolve_sni(&mut self) -> Result<()> {
         if self.sni.is_empty() {
             if self.protocol == "vmess"
                 && self.security == "tls"

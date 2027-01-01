@@ -267,12 +267,12 @@ pub fn verify_core_integrity(binary: &Path) -> Result<CoreIntegrity> {
 }
 
 mod process;
-mod quic;
+mod sing_box;
 mod stats;
 pub(crate) mod tun;
 mod xray;
 pub use process::CoreProcess;
-pub use quic::{Controller, quic_config};
+pub use sing_box::{Controller, sing_box_config};
 pub use stats::{SingBoxStatsSource, XrayStatsSource};
 pub use tun::{DOH_BLOCK_DOMAINS, DOH_BLOCK_IPS, tun_config};
 pub use xray::{CoreStatsSource, StatsDeltaTracker, xray_config, xray_config_with_stats};

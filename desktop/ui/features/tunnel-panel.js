@@ -15,13 +15,14 @@ const PANEL_TEXT = {
   reconnecting: { title: "Reconnecting", tag: "RECONNECTING" },
   stopping: { title: "Disconnecting", tag: "DISCONNECTING", hint: "Closing the tunnel and restoring your network…" },
   failed: { title: "Connection failed", tag: "FAILED" },
+  blocked: { title: "Traffic blocked", tag: "BLOCKED" },
 };
 
 /* What went wrong and the one thing to do about it, by backend error code. */
 const FAILURE_ADVICE = {
   "E-SSH-AUTH": { text: "The server rejected your username, password or key.", fix: "Check the username, password or key in the profile.", action: "edit", label: "Edit sign-in details", field: "password", step: 2 },
   "E-HOSTKEY": { text: "The server's identity is not the one you trust. Do not continue unless you know why it changed.", fix: "Ask the server owner whether the key was changed.", action: "edit", label: "Review server key", field: "hostKey", step: 1 },
-  "E-TLS-TRUST": { text: "The server's certificate could not be verified.", fix: "Check the server name (SNI) and the certificate setting in the profile.", action: "edit", label: "Review security settings", field: "sshSNI", step: 1 },
+  "E-TLS-TRUST": { text: "The server's certificate could not be verified.", fix: "Check the SNI host and the certificate setting of this server.", action: "edit", label: "Review security settings", field: "sshSNI", step: 1 },
   "E-DNS": { text: "The server's address could not be found. Check the server name and your internet connection.", action: "retry", label: "Try again", step: 0 },
   "E-TRANSPORT": { text: "The server did not answer. It may be down, or this network may block it.", fix: "Check your internet connection, or try another server or network.", action: "retry", label: "Try again", step: 0 },
   "E-TUN": { text: "Full-device routing could not be set up.", fix: "Turn off other VPNs, then connect again.", action: "log", label: "Show log", step: 3 },
@@ -34,10 +35,20 @@ function failureAdvice(code, reason) {
   if (/wrong version number|tls_validate_record_header/i.test(reason || "")) return NOT_TLS;
   return FAILURE_ADVICE[code] || null;
 }
+/* Found by testing the internet and the server separately, outside the tunnel. */
+const OUTAGE_TEXT = {
+  internet: { title: "No internet", text: "Your internet connection is not working, so the VPN cannot reach the server. Check your Wi-Fi or mobile data." },
+  server: { title: "Server not answering", text: "Your internet works, but the VPN server is not answering. You can wait or try another server." },
+  tunnel: { title: "No data through the VPN", text: "Your internet works and the VPN server answers, but no data gets through the tunnel." },
+};
+function outageOf(status) {
+  return OUTAGE_TEXT[status?.outage?.cause] || null;
+}
 const REMEMBERED_KEY_CHANGED = /different key than the one remembered/i;
 
 function panelState(status, running = connectionState) {
   const health = status?.health?.state;
+  if (status?.recovery?.trafficBlocked) return "blocked";
   switch (running) {
     case "connected":
       return health === "healthy" ? "protected" : health === "degraded" ? "degraded" : "checking";
@@ -103,14 +114,20 @@ function describePanel(status, running, hasProfiles, now = Date.now()) {
     copy.hint = status?.tunActive
       ? "All traffic from this device goes through the tunnel."
       : "Apps that use the local proxy go through the tunnel.";
-  else if (state === "degraded") {
+  else if (state === "blocked") {
+    const limit = Number(status.recovery.maxAttempts) || 0;
+    copy.hint = `${limit ? `${limit} attempt${limit === 1 ? "" : "s"} failed. ` : ""}Nothing leaves this device until you try again or disconnect.`;
+    copy.action = { kind: "nudge", label: "Try again" };
+  } else if (state === "degraded") {
     // The technical reason stays available as a tooltip and in the log.
-    copy.hint = "The tunnel is not answering properly. TunnelNest keeps checking and reconnects if this continues.";
+    const outage = outageOf(status);
+    if (outage) copy.title = outage.title;
+    copy.hint = `${outage?.text || "The tunnel is not answering properly."} TunnelNest keeps checking and reconnects if this continues.`;
     copy.detail = status?.health?.error || "";
     copy.action = { kind: "check", label: "Check now" };
   } else if (state === "reconnecting") {
     copy.retry = retryProgress(status, now);
-    const parts = [failure.advice?.text || "The connection was interrupted."];
+    const parts = [outageOf(status)?.text || failure.advice?.text || "The connection was interrupted."];
     if (copy.retry.waiting) copy.action = { kind: "nudge", label: "Retry now" };
     if (status?.recovery?.tunHeldFailClosed && status?.tunActive)
       parts.push("Traffic is blocked until it reconnects.");
@@ -121,7 +138,7 @@ function describePanel(status, running, hasProfiles, now = Date.now()) {
       copy.action = { kind: "forget-key", label: "The server was reinstalled…" };
     } else {
       const advice = failure.advice;
-      copy.hint = advice?.text || failure.reason || "The connection stopped.";
+      copy.hint = outageOf(status)?.text || advice?.text || failure.reason || "The connection stopped.";
       copy.action = advice
         ? { kind: advice.action, label: advice.label, field: advice.field }
         : { kind: "retry", label: "Try again" };
@@ -135,6 +152,9 @@ function describePanel(status, running, hasProfiles, now = Date.now()) {
     }
     copy.hint = `${copy.hint} ${trafficAfterStop(status)}`.trim();
   }
+  const serving = status?.connection;
+  if (serving?.backup && ["protected", "checking", "degraded", "reconnecting"].includes(state))
+    copy.hint = `Using the backup server “${serving.profileName}”, because your server did not answer. ${copy.hint}`;
   return copy;
 }
 
@@ -209,15 +229,33 @@ function formatAgo(stamp, now = Date.now()) {
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
   return `${Math.floor(seconds / 3600)} h ago`;
 }
-/* SVG path for download speed: newest sample at the right edge. */
-function speedPath(samples, width, height) {
+/* The highest value on the graph: a round number, at least 1 Mbit/s. */
+function graphTop(samples) {
+  const most = Math.max(0, ...samples.flatMap((s) => [s.down, s.up])) * 8;
+  let top = 1e6;
+  for (let step = 0; top < most; step++) top *= step % 3 === 1 ? 2.5 : 2;
+  return top / 8;
+}
+/* SVG path of one speed; the newest sample is at the right edge. */
+function speedPath(samples, key, width, height, top) {
   if (samples.length < 2) return "";
-  const top = Math.max(125000, ...samples.map((s) => s.down)); // at least 1 Mbit/s
   const step = width / (SPEED_SAMPLES - 1);
   const start = width - (samples.length - 1) * step;
   return samples
-    .map((s, i) => `${i ? "L" : "M"}${(start + i * step).toFixed(1)} ${(height - 1 - (s.down / top) * (height - 3)).toFixed(1)}`)
+    .map((s, i) => `${i ? "L" : "M"}${(start + i * step).toFixed(1)} ${(height - 1 - (s[key] / top) * (height - 2)).toFixed(1)}`)
     .join("");
+}
+function renderGraph(speed) {
+  const width = 600, height = 150, top = graphTop(speedSamples);
+  const draw = (id, path) => document.getElementById(id)?.setAttribute("d", path);
+  const down = speedPath(speedSamples, "down", width, height, top);
+  const from = width - (speedSamples.length - 1) * (width / (SPEED_SAMPLES - 1));
+  draw("speedLine", down);
+  draw("uploadLine", speedPath(speedSamples, "up", width, height, top));
+  draw("speedArea", down ? `${down}L${width} ${height}L${from.toFixed(1)} ${height}Z` : "");
+  setText("liveDown", speed ? formatSpeed(speed.down) : null);
+  setText("liveUp", speed ? formatSpeed(speed.up) : null);
+  setText("graphTop", down ? formatSpeed(top) : null);
 }
 
 let panelAction = null;
@@ -227,57 +265,33 @@ function renderTunnelPanel(selected, fullDevice) {
   const usable = savedProfiles.filter((p) => !p.locked);
   const status = connectionState === "disconnected" ? null : latestStatus;
   const copy = describePanel(status, connectionState, usable.length > 0);
-  const live = ["protected", "checking", "degraded"].includes(copy.state);
   document.body.dataset.panelState = copy.state;
-  const set = (id, text) => {
-    const el = document.getElementById(id);
-    if (el && el.textContent !== text) el.textContent = text;
-  };
-  set("status", copy.title);
-  set("summaryState", copy.tag);
-  set("statusHint", copy.hint);
+  setText("status", copy.title);
+  setText("statusHint", copy.hint);
   document.getElementById("statusHint")?.setAttribute("title", copy.detail || "");
-  set("sbState", copy.title.toUpperCase());
-  const bar = document.getElementById("consoleStatusBar");
-  if (bar) bar.dataset.panel = copy.state;
+  const pill = document.getElementById("badge");
+  if (pill) pill.dataset.state = copy.state;
+  setText("badge", copy.title);
   const button = document.getElementById("panelAction");
   if (button) {
     panelAction = copy.action;
     button.hidden = !copy.action;
-    if (copy.action) set("panelAction", copy.action.label);
+    if (copy.action) setText("panelAction", copy.action.label);
   }
   const retry = document.getElementById("retryStatus");
   if (retry) {
     retry.hidden = !copy.retry;
     if (copy.retry) {
-      set("retryCount", copy.retry.count);
-      set("retryWait", copy.retry.wait);
+      setText("retryCount", copy.retry.count);
+      setText("retryWait", copy.retry.wait);
       const bar = document.getElementById("retryProgress");
       if (copy.retry.progress === null) bar?.removeAttribute?.("value");
       else if (bar) bar.value = copy.retry.progress;
     }
   }
-  const speed = sampleSpeed(status, copy.state);
-  const show = (id, visible) => {
-    const el = document.getElementById(id);
-    // SVG elements have no `hidden` property, only the attribute.
-    if (el) el.toggleAttribute ? el.toggleAttribute("hidden", !visible) : (el.hidden = !visible);
-  };
-  show("liveMetrics", live);
-  show("connectSteps", ["connecting", "checking", "failed"].includes(copy.state));
-  if (live) {
-    const quality = status?.quality || {};
-    set("liveDown", speed ? formatSpeed(speed.down) : "—");
-    set("liveUp", speed ? formatSpeed(speed.up) : "—");
-    set("liveDelay", formatLatency(quality.probeRttP50Ms) || "—");
-    set("liveExit", quality.exitIpv4 || quality.exitIpv6 || "Not checked");
-    set("liveVerified", formatAgo(status?.health?.verifiedAt));
-    const path = speedPath(speedSamples, 240, 44);
-    document.getElementById("speedLine")?.setAttribute("d", path);
-    document.getElementById("speedArea")?.setAttribute("d", path ? `${path}L240 44L${240 - (speedSamples.length - 1) * (240 / (SPEED_SAMPLES - 1))} 44Z` : "");
-    show("speedGraph", !!path);
-  }
+  renderGraph(sampleSpeed(status, copy.state));
   const steps = document.getElementById("connectSteps");
+  if (steps) steps.hidden = !["connecting", "checking", "failed"].includes(copy.state);
   if (steps && !steps.hidden) {
     const list = connectionSteps(status, copy.state, selected?.mode || "ssh", fullDevice);
     const key = JSON.stringify(list);
@@ -310,19 +324,22 @@ async function runPanelAction() {
   } else if (action.kind === "retry") {
     if (isRunning()) await stopConnection();
     if (profile) await runProfile(profile);
-  } else if (action.kind === "log") $("reopenConnectionLog").click();
+  } else if (action.kind === "log") showConnectionLog(true);
   else if (action.kind === "edit" && profile) editProfile(profile, action.field);
   else if (action.kind === "forget-key") {
     const connection = latestStatus?.connection || {};
-    const ask = "Only continue if you know this server was reinstalled or replaced.\n\nForget the old key and trust the next one it presents?";
-    if (!connection.sshHost || !confirm(ask)) return;
+    if (!connection.sshHost || !(await askUser({
+      title: "Forget the old server key?",
+      text: "Only continue if you know this server was reinstalled or replaced. The next key it shows will be trusted.",
+      yes: "Forget the key", danger: true,
+    }))) return;
     await api("trust/forget", { host: connection.sshHost, port: Number(connection.sshPort) });
     if (isRunning()) await stopConnection();
     if (profile) await runProfile(profile);
   }
 }
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { panelState, describePanel, failureAdvice, connectionSteps, sampleSpeed, formatSpeed, formatAgo, speedPath };
+  module.exports = { panelState, describePanel, failureAdvice, connectionSteps, sampleSpeed, formatSpeed, formatAgo, speedPath, graphTop };
 } else {
   const button = document.getElementById("panelAction");
   if (button) button.onclick = runPanelAction;

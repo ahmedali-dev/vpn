@@ -143,14 +143,14 @@ LAYOUT_JS = r"""
 (narrow) => {
   const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1; };
   const problems = [];
-  for (const el of document.querySelectorAll('main *, .appRail *, #consoleStatusBar *')) {
+  for (const el of document.querySelectorAll('main *, .appHeader *, .serverRail *')) {
     const text = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
     if (text && visible(el) && !el.closest('.srOnly, .stepMark') && parseFloat(getComputedStyle(el).fontSize) < 12)
       problems.push('text below 12px: ' + el.textContent.trim().slice(0, 30));
   }
-  if (narrow) for (const el of document.querySelectorAll('main button, .appRail button')) {
+  if (narrow) for (const el of document.querySelectorAll('main button, .appHeader button')) {
     const r = el.getBoundingClientRect();
-    if (visible(el) && r.height < 44 && !el.matches('.profilePick, .copyProxy, .railBrand'))
+    if (visible(el) && r.height < 44 && !el.matches('.profilePick, .copyProxy'))
       problems.push('touch target below 44px: ' + (el.id || el.textContent.trim().slice(0, 30)));
   }
   return problems;
@@ -206,43 +206,26 @@ def check_states(page, url, screenshot_dir=None):
     return failures
 
 
-def check_menu(page, url):
-    """Small windows: no sidebar until the menu button opens it."""
+def check_pages(page, url):
+    """The pages stay reachable and the SNI box stays visible at every width."""
     failures = []
-    page.set_viewport_size({'width': 820, 'height': 650})
-    page.goto(url, wait_until='networkidle')
-    page.wait_for_timeout(400)
-    toggle, rail = page.locator('#menuToggle'), page.locator('#appRail')
-
-    def expect(visible, step):
-        page.wait_for_timeout(350)
-        if rail.is_visible() != visible or toggle.get_attribute('aria-expanded') != str(visible).lower():
-            failures.append(f'menu: wrong state after {step}')
-    expect(False, 'load')
-    toggle.click()
-    expect(True, 'opening')
-    if not page.evaluate("() => document.getElementById('appRail').contains(document.activeElement)"):
-        failures.append('menu: focus did not move into the menu')
-    page.keyboard.press('Escape')
-    expect(False, 'Escape')
-    if page.evaluate('() => document.activeElement.id') != 'menuToggle':
-        failures.append('menu: focus did not return to the button')
-    toggle.click()
-    page.mouse.click(700, 400)
-    expect(False, 'clicking outside')
-    toggle.click()
-    page.locator('#sidebarToggle').click()
-    expect(False, 'its close button')
-    toggle.click()
-    page.locator('#railSettings').click()
-    expect(False, 'choosing an item')
-    if not page.locator('#settingsDialog').is_visible():
-        failures.append('menu: Settings did not open')
-    page.keyboard.press('Escape')
-    page.set_viewport_size({'width': 1280, 'height': 900})
-    page.wait_for_timeout(350)
-    if toggle.is_visible() or not rail.is_visible():
-        failures.append('menu: wide window must show the sidebar, not the button')
+    for width in (1280, 820, 390):
+        page.set_viewport_size({'width': width, 'height': 900})
+        page.goto(url, wait_until='networkidle')
+        page.wait_for_timeout(400)
+        if page.locator('.serverRail').is_visible() != (width >= 900):
+            failures.append(f'pages: wrong server list at {width}px')
+        if page.locator('#homeServer').evaluate('el => !!el.closest(".serverPicker").offsetHeight') != (width < 900):
+            failures.append(f'pages: wrong server menu at {width}px')
+        if not page.locator('#homeSni').is_visible():
+            failures.append(f'pages: no SNI field at {width}px')
+        page.locator('[data-page="servers"]').click()
+        if not page.locator('#searchProfiles, #checkServers').first.is_visible() or page.locator('#homePage').is_visible():
+            failures.append(f'pages: Servers did not open at {width}px')
+        page.locator('#settingsNav').click()
+        if not page.locator('#settingsDialog').is_visible():
+            failures.append(f'pages: Settings did not open at {width}px')
+        page.keyboard.press('Escape')
     return failures
 
 
@@ -275,17 +258,18 @@ def run_checks(page, url, screenshot_dir=None):
     page.goto(url, wait_until='networkidle')
     page.wait_for_timeout(500)
 
-    # Add button opens the single "Add connection" dialog.
-    trigger = page.locator('#newProfileNav')
+    # Add a server opens the form.
+    trigger = page.locator('.serverRail [data-add-server]')
     if trigger.count():
         trigger.click()
         page.wait_for_timeout(300)
-        if page.locator('#importDialog').is_hidden():
-            failures.append('add connection dialog did not open')
+        if page.locator('#connectionView').is_hidden():
+            failures.append('the form to add a server did not open')
         page.keyboard.press('Escape')
     else:
-        failures.append('#newProfileNav trigger not found')
+        failures.append('the button to add a server was not found')
 
+    page.locator('[data-page="servers"]').click()
     # Delete flow: profile row -> More actions -> Delete -> confirm -> cancel.
     more = page.locator('.moreActions').first
     if more.count():
@@ -349,7 +333,7 @@ def main(argv=None):
                 return 1 if args.require_browser else 0
             page = browser.new_page()
             failures = run_checks(page, url, args.screenshots or None)
-            failures += check_menu(page, url)
+            failures += check_pages(page, url)
             failures += check_states(page, url, args.screenshots or None)
             browser.close()
     finally:

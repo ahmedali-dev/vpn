@@ -13,6 +13,7 @@
 
 use crate::config::Config;
 use crate::config::Protocol;
+use crate::config::XrayOptions;
 use serde_json::Value;
 use serde_json::json;
 
@@ -49,6 +50,54 @@ pub fn xray_config_with_stats(
     pin: Option<&str>,
     stats_port: Option<u16>,
 ) -> Value {
+    let options = c.xray_options();
+    let settings = server_settings(c, p);
+    let mut stream = transport_settings(p);
+    add_security(&mut stream, c, p, pin);
+    add_socket_options(&mut stream, &options);
+    // domainStrategy AsIs: the only domain rule is geosite:private, and there
+    // are no IP rules, so IPIfNonMatch would only make Xray resolve unmatched
+    // domains with the local resolver before routing (a DNS leak outside the
+    // tunnel). With AsIs, domain destinations are passed to the outbound
+    // server, which resolves them remotely; geosite:private names still match
+    // by domain and go direct as intended. The explicit dns section pins
+    // Xray's internal resolver (used for any name Xray itself must resolve)
+    // to the configured server instead of the system resolver. In TUN mode
+    // sing-box additionally hijacks port 53 into the tunnel, so application
+    // DNS never reaches the physical interface either way. Packet-capture
+    // confirmation on a real network remains a live check.
+    // policy: handshake/idle limits raised for lossy links (Xray defaults are
+    // handshake 60s, connIdle 300s, uplink/downlinkOnly 1s); bufferSize is
+    // capped well below the 10240 KiB default to bound per-connection memory.
+    // connIdle follows conn-idle-timeout (0/disabled maps to 24h, the
+    // closest Xray equivalent). downlinkOnly (the client finished sending
+    // and waits for the reply) follows the half-close grace. uplinkOnly must
+    // stay short: Xray tells the client that the server has finished only
+    // when it expires, so a download that ends by closing the connection
+    // would appear stuck at 100% for that long.
+    let conn_idle = c.conn_idle_timeout().map(|d| d.as_secs()).unwrap_or(86400);
+    let half_close = c.conn_half_close_timeout().as_secs();
+    // Explicit DNS servers with explicit timeoutMs: Xray v26.12.22
+    // regression #7739 makes the *implicit* localhost DNS client
+    // (dns block with no servers) fail immediately with timeoutMs==0.
+    // Our config always listed explicit servers, so it never took
+    // that path; pinning timeoutMs=4000 (the core's own NewClient
+    // default) keeps that explicit and immune to default changes.
+    let dns_servers: Vec<Value> = c
+        .tun_dns_servers()
+        .iter()
+        .map(|server| json!({"address": server, "timeoutMs": 4000}))
+        .collect();
+    let mut config = json!({"log":{"loglevel":c.xray_log_level()},"dns":{"servers":dns_servers,"disableCache":false},"policy":{"levels":{"0":{"handshake":90,"connIdle":conn_idle,"uplinkOnly":half_close.min(XRAY_UPLINK_ONLY),"downlinkOnly":half_close,"bufferSize":2048}}},"inbounds":[{"listen":"127.0.0.1","port":c.socks_port(),"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":[{"protocol":p.protocol,"tag":XRAY_PROXY_TAG,"settings":settings,"streamSettings":stream},{"protocol":"freedom","tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","outboundTag":"direct","domain":["geosite:private"]}]}});
+    add_dialer_options(&mut config, &options);
+    if let Some(port) = stats_port {
+        add_stats(&mut config, port);
+    }
+    add_blocks(&mut config, c);
+    config
+}
+
+fn server_settings(c: &Config, p: &Protocol) -> Value {
     let addr = c.get("dial-address", &p.address);
     // Xray v26.12.22 removed nested outbound settings
     // (`settings.vnext[]` for VMess/VLESS, `settings.servers[]` for
@@ -56,7 +105,7 @@ pub fn xray_config_with_stats(
     // single user's fields directly in `settings`. Verified against
     // the pinned core: old nested config exits 23 with the removal
     // error, flat passes `xray run -test` for every protocol.
-    let settings = match p.protocol.as_str() {
+    match p.protocol.as_str() {
         "vmess" => {
             json!({"address":addr,"port":p.port,"id":p.uuid,"alterId":0,"security":p.cipher})
         }
@@ -67,7 +116,10 @@ pub fn xray_config_with_stats(
         _ => {
             json!({"address":addr,"port":p.port,"password":p.uuid,"method":p.cipher})
         }
-    };
+    }
+}
+
+fn transport_settings(p: &Protocol) -> Value {
     let mut stream = json!({"network":p.network,"security":p.security});
     match p.network.as_str() {
         "ws" => {
@@ -92,6 +144,10 @@ pub fn xray_config_with_stats(
         }
         _ => stream["tcpSettings"] = json!({"header":{"type":"none"}}),
     }
+    stream
+}
+
+fn add_security(stream: &mut Value, c: &Config, p: &Protocol, pin: Option<&str>) {
     if p.security == "tls" {
         let mut tls = json!({"serverName":p.effective_sni});
         if let Some(pin) = pin {
@@ -101,7 +157,14 @@ pub fn xray_config_with_stats(
             tls["fingerprint"] = json!(p.fingerprint);
         }
         if !p.alpn.is_empty() {
-            tls["alpn"] = json!(p.alpn);
+            // WebSocket and HTTP Upgrade exist only in HTTP/1.1. A server that
+            // is offered h2 as well picks it, and the connection then fails.
+            let upgrades = ["ws", "httpupgrade"].contains(&p.network.as_str());
+            tls["alpn"] = if upgrades {
+                json!(["http/1.1"])
+            } else {
+                json!(p.alpn)
+            };
         }
         if let Some(v) = match c.get("tls-version", "auto") {
             "tls1.2" => Some("1.2"),
@@ -115,30 +178,9 @@ pub fn xray_config_with_stats(
     } else if p.security == "reality" {
         stream["realitySettings"] = json!({"serverName":p.effective_sni,"fingerprint":if p.fingerprint.is_empty(){"chrome"}else{&p.fingerprint},"password":p.reality_public_key,"shortId":p.reality_short_id,"spiderX":p.reality_spider_x,"show":false});
     }
-    // domainStrategy AsIs: the only domain rule is geosite:private, and there
-    // are no IP rules, so IPIfNonMatch would only make Xray resolve unmatched
-    // domains with the local resolver before routing (a DNS leak outside the
-    // tunnel). With AsIs, domain destinations are passed to the outbound
-    // server, which resolves them remotely; geosite:private names still match
-    // by domain and go direct as intended. The explicit dns section pins
-    // Xray's internal resolver (used for any name Xray itself must resolve)
-    // to the configured server instead of the system resolver. In TUN mode
-    // sing-box additionally hijacks port 53 into the tunnel, so application
-    // DNS never reaches the physical interface either way. Packet-capture
-    // confirmation on a real network remains a live check.
-    // policy: handshake/idle limits raised for lossy links (Xray defaults are
-    // handshake 60s, connIdle 300s, uplink/downlinkOnly 1s); bufferSize is
-    // capped well below the 10240 KiB default to bound per-connection memory.
-    // connIdle follows conn-idle-timeout (0/disabled maps to 24h, the
-    // closest Xray equivalent). downlinkOnly (the client finished sending
-    // and waits for the reply) follows the half-close grace. uplinkOnly must
-    // stay short: Xray tells the client that the server has finished only
-    // when it expires, so a download that ends by closing the connection
-    // would appear stuck at 100% for that long.
-    let conn_idle = c.conn_idle_timeout().map(|d| d.as_secs()).unwrap_or(86400);
-    let half_close = c.conn_half_close_timeout().as_secs();
-    // Phase 3 generated-config options (validated in config).
-    let options = c.xray_options();
+}
+
+fn add_socket_options(stream: &mut Value, options: &XrayOptions) {
     if options.sockopt() {
         let mut sockopt = json!({});
         if options.tcp_fast_open {
@@ -170,18 +212,10 @@ pub fn xray_config_with_stats(
     } else if options.fragment() || !options.noise.is_empty() {
         stream["sockopt"] = json!({"dialerProxy": "fragment"});
     }
-    // Explicit DNS servers with explicit timeoutMs: Xray v26.12.22
-    // regression #7739 makes the *implicit* localhost DNS client
-    // (dns block with no servers) fail immediately with timeoutMs==0.
-    // Our config always listed explicit servers, so it never took
-    // that path; pinning timeoutMs=4000 (the core's own NewClient
-    // default) keeps that explicit and immune to default changes.
-    let dns_servers: Vec<Value> = c
-        .tun_dns_servers()
-        .iter()
-        .map(|server| json!({"address": server, "timeoutMs": 4000}))
-        .collect();
-    let mut config = json!({"log":{"loglevel":c.xray_log_level()},"dns":{"servers":dns_servers,"disableCache":false},"policy":{"levels":{"0":{"handshake":90,"connIdle":conn_idle,"uplinkOnly":half_close.min(XRAY_UPLINK_ONLY),"downlinkOnly":half_close,"bufferSize":2048}}},"inbounds":[{"listen":"127.0.0.1","port":c.socks_port(),"protocol":"socks","settings":{"auth":"noauth","udp":true}}],"outbounds":[{"protocol":p.protocol,"tag":XRAY_PROXY_TAG,"settings":settings,"streamSettings":stream},{"protocol":"freedom","tag":"direct"}],"routing":{"domainStrategy":"AsIs","rules":[{"type":"field","outboundTag":"direct","domain":["geosite:private"]}]}});
+}
+
+/// Connection sharing, and the extra dialer that splits the first packets.
+fn add_dialer_options(config: &mut Value, options: &XrayOptions) {
     if options.mux {
         // Xray v26.12.22 ignores outbound-level `mux`; multiplexing
         // is read from `settings.multiplex` with maxInnerConns
@@ -218,33 +252,39 @@ pub fn xray_config_with_stats(
             }));
         }
     }
-    if let Some(port) = stats_port {
-        config["stats"] = json!({});
-        config["api"] = json!({"tag":XRAY_API_TAG,"services":["StatsService"]});
-        config["policy"]["system"] = json!({
-            "statsInboundUplink": true,
-            "statsInboundDownlink": true,
-            "statsOutboundUplink": true,
-            "statsOutboundDownlink": true
-        });
-        if let Some(inbounds) = config["inbounds"].as_array_mut() {
-            inbounds.push(json!({
-                "listen": "127.0.0.1",
-                "port": port,
-                "protocol": "dokodemo-door",
-                "settings": {"address": "127.0.0.1"},
-                "tag": XRAY_API_TAG
-            }));
-        }
-        // API rule first: stats queries must reach the api outbound,
-        // never the proxy or the private-direct rule.
-        if let Some(rules) = config["routing"]["rules"].as_array_mut() {
-            rules.insert(
-                0,
-                json!({"type":"field","inboundTag":[XRAY_API_TAG],"outboundTag":XRAY_API_TAG}),
-            );
-        }
+}
+
+/// Counters, readable only from this computer.
+fn add_stats(config: &mut Value, port: u16) {
+    config["stats"] = json!({});
+    config["api"] = json!({"tag":XRAY_API_TAG,"services":["StatsService"]});
+    config["policy"]["system"] = json!({
+        "statsInboundUplink": true,
+        "statsInboundDownlink": true,
+        "statsOutboundUplink": true,
+        "statsOutboundDownlink": true
+    });
+    if let Some(inbounds) = config["inbounds"].as_array_mut() {
+        inbounds.push(json!({
+            "listen": "127.0.0.1",
+            "port": port,
+            "protocol": "dokodemo-door",
+            "settings": {"address": "127.0.0.1"},
+            "tag": XRAY_API_TAG
+        }));
     }
+    // API rule first: stats queries must reach the api outbound,
+    // never the proxy or the private-direct rule.
+    if let Some(rules) = config["routing"]["rules"].as_array_mut() {
+        rules.insert(
+            0,
+            json!({"type":"field","inboundTag":[XRAY_API_TAG],"outboundTag":XRAY_API_TAG}),
+        );
+    }
+}
+
+/// Optional blocks of encrypted DNS and QUIC.
+fn add_blocks(config: &mut Value, c: &Config) {
     if c.boolean("block-doh") {
         // Opt-in best-effort DoH/DoT block (see cores::tun list rationale).
         // Xray rule precedence: these are inserted before the geosite:private
@@ -275,7 +315,6 @@ pub fn xray_config_with_stats(
             );
         }
     }
-    config
 }
 
 /// Cumulative (uplink, downlink) bytes for the proxy outbound, as
@@ -333,6 +372,22 @@ mod tests {
             .iter().map(|s| s.to_string()).collect();
         args.extend(extra.iter().map(|s| s.to_string()));
         Config::parse(&args).unwrap()
+    }
+    #[test]
+    fn websocket_servers_are_never_offered_http2() {
+        let alpn = |network: &str| {
+            let link = format!(
+                "vless://00000000-0000-0000-0000-000000000001@example.com:443?security=tls&type={network}&alpn=h2%2Chttp%2F1.1"
+            );
+            let args = ["-mode", "xray", "-v2ray-link", &link].map(String::from);
+            let c = Config::parse(&args).unwrap();
+            let v = xray_config(&c, &c.protocol().unwrap(), None);
+            v["outbounds"][0]["streamSettings"]["tlsSettings"]["alpn"].clone()
+        };
+        assert_eq!(alpn("ws"), json!(["http/1.1"]));
+        assert_eq!(alpn("httpupgrade"), json!(["http/1.1"]));
+        assert_eq!(alpn("tcp"), json!(["h2", "http/1.1"]));
+        assert_eq!(alpn("grpc"), json!(["h2", "http/1.1"]));
     }
     #[test]
     fn xray_dns_lists_primary_and_secondary() {

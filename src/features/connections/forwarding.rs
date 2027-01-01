@@ -7,14 +7,17 @@
 //! application supports it. Xray mode carries UDP.
 
 use super::status::Reporter;
-use crate::transport::SshPool;
+use super::upkeep::RESTORE_LIMIT;
+use crate::transport::{ChannelLoadGuard, SshPool};
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
+use std::collections::{BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::task::Context as TaskContext;
@@ -519,7 +522,7 @@ pub(super) async fn socks_server(
     listener: TcpListener,
     pool: Arc<SshPool>,
     max: usize,
-    ipv4: bool,
+    ipv6: Ipv6Access,
     cancel: CancellationToken,
     r: Reporter,
     channel_timeout: Duration,
@@ -527,6 +530,7 @@ pub(super) async fn socks_server(
     listener_error: Arc<std::sync::Mutex<Option<String>>>,
     early_reply: bool,
 ) {
+    let ipv6 = Arc::new(ipv6);
     let permits = Arc::new(Semaphore::new(max));
     // Peer-reset (Broken pipe/reset) lines are per-connection noise:
     // sample them like other per-connection lines (first, then every
@@ -543,8 +547,8 @@ pub(super) async fn socks_server(
                 Ok((stream,_))=>{
                     accept_failures=0;
                     if let Ok(permit)=permits.clone().try_acquire_owned(){
-                        let s=pool.clone();let r=r.clone();let peer_resets=peer_resets.clone();let handshake_closed=handshake_closed.clone();
-                        jobs.spawn(async move{let _permit=permit;if let Err(e)=socks_connection_timed(stream,s,ipv4,&r,channel_timeout,forward_timeouts,early_reply).await{
+                        let s=pool.clone();let ipv6=ipv6.clone();let r=r.clone();let peer_resets=peer_resets.clone();let handshake_closed=handshake_closed.clone();
+                        jobs.spawn(async move{let _permit=permit;if let Err(e)=socks_connection_timed(stream,s,&ipv6,&r,channel_timeout,forward_timeouts,early_reply).await{
                             // Per-connection failures are target/client
                             // problems, not tunnel faults: INFO for peer
                             // resets (sampled: first + every 100th),
@@ -565,7 +569,7 @@ pub(super) async fn socks_server(
                                 if count == 1 || count.is_multiple_of(100) {
                                     r.event("INFO","SOCKS",format!("SOCKS client closed during handshake (sampled: {count} so far)"));
                                 }
-                            } else {
+                            } else if !e.is::<AlreadyLogged>() {
                                 r.event("WARN","SOCKS",format!("{e:#}"));
                             }
                         }});
@@ -610,7 +614,7 @@ pub(super) async fn socks_connection(
     socks_connection_timed(
         stream,
         pool,
-        ipv4,
+        &Ipv6Access::new(ipv4, String::new()),
         r,
         Duration::from_secs(30),
         ForwardTimeouts::default(),
@@ -644,58 +648,250 @@ async fn read_parsed<T>(
     }
 }
 
+/// Reads the SOCKS greeting and request. Bytes an application sent too early
+/// stay in `buffer`.
+async fn read_target(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<(String, u16)> {
+    match read_parsed(stream, buffer, parse_socks_greeting).await? {
+        SocksParse::Ok(true, _) => {}
+        SocksParse::Ok(false, _) => {
+            stream.write_all(&[5, 255]).await?;
+            bail!("SOCKS requires no-auth method")
+        }
+        _ => bail!("unsupported SOCKS version"),
+    }
+    stream.write_all(&[5, 0]).await?;
+    match read_parsed(stream, buffer, parse_socks_request).await? {
+        SocksParse::Ok(target, _) => Ok(target),
+        SocksParse::Invalid(code) => {
+            stream.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            bail!(
+                "unsupported SOCKS request (reply code {code}); SSH mode carries TCP CONNECT only, UDP is rejected"
+            )
+        }
+        SocksParse::NeedMore => unreachable!("read_parsed never returns NeedMore"),
+    }
+}
+
+/// An IPv6 destination while the server supports only IPv4. Applications may
+/// have stored it before the connection started. The application is told that
+/// it is connected, so it sends its first data; the name in there is then
+/// resolved by the server. The data never goes to another place.
+async fn recover_name(
+    stream: &mut TcpStream,
+    first: Vec<u8>,
+    host: &str,
+    port: u16,
+) -> Result<(String, Vec<u8>)> {
+    stream.write_all(&socks_reply(0)).await?;
+    if first.is_empty() {
+        crate::hostname::recover(stream).await
+    } else {
+        crate::hostname::recover_from(&first, stream).await
+    }
+    .with_context(|| format!("IPv4 compatibility could not recover a hostname for [{host}]:{port}; restart the app using this destination to clear cached IPv6 addresses, or disable IPv4 compatibility if the SSH server supports IPv6"))
+}
+
+/// Servers that turned out to have no IPv6. Kept until the app closes: each
+/// reconnect would otherwise learn it again from connections that fail.
+static WITHOUT_IPV6: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether the server can reach IPv6 destinations.
+///
+/// Applications stay on an IPv6 address that fails and try it again and again,
+/// instead of moving to IPv4. So once the server turns out to have no IPv6,
+/// web connections go to the name they ask for, as with IPv4 compatibility.
+#[derive(Default)]
+pub(super) struct Ipv6Access {
+    /// IPv4 compatibility is on: never use IPv6.
+    off: bool,
+    worked: AtomicBool,
+    /// Under this name the answer is remembered; empty: not at all.
+    server: String,
+    unreachable: std::sync::Mutex<HashSet<IpAddr>>,
+}
+
+impl Ipv6Access {
+    /// One dead website is no proof, two are.
+    const PROOF: usize = 2;
+
+    pub fn new(off: bool, server: String) -> Self {
+        Self {
+            off,
+            server,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a connection to `host` must use its name instead.
+    pub fn use_name(&self, host: &str, port: u16) -> bool {
+        host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6())
+            && (self.off || (self.missing() && [80, 443].contains(&port)))
+    }
+
+    fn missing(&self) -> bool {
+        !self.worked.load(Ordering::Relaxed)
+            && (crate::runtime::lock_poison_tolerant(&self.unreachable).len() >= Self::PROOF
+                || crate::runtime::lock_poison_tolerant(&WITHOUT_IPV6).contains(&self.server))
+    }
+
+    fn opened(&self, host: &str) {
+        if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
+            self.worked.store(true, Ordering::Relaxed);
+            crate::runtime::lock_poison_tolerant(&WITHOUT_IPV6).remove(&self.server);
+        }
+    }
+
+    /// The server answered that it cannot reach `host`. True when this is the
+    /// answer that proves it has no IPv6.
+    fn failed(&self, host: &str) -> bool {
+        let Ok(ip @ IpAddr::V6(_)) = host.parse::<IpAddr>() else {
+            return false;
+        };
+        if self.missing() || self.worked.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut seen = crate::runtime::lock_poison_tolerant(&self.unreachable);
+        let proven = seen.insert(ip) && seen.len() == Self::PROOF;
+        if proven && !self.server.is_empty() {
+            crate::runtime::lock_poison_tolerant(&WITHOUT_IPV6).insert(self.server.clone());
+        }
+        proven
+    }
+}
+
+/// A destination the server could not reach. `forwarding_failure` has logged
+/// it, or left it out because the same destination fails again and again.
+#[derive(Debug)]
+struct AlreadyLogged(String);
+impl std::fmt::Display for AlreadyLogged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for AlreadyLogged {}
+
+/// One destination to open on the server.
+struct Opening<'a> {
+    pool: &'a SshPool,
+    report: &'a Reporter,
+    conn_id: u64,
+    host: &'a str,
+    port: u16,
+    timeout: Duration,
+}
+
+type OpenChannel = (russh::Channel<russh::client::Msg>, ChannelLoadGuard);
+
+impl Opening<'_> {
+    /// Opens a channel on the least busy session, so a large download does
+    /// not hold up new connections. A dead session is skipped, a slow one is
+    /// avoided for a while and the channel is tried once more elsewhere. A
+    /// refusal by the server is final. Err holds the SOCKS reply, the reason,
+    /// and whether the server itself answered that it cannot reach the host.
+    async fn run(&self) -> std::result::Result<OpenChannel, (u8, String, bool)> {
+        let pool = self.pool;
+        let mut last_error = None;
+        let mut tried: Vec<usize> = Vec::new();
+        let mut waited = false;
+        loop {
+            let Some((session, guard, index)) = pool.acquire_session_excluding(&tried) else {
+                // Every session ended. A new one is usually seconds away, so
+                // the application waits for it instead of being refused.
+                if !waited && pool.is_closed() {
+                    waited = true;
+                    if pool.wait_live(RESTORE_LIMIT).await {
+                        tried.clear();
+                        continue;
+                    }
+                }
+                return Err(last_error
+                    .unwrap_or_else(|| (3, "all SSH pool sessions are closed".into(), false)));
+            };
+            tried.push(index);
+            let open = session.channel_open_direct_tcpip(
+                self.host.to_string(),
+                self.port.into(),
+                "127.0.0.1",
+                0,
+            );
+            let (failure, kind) = match tokio::time::timeout(self.timeout, open).await {
+                Ok(Ok(channel)) => {
+                    pool.clear_suspect(&session);
+                    return Ok((channel, guard));
+                }
+                Ok(Err(error)) => {
+                    let code = socks_reply_code(&error);
+                    let dead = matches!(error, russh::Error::Disconnect) || session.is_closed();
+                    let kind = if dead {
+                        ChannelOpenFailureKind::DeadSession
+                    } else if code == 2 {
+                        ChannelOpenFailureKind::PolicyRefusal
+                    } else {
+                        ChannelOpenFailureKind::Error
+                    };
+                    let answered = kind == ChannelOpenFailureKind::Error;
+                    ((code, error.to_string(), answered), kind)
+                }
+                Err(_) => {
+                    pool.mark_suspect(&session);
+                    let reason = format!("timed out after {}s", self.timeout.as_secs());
+                    (
+                        (SOCKS_REPLY_TIMEOUT, reason, false),
+                        ChannelOpenFailureKind::Timeout,
+                    )
+                }
+            };
+            drop(guard);
+            let all_closed = kind == ChannelOpenFailureKind::DeadSession && pool.is_closed();
+            if !all_closed || waited {
+                if !channel_open_should_retry(kind, tried.len(), pool.len()) {
+                    return Err(failure);
+                }
+                // The server's own answer is logged once, when it is final.
+                if kind != ChannelOpenFailureKind::Error {
+                    self.log_retry(index, kind, &failure.1);
+                }
+            }
+            last_error = Some(failure);
+        }
+    }
+
+    fn log_retry(&self, index: usize, kind: ChannelOpenFailureKind, reason: &str) {
+        let (host, port, pool) = (self.host, self.port, self.pool);
+        let message = if kind == ChannelOpenFailureKind::Timeout {
+            format!(
+                "SSH channel open to {host}:{port} timed out on session {index}; marking it suspect and retrying on another session"
+            )
+        } else {
+            format!(
+                "SSH channel open to {host}:{port} failed on session {index} ({reason}); retrying on another session ({} live, active channels per session {:?})",
+                pool.live_count(),
+                pool.load_snapshot()
+            )
+        };
+        self.report
+            .event_conn("WARN", "SSH-FORWARD", self.conn_id, message);
+    }
+}
+
 pub(super) async fn socks_connection_timed(
     mut stream: TcpStream,
     pool: Arc<SshPool>,
-    ipv4: bool,
+    ipv6: &Ipv6Access,
     r: &Reporter,
     channel_timeout: Duration,
     forward_timeouts: ForwardTimeouts,
     early_reply: bool,
 ) -> Result<()> {
     let _ = stream.set_nodelay(true);
-    let mut buffer: Vec<u8> = Vec::new();
-    let (mut host, port) = tokio::time::timeout(Duration::from_secs(15), async {
-        match read_parsed(&mut stream, &mut buffer, parse_socks_greeting).await? {
-            SocksParse::Ok(true, _) => {}
-            SocksParse::Ok(false, _) => {
-                stream.write_all(&[5, 255]).await?;
-                bail!("SOCKS requires no-auth method")
-            }
-            _ => bail!("unsupported SOCKS version"),
-        }
-        stream.write_all(&[5, 0]).await?;
-        match read_parsed(&mut stream, &mut buffer, parse_socks_request).await? {
-            SocksParse::Ok(target, _) => Ok::<_, anyhow::Error>(target),
-            SocksParse::Invalid(code) => {
-                stream
-                    .write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
-                    .await?;
-                bail!(
-                    "unsupported SOCKS request (reply code {code}); SSH mode carries TCP CONNECT only, UDP is rejected"
-                )
-            }
-            SocksParse::NeedMore => unreachable!("read_parsed never returns NeedMore"),
-        }
-    })
-    .await??;
-    // Bytes the client pipelined after the request belong to the tunnel.
-    let mut initial = std::mem::take(&mut buffer);
+    let mut first = Vec::new();
+    let reading = read_target(&mut stream, &mut first);
+    let (mut host, port) = tokio::time::timeout(Duration::from_secs(15), reading).await??;
     let conn_id = r.next_conn_id();
-    let recover_hostname = ipv4 && host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6());
-    if recover_hostname {
-        // TUN clients may use IPv6 cached before activation, or DoH IPv6 hints.
-        // Acknowledge the local connection so the client sends its initial
-        // request, then use its hostname for remote SSH resolution (as Firefox
-        // does with SOCKS remote DNS). Never send the TLS data to a local TLS
-        // endpoint or retry the rejected literal IPv6 address directly.
-        stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-        let (name, bytes) = if initial.is_empty() {
-            crate::hostname::recover(&mut stream).await
-        } else {
-            crate::hostname::recover_from(&initial, &mut stream).await
-        }
-        .with_context(|| format!("IPv4 compatibility could not recover a hostname for [{host}]:{port}; restart the app using this destination to clear cached IPv6 addresses, or disable IPv4 compatibility if the SSH server supports IPv6"))?;
+    // The application already got its answer.
+    let mut replied = false;
+    if ipv6.use_name(&host, port) {
+        let (name, data) = recover_name(&mut stream, first, &host, port).await?;
         r.event_conn(
             "INFO",
             "SSH-FORWARD",
@@ -704,135 +900,72 @@ pub(super) async fn socks_connection_timed(
                 "IPv4 compatibility: recovering [{host}]:{port} via hostname {name}; remote DNS"
             ),
         );
-        host = name;
-        initial = bytes;
+        (host, first, replied) = (name, data, true);
     }
     let started = std::time::Instant::now();
     r.channel_event_conn(conn_id, format!("Opening TCP channel to {host}:{port}"));
-    // Opt-in early reply (default off): acknowledge CONNECT before
-    // the channel is open. Saves a round trip of perceived latency;
-    // if the channel then fails the client sees a reset instead of
-    // a SOCKS error code. The hostname-recovery path already
-    // replied above and is unaffected.
-    let replied_early = early_reply && !recover_hostname;
-    if replied_early {
+    // Optional: answer before the channel is open. This saves one round trip,
+    // but a failure is then a reset instead of a SOCKS error.
+    if early_reply && !replied {
         stream.write_all(&socks_reply(0)).await?;
+        replied = true;
     }
-    // Least-loaded session in the pool (fewest active channels), so a
-    // large download on one session does not queue new connections —
-    // or the health probe, which arrives through this same path —
-    // behind bulk data. Dead sessions fail over across the pool; a
-    // timeout or other error retries once on another session (the
-    // slow session is marked suspect); a policy refusal is reported
-    // immediately. See channel_open_should_retry.
-    let mut last_error: Option<(u8, String)> = None;
-    let mut channel = None;
-    // Counts this channel against its session until forwarding ends.
-    let mut load_guard = None;
-    let mut tried: Vec<usize> = Vec::new();
-    loop {
-        let Some((session, guard, index)) = pool.acquire_session_excluding(&tried) else {
-            if last_error.is_none() {
-                last_error = Some((3, "all SSH pool sessions are closed".into()));
-            }
-            break;
-        };
-        tried.push(index);
-        match tokio::time::timeout(
-            channel_timeout,
-            session.channel_open_direct_tcpip(host.clone(), port.into(), "127.0.0.1", 0),
-        )
-        .await
-        {
-            Ok(Ok(opened)) => {
-                channel = Some(opened);
-                load_guard = Some(guard);
-                break;
-            }
-            Ok(Err(error)) => {
-                let code = socks_reply_code(&error);
-                let kind = if matches!(error, russh::Error::Disconnect) || session.is_closed() {
-                    ChannelOpenFailureKind::DeadSession
-                } else if code == 2 {
-                    ChannelOpenFailureKind::PolicyRefusal
-                } else {
-                    ChannelOpenFailureKind::Error
-                };
-                last_error = Some((code, format!("{error}")));
-                drop(guard);
-                if !channel_open_should_retry(kind, tried.len(), pool.len()) {
-                    break;
-                }
-                r.event_conn(
-                    "WARN",
-                    "SSH-FORWARD",
-                    conn_id,
-                    format!(
-                        "SSH channel open to {host}:{port} failed on session {index} ({error}); retrying on another session ({} live, active channels per session {:?})",
-                        pool.live_count(),
-                        pool.load_snapshot()
-                    ),
-                );
-            }
-            Err(_) => {
-                // Slow/wedged session: deprioritise it for a cooldown
-                // and retry once on another live session instead of
-                // refusing the application outright.
-                pool.mark_suspect(index);
-                last_error = Some((
-                    SOCKS_REPLY_TIMEOUT,
-                    format!("timed out after {}s", channel_timeout.as_secs()),
-                ));
-                drop(guard);
-                if !channel_open_should_retry(
-                    ChannelOpenFailureKind::Timeout,
-                    tried.len(),
-                    pool.len(),
-                ) {
-                    break;
-                }
-                r.event_conn(
-                    "WARN",
-                    "SSH-FORWARD",
-                    conn_id,
-                    format!(
-                        "SSH channel open to {host}:{port} timed out on session {index}; marking it suspect and retrying on another session"
-                    ),
-                );
-            }
-        }
-    }
-    let Some(channel) = channel else {
-        let (code, reason) = last_error.unwrap_or((1, "channel open failed".into()));
-        r.forwarding_failure(conn_id, &format!("{host}:{port}"), &reason);
-        if !recover_hostname && !replied_early {
-            stream.write_all(&socks_reply(code)).await?;
-        }
-        bail!("SSH forwarding to {host}:{port} failed (SOCKS reply {code}): {reason}");
+    let opening = Opening {
+        pool: &pool,
+        report: r,
+        conn_id,
+        host: &host,
+        port,
+        timeout: channel_timeout,
     };
-    if !recover_hostname && !replied_early {
+    let (channel, mut load) = match opening.run().await {
+        Ok(opened) => {
+            ipv6.opened(&host);
+            opened
+        }
+        Err((code, reason, answered)) => {
+            // ConnectFailed is the server's own answer; a timeout is not.
+            if reason
+                == russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ConnectFailed)
+                    .to_string()
+                && ipv6.failed(&host)
+            {
+                r.event("INFO", "SSH-FORWARD", "This server has no IPv6. Websites that apps open over IPv6 now go through their names, over IPv4.");
+            }
+            r.forwarding_failure(conn_id, &format!("{host}:{port}"), &reason);
+            if !replied {
+                stream.write_all(&socks_reply(code)).await?;
+            }
+            let text =
+                format!("SSH forwarding to {host}:{port} failed (SOCKS reply {code}): {reason}");
+            return Err(if answered {
+                AlreadyLogged(text).into()
+            } else {
+                anyhow::anyhow!(text)
+            });
+        }
+    };
+    if !replied {
         stream.write_all(&socks_reply(0)).await?;
     }
     let mut channel = channel.into_stream();
-    channel.write_all(&initial).await?;
+    channel.write_all(&first).await?;
     r.channel_event_conn(
         conn_id,
         format!("Channel established in {}ms", started.elapsed().as_millis()),
     );
     let (bytes_up, bytes_down) = r.byte_counters();
-    bytes_up.fetch_add(initial.len() as u64, Ordering::Relaxed);
+    bytes_up.fetch_add(first.len() as u64, Ordering::Relaxed);
     let counting = CountingStream::new(stream, bytes_up, bytes_down);
     let (uploaded, downloaded, end) =
         copy_bidirectional_metered(counting, channel, forward_timeouts, |up, down| {
-            if let Some(guard) = load_guard.as_mut() {
-                guard.set_bulk(up.max(down) >= BULK_RATE);
-            }
+            load.record(up + down, up.max(down) >= BULK_RATE);
             crate::transport::record_channel_rate(down);
         })
         .await
         .context("SSH data forwarding interrupted")?;
-    drop(load_guard);
-    let uploaded = uploaded + initial.len() as u64;
+    drop(load);
+    let uploaded = uploaded + first.len() as u64;
     let end_note = match end {
         CopyEnd::Completed => "",
         CopyEnd::IdleTimeout => "; closed after idle timeout",
@@ -1109,7 +1242,7 @@ mod over_limit_tests {
             listener,
             Arc::new(SshPool::with_target(Vec::new(), 1)),
             0,
-            false,
+            Ipv6Access::default(),
             cancel.clone(),
             report.clone(),
             Duration::from_secs(5),

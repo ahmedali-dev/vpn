@@ -100,6 +100,7 @@ fn is_connection_spam(lower: &str) -> bool {
     (lower.contains("inbound connection from")
         || lower.contains("inbound connection to")
         || lower.contains("outbound connection to")
+        || lower.contains("bound packet connection")
         || lower.contains("inbound dns packet")
         || lower.contains("dns: exchanged")
         || lower.contains("dns: cached")
@@ -128,6 +129,28 @@ fn sampled_error_category(lower: &str) -> Option<&'static str> {
     }
 }
 
+/// WireGuard reports its handshakes only in detailed lines. They are read
+/// here and the rest of the details is dropped. True when the line is done.
+fn wireguard_line(r: &Reporter, source: &str, lower: &str) -> bool {
+    // sing-box writes "DEBUG[0001] …"; with a timestamp, "… DEBUG …".
+    let detail = lower.contains("debug[") || lower.contains(" debug ");
+    if !detail || !source.starts_with("CORE") {
+        return false;
+    }
+    if lower.contains("received handshake response") {
+        r.record_handshake();
+        r.event("INFO", source, "WireGuard handshake completed");
+    } else if lower.contains("handshake did not complete") {
+        r.suspect_upstream();
+        r.event(
+            "WARN",
+            source,
+            "WireGuard handshake got no answer; trying again",
+        );
+    }
+    true
+}
+
 /// Returns the sampling category when the line was suppressed.
 pub(super) fn core_line(
     r: &Reporter,
@@ -146,6 +169,9 @@ pub(super) fn core_line(
     let line = strip_ansi(&String::from_utf8_lossy(data));
     let line = line.as_str();
     let lower = line.to_ascii_lowercase();
+    if wireguard_line(r, source, &lower) {
+        return None;
+    }
     let failure = if source.starts_with("CORE") {
         crate::traffic::Failure::classify(line)
     } else {
@@ -257,6 +283,10 @@ mod tests {
         assert!(is_connection_spam(
             "info outbound/socks[proxy]: outbound connection to 23.55.48.162:443"
         ));
+        for line in ["inbound/socks[local]: in", "endpoint/wireguard[proxy]: out"] {
+            let line = format!("info [7 0ms] {line}bound packet connection to 1.1.1.1:53");
+            assert!(is_connection_spam(&line));
+        }
         assert!(!is_connection_spam(
             "error outbound connection to 1.2.3.4:443 failed"
         ));

@@ -139,13 +139,11 @@ test('editor preset fills fields, editing switches to Custom, invalid blocks val
 test('DNS cache tile shows real counters only when present', () => {
   const { context, el } = fixture();
   vm.runInContext('latestStatus = { dnsCache: null }; renderDnsCache();', context);
-  assert.equal(el('dnsCachePanel').hidden, true);
+  assert.equal(el('dnsCacheRow').hidden, true);
   vm.runInContext(`latestStatus = { dnsCache: { queries: 128, hits: 97, hitRate: 0.758, stale: 3, servfail: 1 } };
     renderDnsCache();`, context);
-  assert.equal(el('dnsCachePanel').hidden, false);
-  assert.equal(el('dnsCacheHitRate').textContent, '76% hit rate');
-  assert.match(el('dnsCacheQueries').textContent, /128 queries · 97 hits/);
-  assert.match(el('dnsCacheStale').textContent, /3 stale · 1 SERVFAIL/);
+  assert.equal(el('dnsCacheRow').hidden, false);
+  assert.equal(el('dnsCacheText').textContent, '76% from cache · 128 requests');
 });
 
 test('support bundle preview, redacted file, explicit upload, token never stored', async () => {

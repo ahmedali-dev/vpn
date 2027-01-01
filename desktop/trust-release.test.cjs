@@ -1,5 +1,5 @@
 // 5.1.1 trust-release regression tests, named for the promises:
-// fresh editor defaults to verified TLS, session-only edit/favorite never
+// the editor starts with the chosen certificate default, session-only edit/favorite never
 // round-trips credentials through profiles/save, key-only SSH validates.
 const test = require('node:test'), assert = require('node:assert/strict'), vm = require('node:vm');
 const fs = require('node:fs'), path = require('node:path');
@@ -13,16 +13,16 @@ function selectedOption(html, selectId) {
   return selected ? selected[1] : options[0][1];
 }
 
-test('promise: fresh editor preselects verified TLS (auto), never insecure', () => {
+test('a new server starts with Compatibility, and the form says what that means', () => {
   const html = fs.readFileSync(path.join(__dirname, 'ui/index.html'), 'utf8');
-  assert.equal(selectedOption(html, 'pinMode'), 'auto');
-  assert.equal(selectedOption(html, 'sshPinMode'), 'auto');
-  assert.ok(!html.includes('value="insecure" selected'));
-  // newProfile() also restores auto explicitly after form reset.
-  const editor = fs.readFileSync(
-    path.join(__dirname, 'ui/features/profile-editor.js'), 'utf8');
-  assert.match(editor, /\$\("pinMode"\)\.value = "auto"/);
-  assert.match(editor, /\$\("sshPinMode"\)\.value = "auto"/);
+  assert.equal(selectedOption(html, 'pinMode'), 'insecure');
+  assert.equal(selectedOption(html, 'sshPinMode'), 'insecure');
+  const { el, run } = fixture();
+  run('newProfile("xray")');
+  el('pinMode').onchange();
+  el('sshPinMode').onchange();
+  assert.equal(el('insecureNotice').hidden, false);
+  assert.equal(el('sshInsecureNotice').hidden, false);
 });
 
 function fixture() {
@@ -108,13 +108,13 @@ function fixture() {
   return { el, created, calls, context, run: (code) => vm.runInContext(code, context) };
 }
 
-test('promise: newProfile restores verified TLS after a Compatibility profile', () => {
+test('the choice of the server edited before never leaks into a new one', () => {
   const { el, run } = fixture();
-  el('pinMode').value = 'insecure';
-  el('sshPinMode').value = 'insecure';
+  el('pinMode').value = 'none';
+  el('sshPinMode').value = 'manual';
   run('newProfile("ssh")');
-  assert.equal(el('pinMode').value, 'auto');
-  assert.equal(el('sshPinMode').value, 'auto');
+  assert.equal(el('pinMode').value, 'insecure');
+  assert.equal(el('sshPinMode').value, 'insecure');
 });
 
 test('promise: favourite toggle never sends profile args or sessionOnly', async () => {

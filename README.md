@@ -1,4 +1,38 @@
-# TunnelNest — Rust desktop
+<p align="center"><img src="docs/images/logo.svg" width="112" alt="TunnelNest logo"></p>
+
+<h1 align="center">TunnelNest</h1>
+
+<p align="center">A VPN app for Linux: SSH over TLS, VLESS, VMess, Trojan, Shadowsocks, Hysteria2, TUIC and WireGuard in one window.</p>
+
+<p align="center"><a href="https://github.com/ahmedali-dev/vpn/releases/latest"><b>Download the latest release</b></a></p>
+
+![Main screen: connection, SNI host, speed graph and connection log](docs/images/home.png)
+
+| Light | Ocean |
+|---|---|
+| ![Main screen in light mode](docs/images/home-light.png) | ![Main screen with the Ocean theme](docs/images/ocean.png) |
+| **Servers** | **Small window** |
+| ![List of servers with their delay](docs/images/servers.png) | <img src="docs/images/small.png" width="300" alt="Main screen in a small window, with the dock at the bottom"> |
+
+The pictures show sample data.
+
+## Install
+
+Download the package for your system from the [latest release](https://github.com/ahmedali-dev/vpn/releases/latest), then run the matching command in the download folder:
+
+```sh
+# Fedora 45 (Fedora 44: the file with fc44)
+sudo dnf install ./tunnelnest-rust-*.fc45.x86_64.rpm
+```
+
+```sh
+# Ubuntu 24.04
+sudo apt install ./tunnelnest-rust_*_ubuntu24.04_amd64.deb
+```
+
+Releases are for 64-bit Intel/AMD Linux and are not signed; `SHA256SUMS.txt` holds the checksums. What changed: [CHANGELOG.md](CHANGELOG.md).
+
+## About the code
 
 A Rust implementation of the tunnel engine, local control service, and native desktop window. The existing HTML/CSS/JavaScript interface is embedded into the Rust binary. The native desktop shell uses Tauri 2 and the operating system webview; the previous direct Wry/Tao shell has been replaced. **Electron is deprecated** (frozen compatibility surface, not published; see `docs/adr/0001-shell-decision.md`). No Go executable or Go toolchain is needed to run or build this port.
 
@@ -47,7 +81,7 @@ Local release builders support matching native hosts: `linux-x64` (Ubuntu/Fedora
 
 - SSH over TLS with password authentication, known_hosts or SHA-256 SSH fingerprints, explicit session first-use trust, HTTP/HTTPS CONNECT proxies, and bounded custom payload templates.
 - VMess, VLESS, Trojan, plain SIP002/legacy Shadowsocks links and manual Shadowsocks, TLS/REALITY, WebSocket, gRPC, HTTP, HTTPUpgrade, and XHTTP configurations through Xray/V2Ray.
-- Certificate validation by default. Alternate SNI can use an automatically discovered certificate pin only after verification against the real hostname. Explicit `insecure` compatibility pins are kept only for the current connection session. SSH key trust remains independent.
+- Certificate validation (**Automatic**); new servers in the window start with **Compatibility**, see below. Alternate SNI can use an automatically discovered certificate pin only after verification against the real hostname. Explicit `insecure` compatibility pins are kept only for the current connection session. SSH key trust remains independent.
 - Hysteria2 and TUIC links through the bundled sing-box, with UDP. Certificates are always verified. Automated tests cover parsing and configuration; `docs/connection-recovery.md` describes health checks.
 - Loopback SOCKS5 and PAC, capped SSH connections, optional strict connection tests (`-require-exit-ip`; off by default), liveness monitoring, reconnect backoff with a slow-retry mode (about every 60s after the fast budget, until you disconnect; trust/auth/configuration errors still stop immediately), child-process cleanup, and private temporary configs.
 - Full-device sing-box routing with upstream exclusions, tunneled DNS, Linux auto_redirect, and a second check through system routing. SSH carries TCP; general UDP is rejected. IPv4 compatibility filters AAAA and HTTPS/SVCB DNS hints. For cached IPv6 TLS/HTTP destinations it recovers the visible server hostname and forwards the original request unchanged through SSH with remote DNS. Other literal IPv6 destinations remain blocked. If an application retains encrypted or non-HTTP IPv6 requests from before VPN activation, restart that application to clear its cache; disable IPv4 compatibility only when the SSH server supports IPv6.
@@ -186,23 +220,33 @@ Only after all four builds succeed for a tag push does the publish job create a 
 The versioning, build, packaging, push, and release steps run only when you explicitly execute the script and approve its prompt. Remote Actions execution and all platform builds must still be verified on your GitHub repository.
 
 
-Linux release builds use Ubuntu 24.04, Fedora 44 or 45, and official Arch Linux containers, all on x86_64 runners. Windows uses an x64 runner. No ARM64, 32-bit, or macOS release assets are built. The workflow uses Fedora's `webkit2gtk4.1-devel` and Arch's `webkit2gtk-4.1` development packages. Packaging verifies that the app, Xray, and sing-box match the selected architecture.
+Release builds use Ubuntu 24.04 and Fedora 44 and 45 containers, all x86_64. No Arch, Windows, macOS, ARM64 or 32-bit packages are published. The workflow uses Fedora's `webkit2gtk4.1-devel`. Packaging verifies that the app, Xray, and sing-box match the selected architecture.
 
-## Desktop appearance and dropdowns
+## The window
 
-The desktop uses the Nocturne interface: a white control room with soft green accents, quick connection controls, real session details, live activity, and the saved profile library. Selecting a profile updates the quick connection panel. Its full-device toggle overrides routing for the next connection without rewriting the saved profile; changing profiles restores that profile's saved routing setting. Routing controls lock while a connection is active.
+One screen shows the connection and its button with the **SNI host**, the servers, the download and upload graph, the connection log, the delay, time, data used and cut connections, and the latest events with their cause. In windows narrower than 900 pixels the server list becomes a menu and the pages move to a dock at the bottom. **Servers** holds search, tests, favourites and groups; **Logs** the saved log files; **Settings** everything else.
 
-All select controls use styled dropdown menus, including connection mode, TLS and certificate settings, transports, saved log files, and severity. The hidden native selects remain form models so existing imports, resets, and option values are preserved. Dropdowns support mouse selection, arrow keys, Home/End, Enter/Space, typing to find an option, Tab, and Escape. Dynamic log options refresh without replacing an unchanged menu.
+The SNI host has its own border and colour. Change it on the main screen and press Enter; while connected, the button also connects again. Pasted addresses are reduced to the host name. For a WebSocket server without TLS the box changes the WebSocket host instead, because that is the name the network sees. WireGuard has no name of its own, so the app sends the SNI host in a separate greeting (the first packet of an HTTP/3 connection) just before each handshake; the server ignores it and needs no change. Whether this helps depends on the network. Servers that use none of these say so.
 
-The top **Add / import** menu combines manual setup, pasted share codes, profile files, and QR images. Drop a single file, share code, or supported protocol link on the button/menu, or use the import dialog. Dropped files and codes are staged for review; protected shares still require their password and explicit validation before saving. Dropped protocol links open the editor. None of these actions starts a connection. File and QR size limits apply equally to browsing and dropping files.
+**Add a server** opens one form for SSH, an Xray link or WireGuard. *Simple* holds what is needed to connect, *Security* and *Advanced* the rest. Files, QR images and share codes can be chosen there or dropped anywhere on the window; they are always shown for review first, and never start a connection.
 
-The sidebar arrow pins it open or collapses it. When collapsed, hovering reveals labels temporarily and leaving closes it again; keyboard focus also reveals navigation labels. The pinned preference is stored locally. SSH fingerprint, known_hosts, and session-only first-use trust settings are grouped under **Trusted SSH fingerprint**, alongside the existing HTTP CONNECT section. Saved trust settings expand the section when editing.
+The full-device switch overrides routing for the next connection without changing the saved server. All menus work with the mouse, arrow keys, Home/End, Enter, Space, Escape and by typing. Ctrl+K searches actions and servers. Ctrl+S opens the settings, Ctrl+Shift+S the servers, Ctrl+L shows or hides the connection log and Ctrl+B the sidebar.
 
-New desktop profiles default to **Automatic** certificate verification in both SSH and V2Ray modes: the certificate is verified, and a pin is used only after verification against the real hostname. **Compatibility**, which accepts unverified certificates until disconnect, must be chosen explicitly. SSH host-key verification is independent. Existing saved profiles retain their explicit verification choices.
+To look at the window without an engine or servers, run `node desktop/test-support/preview.cjs` and open `http://127.0.0.1:4173/?state=on`.
+
+New servers use **Compatibility**: the server certificate is not verified, and only the SNI host is sent, so it also connects where the network blocks the server's real name. Someone who controls the network could pose as the server on the first connection. **Automatic** sends only the SNI host too, and verifies that the certificate is trusted and made for the real host name. Choose it when your server has such a certificate; one that the server made itself (self-signed), or a server given only as an IP address, usually needs Compatibility. Servers without TLS, REALITY, Hysteria2 and TUIC keep their own checks. SSH host-key verification is independent. Saved servers keep their own choices.
+
+### WireGuard
+
+Import a `.conf` file, its text, a `wireguard://` link or a QR image. Commands in a file (`PostUp` and similar) are refused and never run. The DNS servers and packet size of the file are used unless you choose others under Advanced. An idle connection counts as healthy; health is based on the last handshake and a real check.
+
+### Backup servers and the retry limit
+
+With **Settings > Connection > Backup servers** on, a server that stays down is replaced by another saved server of the same group. Servers without a group are backups for each other. A refused login or a changed server key never leads to a change. **When the limit is reached** decides what happens after the last attempt: return to the normal connection, or keep traffic blocked until you try again or disconnect (full-device VPN).
 
 ## Saved connection logs
 
-The **Logs** button sits between **All profiles** and **V2Ray** in the profile navigation. It opens the saved log viewer with file selection, message search, severity filters, live following, full-file download, and a copyable folder path. Routine core output is hidden and repeated failures are combined until **Show details** is on. Clearing the activity panel clears only its display; saved files remain available after disconnecting or restarting the app.
+**Logs** in the sidebar opens the saved log viewer with file selection, message search, severity filters, live following, full-file download, and a copyable folder path. Routine core output is hidden and repeated failures are combined until **Show details** is on. Clearing the activity panel clears only its display; saved files remain available after disconnecting or restarting the app.
 
 Every connection writes UTC timestamps, severity, component names and correlation ids (`session=`, `attempt=`, `conn=`) to a log file through a bounded queue and dedicated writer thread, so logging never blocks forwarding; dropped records are counted in status and the 60-second heartbeat. Failure lines carry a stable error code (`E-SSH-AUTH`, `E-TLS-TRUST`, `E-HOSTKEY`, `E-TRANSPORT`, `E-DNS`, `E-TUN`, `E-CORE`, `E-CONFIG`) with remediation, and per-target forwarding failures are sampled warnings with a top-failing-destinations summary instead of error spam. `-log-level` filters severity and `-log-format ndjson` writes the file as JSON lines (the in-app log stays text). SSH events include DNS resolution, socket and proxy setup, TLS version/cipher and certificate checks, SSH host-key verification, authentication stages and timeouts, TCP forwarding destinations, transferred byte counts, reconnect attempts/backoff, and cleanup. Xray/V2Ray and sing-box output is labelled by core and stdout/stderr, and HTTPS checks report HTTP status or failure details. Oversized core output lines are omitted to keep memory bounded.
 
@@ -263,7 +307,7 @@ Full-device profiles can set `-tun-address4`, `-tun-address6`, `-tun-stack` (`au
 
 New in 5.3.0 (all opt-in/off by default unless noted): backup endpoints with transport-only rotation, download-aware health gate, lazy SSH pool, parallel startup, SSH liveness probes, persisted last-known-good endpoint addresses, early SOCKS reply, exit-IP-unverified degraded state (strict mode via `-require-exit-ip`), structured logging with correlation ids/error codes/heartbeat, Xray mux/sockopt/fragment/noise options, SSH ALPN + first-flight splitting, stall-based MTU suggestion (`-mtu-auto-apply`), and DoH endpoint bootstrap with a documented pre-tunnel privacy tradeoff. See `docs/connection-recovery.md`.
 
-New in 5.0.0: `-tun-dns-server-2` (secondary in-tunnel DNS), `-block-doh`, `-pre-tun-kill-switch` (opt-in, experimental), `-health-probe-budget` (2-30s, default 5), `-log-channel-events` (`sampled|all|off`), `-ssh-legacy-algorithms` (`on|off`, default on), and SSH public-key auth via `-ssh-key-file` (+ optional `-ssh-key-passphrase`; local only, never shared, passphrase stripped in session-only mode). Saved profiles are encrypted at rest (AES-256-GCM, key in the OS keyring) with plaintext migration; the editor/import session-only toggle keeps credentials off disk entirely. Favorites, groups, latency measurement, quality scoring and opt-in group failover live in the profile library; tray, close policy, start-at-login and single-instance are in Settings. See `CHANGELOG.md`.
+New in 5.0.0: `-tun-dns-server-2` (secondary in-tunnel DNS), `-block-doh`, `-pre-tun-kill-switch` (opt-in, experimental), `-health-probe-budget` (2-30s, default 5), `-log-channel-events` (`sampled|all|off`), `-ssh-legacy-algorithms` (`on|off`, default on), and SSH public-key auth via `-ssh-key-file` (+ optional `-ssh-key-passphrase`; local only, never shared, passphrase stripped in session-only mode). Saved profiles are encrypted at rest (AES-256-GCM, key in the OS keyring) with plaintext migration; the editor/import session-only toggle keeps credentials off disk entirely. Favorites, groups, latency measurement, quality scoring and opt-in backup servers live in the profile library; tray, close policy, start-at-login and single-instance are in Settings. See `CHANGELOG.md`.
 
 SSH mode carries TCP only: UDP is rejected in the TUN and SOCKS UDP ASSOCIATE is refused (reply code 7), so UDP never leaves outside the tunnel; UDP-only applications do not work in SSH mode and QUIC falls back to TCP where the application supports it. Use Xray mode for UDP — a UDP-over-TCP relay for SSH was evaluated and deferred because stock SSH servers provide no cooperating relay protocol. SOCKS failures return specific reply codes (refused, host/network unreachable, not allowed, timeout) so applications fail fast. Generated Xray configs use `domainStrategy: AsIs` with an explicit DNS section (the only domain rule is `geosite:private`, so local resolution of unmatched domains would only leak DNS) and a `policy` section with raised handshake/idle limits for lossy links. `scripts/fetch-cores.py` fails the build if `geosite.dat`/`geoip.dat` are missing from a core bundle. Subnets must stay inside private IPv4/ULA space and must not overlap existing interfaces or the upstream server. Interface readiness and disconnect cleanup use these configured addresses.
 
@@ -300,7 +344,7 @@ The dialog separately shows an existing connection snapshot, which may belong to
 
 ### Desktop notifications
 
-Open **Notifications** in the sidebar to enable private native connection alerts, choose connection/problem categories and background-only delivery, and send a test notification. Settings persist between app launches. Windows and macOS use native system notifications; Linux uses the session notification service, including GNOME/KDE and Hyprland/niri with a running daemon such as mako, dunst or swaync. Alerts omit profile names, credentials and server addresses. See [notification setup and platform tests](docs/notifications.md).
+Open **Settings > Notifications** to enable private native connection alerts, choose connection/problem categories and background-only delivery, and send a test notification. Settings persist between app launches. Windows and macOS use native system notifications; Linux uses the session notification service, including GNOME/KDE and Hyprland/niri with a running daemon such as mako, dunst or swaync. Alerts omit profile names, credentials and server addresses. See [notification setup and platform tests](docs/notifications.md).
 
 macOS validation omits full debug symbols to reduce compile/link work and cache size. All existing tests, schema checks and package smoke tests remain enabled. New runs cancel outdated preview runs for the same branch; tagged releases are never cancelled by this concurrency setting. Actual GitHub timing improvements must be measured on subsequent runs; cold caches and release optimizations still cost time.
 

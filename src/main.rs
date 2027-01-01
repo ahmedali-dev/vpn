@@ -36,7 +36,7 @@ async fn entry() -> Result<()> {
         .any(|s| ["-h", "--help", "-help"].contains(&s.as_str()))
     {
         println!(
-            "TunnelNest {} (Rust)\n\nUsage: tunnel -ui\n       tunnel -mode ssh -H HOST -P PORT -u USER -p PASSWORD [-S SNI]\n       tunnel -mode xray -v2ray-link LINK\n\nAccepts the original single-dash options and double-dash aliases.\n\nValue options:",
+            "TunnelNest {} (Rust)\n\nUsage: tunnel -ui\n       tunnel -mode ssh -H HOST -P PORT -u USER -p PASSWORD [-S SNI]\n       tunnel -mode xray -v2ray-link LINK\n       tunnel -mode wireguard -wg-config \"$(cat FILE.conf)\"\n\nAccepts the original single-dash options and double-dash aliases.\n\nValue options:",
             env!("CARGO_PKG_VERSION")
         );
         for flag in VALUE_FLAGS {

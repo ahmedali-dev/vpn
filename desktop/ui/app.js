@@ -11,6 +11,7 @@ poll();
 setInterval(poll, 1500);
 $("sshPinMode").dispatchEvent(new Event("change"));
 setupWorkspaceControls();
+setupSniBoxes();
 setupPasswordToggles();
 applyThemePref();
 
@@ -20,6 +21,6 @@ for (const id of ["hostKey", "knownHosts"])
       $("sshTOFU").checked = false;
   });
 
-$("vmessNetwork").addEventListener("change", () =>
+for (const id of ["vmessNetwork", "vmessTLS"]) $(id).addEventListener("change", () =>
   refreshTransportFields($("vmessNetwork").value, $("vmessTLS").value),
 );
