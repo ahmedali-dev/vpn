@@ -20,7 +20,7 @@ tauri-plugin-notification = { version = "2", optional = true }
 anyhow = "1"
 aes-gcm = "0.10"
 axum = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
